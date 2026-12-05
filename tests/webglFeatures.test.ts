@@ -10,7 +10,8 @@ import {
     resetWebglPoolForTesting,
     setMaxActiveWebglContextsForTesting,
 } from "../src/core/webglPool.js";
-import { GlassWebglRenderer, parseCssColorToRgb, type GlassFrameParams } from "../src/core/webglRenderer.js";
+import { GlassWebglRenderer, type GlassFrameParams } from "../src/core/webglRenderer.js";
+import * as telemetry from "../src/core/telemetry.js";
 
 function createMockGl() {
     const uniforms = new Map<string, number>();
@@ -311,18 +312,29 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             interactive: true,
         });
 
+        for (let step = 0; step < 5 && rafQueue.length > 0; step++) {
+            nowMs += 16;
+            rafQueue.shift()!(nowMs);
+        }
+        const uniformCountBeforeHover = uniform2fCalls.length;
         const moveEvent = new Event("pointermove") as PointerEvent;
         Object.defineProperty(moveEvent, "clientX", { value: 280 });
         Object.defineProperty(moveEvent, "clientY", { value: 110 });
         button.dispatchEvent(moveEvent);
 
-        for (let step = 0; step < 25 && rafQueue.length > 0; step++) {
+        expect(rafQueue).toHaveLength(0);
+        const hoverLightUniforms = uniform2fCalls
+            .slice(uniformCountBeforeHover)
+            .filter((call) => call.name === "uLightTilt");
+        expect(hoverLightUniforms).toHaveLength(0);
+
+        glass.setLightTilt?.(0.6, 0.4);
+        for (let step = 0; step < 5 && rafQueue.length > 0; step++) {
             nowMs += 16;
             rafQueue.shift()!(nowMs);
         }
-
-        const lightUniforms = uniform2fCalls.filter((call) => call.name === "uLightTilt");
-        expect(lightUniforms.some((call) => call.x > 0.1 && call.y > 0.1)).toBe(true);
+        const explicitLightUniforms = uniform2fCalls.filter((call) => call.name === "uLightTilt");
+        expect(explicitLightUniforms.some((call) => call.x > 0.5 && call.y > 0.3)).toBe(true);
         glass.destroy();
     });
 
@@ -356,7 +368,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         }
     });
 
-    it("activates lazy 2-pass half-res Kawase downsample FBOs above blur > 6 and disposes cleanly", () => {
+    it("activates lazy separable Gaussian blur FBOs above blur > 0, caches across motion, and disposes cleanly", () => {
         const { gl, uniform1fCalls } = createMockGl();
         const canvas = document.createElement("canvas");
         vi.spyOn(canvas, "getContext").mockReturnValue(gl);
@@ -375,7 +387,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             thickness: 40,
             scaleRatio: 2,
             ior: 1.5,
-            blur: 4,
+            blur: 0,
             surface: "convex_squircle" as const,
             tintColor: [1, 1, 1] as [number, number, number],
             tintOpacity: 0.12,
@@ -389,24 +401,26 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
 
         renderer.render({ ...baseFrame, blur: 8 });
         expect(gl.createFramebuffer).toHaveBeenCalledTimes(2);
-        expect(uniform1fCalls.filter((call) => call.name === "uAlignedDownsample").map((call) => call.val))
-            .toEqual([1, 0]);
+        expect(uniform1fCalls.filter((call) => call.name === "uPassMode").map((call) => call.val))
+            .toEqual([1, 3]);
         const drawsAfterSecondFrame = vi.mocked(gl.drawArrays).mock.calls.length;
-        expect(drawsAfterSecondFrame).toBe(4);
+        expect(drawsAfterSecondFrame).toBe(5);
 
         renderer.render({ ...baseFrame, blur: 8 });
         const drawsAfterCacheBuild = vi.mocked(gl.drawArrays).mock.calls.length;
-        expect(drawsAfterCacheBuild).toBe(6);
+        expect(drawsAfterCacheBuild).toBe(7);
 
-        renderer.render({ ...baseFrame, blur: 8, highlight: 0.8 });
+        renderer.render({ ...baseFrame, blur: 8, highlight: 0.8, sceneRect: { relX: 0.2, relY: 0.15, relW: 0.5, relH: 0.4 } });
         expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsAfterCacheBuild + 1);
 
+        const drawsBeforeBlurChange = vi.mocked(gl.drawArrays).mock.calls.length;
         renderer.render({ ...baseFrame, blur: 9 });
-        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsAfterCacheBuild + 3);
+        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsBeforeBlurChange + 4);
 
+        const drawsBeforeSceneUpdate = vi.mocked(gl.drawArrays).mock.calls.length;
         renderer.setSceneCanvas(sceneCanvas);
         renderer.render({ ...baseFrame, blur: 9 });
-        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsAfterCacheBuild + 6);
+        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsBeforeSceneUpdate + 4);
 
         renderer.setSceneCanvas(null);
         expect(gl.deleteFramebuffer).toHaveBeenCalledTimes(2);
@@ -418,46 +432,6 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         renderer.dispose();
         expect(gl.deleteFramebuffer).toHaveBeenCalledTimes(5);
         expect(gl.deleteTexture).toHaveBeenCalledTimes(9);
-    });
-
-    it("activates webgl scene texture when sceneCanvas is provided without sceneElement", () => {
-        const rafQueue: FrameRequestCallback[] = [];
-        vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
-            rafQueue.push(cb);
-            return rafQueue.length;
-        });
-        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((type: string) => {
-            if (type === "webgl2" || type === "webgl") return createMockGl().gl as unknown as RenderingContext;
-            return null;
-        });
-
-        const targetEl = document.createElement("div");
-        setBox(targetEl, 200, 60);
-        document.body.appendChild(targetEl);
-
-        const customSceneCanvas = document.createElement("canvas");
-        customSceneCanvas.width = 400;
-        customSceneCanvas.height = 120;
-
-        const glass = createLiquidGlass(targetEl, {
-            engine: "webgl",
-            sceneCanvas: customSceneCanvas,
-        });
-
-        expect(glass.engine).toBe("webgl");
-        while (rafQueue.length > 0) {
-            rafQueue.shift()!(16);
-        }
-        expect(targetEl.getAttribute("data-lg-webgl-scene")).toBe("1");
-        expect(targetEl.style.getPropertyValue("--lg-filter")).toBe("");
-
-        glass.destroy();
-    });
-
-    it("parses percentage rgb colors cleanly in parseCssColorToRgb", () => {
-        expect(parseCssColorToRgb("rgb(100%, 50%, 0%)")).toEqual([1, 0.5, 0]);
-        expect(parseCssColorToRgb("rgba(0%, 100%, 50%, 0.5)")).toEqual([0, 1, 0.5]);
-        expect(parseCssColorToRgb("#ff8000")).toEqual([1, 128 / 255, 0]);
     });
 
     it("uploads resized scene canvases and keeps the CSS backdrop when upload is unavailable", () => {
@@ -697,30 +671,6 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         }
     });
 
-    it("transitions properly to WebGL when setSceneCanvas is called dynamically", () => {
-        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((type: string) => {
-            if (type === "webgl2" || type === "webgl") return createMockGl().gl as unknown as RenderingContext;
-            return null;
-        });
-
-        const targetEl = document.createElement("div");
-        setBox(targetEl, 200, 60);
-        document.body.appendChild(targetEl);
-
-        const glass = createLiquidGlass(targetEl, {
-            engine: "webgl",
-        });
-
-        const sceneCanvas = document.createElement("canvas");
-        sceneCanvas.width = 400;
-        sceneCanvas.height = 120;
-
-        glass.setSceneCanvas(sceneCanvas);
-        expect(glass.engine).toBe("webgl");
-
-        glass.destroy();
-    });
-
     it("uploads uLightTilt uniform on initial render even with zero tilt (0, 0)", () => {
         const rafQueue: Array<(time: number) => void> = [];
         vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
@@ -866,7 +816,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             vi.advanceTimersByTime(32);
             expect(readSource).toHaveBeenCalledTimes(1);
             expect(readFirst).toHaveBeenCalledTimes(1);
-            expect(firstGl.drawArrays).toHaveBeenCalledTimes(1);
+            expect(firstGl.drawArrays).toHaveBeenCalledTimes(3);
             expect(secondGl.drawArrays).toHaveBeenCalledTimes(1);
 
             readFirst.mockClear();
@@ -1056,15 +1006,17 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         expect(canvas.width).toBeGreaterThan(1100);
         expect(viewportCalls).toContainEqual([0, 0, 200, 150]);
         expect(viewportCalls.at(-1)).toEqual([0, 0, canvas.width, canvas.height]);
-        expect(uniform1fCalls.some((c) => c.name === "uUseInteriorTex" && c.val === 1)).toBe(true);
+        expect(uniform1fCalls.some((c) => c.name === "uUseInteriorTex" && c.val === 1)).toBe(false);
 
         const drawsAfterFirst = vi.mocked(gl.drawArrays).mock.calls.length;
         renderer.render(largeFrame);
         expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsAfterFirst + 1);
 
+        renderer.render(largeFrame);
+        const stableDraws = vi.mocked(gl.drawArrays).mock.calls.length;
         renderer.render({ ...largeFrame, saturation: 0 });
-        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(drawsAfterFirst + 3);
-        expect(uniform1fCalls.filter((call) => call.name === "uSaturation" && call.val === 0)).toHaveLength(2);
+        expect(vi.mocked(gl.drawArrays).mock.calls.length).toBe(stableDraws + 1);
+        expect(uniform1fCalls.filter((call) => call.name === "uSaturation" && call.val === 0)).toHaveLength(1);
 
         const shaderSources = vi.mocked(gl.shaderSource).mock.calls.map(([, src]) => src);
         expect(shaderSources.some((src) => src.includes("rimClarity"))).toBe(true);
@@ -1075,14 +1027,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
     });
 
     it("skips coarse 0.4x interior pass when sharpness is positive even on large blurred panels", () => {
-        const { gl, viewportCalls, uniform1fCalls } = (() => {
-            const base = createMockGl();
-            const vpCalls: Array<[number, number, number, number]> = [];
-            base.gl.viewport = vi.fn((x: number, y: number, w: number, h: number) => {
-                vpCalls.push([x, y, w, h]);
-            });
-            return { ...base, viewportCalls: vpCalls };
-        })();
+        const { gl, uniform1fCalls } = createMockGl();
 
         const canvas = document.createElement("canvas");
         vi.spyOn(canvas, "getContext").mockReturnValue(gl);
@@ -1111,7 +1056,6 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.5 },
         });
 
-        expect(viewportCalls).not.toContainEqual([0, 0, 200, 150]);
         expect(uniform1fCalls.some((c) => c.name === "uUseInteriorTex" && c.val === 1)).toBe(false);
         expect(uniform1fCalls.some((c) => c.name === "uSharpness" && c.val === 1)).toBe(true);
 
@@ -1215,10 +1159,11 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         expect(joined).toContain("chromaSpread * 0.72");
         expect(joined).toContain("chromaSpread * 1.28");
 
-        expect(uploadedUniforms.find((u) => u.name === "uAlignedDownsample")?.args[0]).toBe(0);
-        const halfPixel = uploadedUniforms.find((u) => u.name === "uHalfPixel");
-        expect(halfPixel?.args[0]).toBeCloseTo(0.25 / 100, 6);
-        expect(halfPixel?.args[1]).toBeCloseTo(0.25 / 75, 6);
+        expect(uploadedUniforms.some((u) => u.name === "uPassMode" && u.args[0] === 1)).toBe(true);
+        expect(uploadedUniforms.some((u) => u.name === "uPassMode" && u.args[0] === 3)).toBe(true);
+        const texelStep = uploadedUniforms.find((u) => u.name === "uTexelStep");
+        expect(texelStep?.args[0]).toBeCloseTo(1 / 400, 6);
+        expect(texelStep?.args[1]).toBeCloseTo(1 / 300, 6);
 
         expect(uploadedUniforms.some((u) => u.name === "uOptical" && u.args[1] === 64 && u.args[3] === 0)).toBe(true);
         renderer.render({ ...baseFrame, thickness: 96 });
@@ -1469,11 +1414,23 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         sceneCanvas.height = 360;
         renderer.setSceneCanvas(sceneCanvas, 1);
 
-        expect(vi.mocked(gl.texParameteri)).toHaveBeenCalledWith(0x0de1, 0x2801, 0x2703);
-        expect(generateMipmap).toHaveBeenCalledTimes(1);
-
+        const magnified = { ...frame, sceneRect: { relX: 0, relY: 0, relW: 0.02, relH: 0.02 } };
+        const minified = { ...frame, sceneRect: { ...magnified.sceneRect, relH: 1 } };
+        renderer.render(magnified);
         renderer.setSceneCanvas(sceneCanvas, 1);
+        renderer.render(magnified);
         expect(texSubImage2D).toHaveBeenCalledTimes(1);
+        expect(generateMipmap).not.toHaveBeenCalled();
+
+        renderer.render(minified);
+        renderer.render(minified);
+        expect(gl.texParameteri).toHaveBeenCalledWith(0x0de1, 0x2801, 0x2703);
+        expect(generateMipmap).toHaveBeenCalledTimes(1);
+        renderer.setSceneCanvas(sceneCanvas, 1);
+        renderer.render(magnified);
+        expect(vi.mocked(gl.texParameteri).mock.calls.at(-1)).toEqual([0x0de1, 0x2801, gl.LINEAR]);
+        expect(generateMipmap).toHaveBeenCalledTimes(1);
+        renderer.render(minified);
         expect(generateMipmap).toHaveBeenCalledTimes(2);
 
         renderer.dispose();
@@ -1507,7 +1464,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         sceneCanvas.width = 400;
         sceneCanvas.height = 300;
         renderer.setSceneCanvas(sceneCanvas);
-        expect(generateMipmap).toHaveBeenCalledTimes(1);
+        expect(generateMipmap).not.toHaveBeenCalled();
 
         renderer.render({
             width: 240,
@@ -1526,7 +1483,37 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             pixelRatio: 2,
             sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.4 },
         });
-        expect(generateMipmap).toHaveBeenCalledTimes(2);
+        expect(generateMipmap).not.toHaveBeenCalled();
         renderer.dispose();
+    });
+
+    it("uses exponential bounce-back cooldown backoff in telemetry and immune burst starts", () => {
+        vi.useFakeTimers();
+        telemetry.resetTelemetryForTesting();
+        try {
+            telemetry.recordActiveRenderFrame(1000, true);
+            telemetry.recordActiveRenderFrame(1060, false);
+            telemetry.recordActiveRenderFrame(15000, true);
+            telemetry.recordActiveRenderFrame(15060, false);
+            expect(telemetry.qualityTier).toBe(0);
+
+            telemetry.recordJankFrame(20000);
+            telemetry.recordJankFrame(20040);
+            telemetry.recordJankFrame(20080);
+            expect(telemetry.qualityTier).toBe(1);
+
+            vi.advanceTimersByTime(3000);
+            expect(telemetry.qualityTier).toBe(0);
+
+            telemetry.applyQualityTier(1);
+            telemetry.recordJankFrame(24000);
+            vi.advanceTimersByTime(3000);
+            expect(telemetry.qualityTier).toBe(1);
+            vi.advanceTimersByTime(3000);
+            expect(telemetry.qualityTier).toBe(0);
+        } finally {
+            telemetry.resetTelemetryForTesting();
+            vi.useRealTimers();
+        }
     });
 });

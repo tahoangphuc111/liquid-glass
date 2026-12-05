@@ -1,3 +1,5 @@
+import { recordActiveRenderFrame } from "./telemetry.js";
+
 export interface SpringController {
     press(directTouch?: boolean): void;
     release(bounce?: boolean): void;
@@ -141,10 +143,6 @@ export function evaluateSpringEnergy(
     return 0.5 * safeStiffness * displacement * displacement + 0.5 * velocity * velocity;
 }
 
-/**
- * Instantaneous mechanical energy dissipation rate dE/dt = -2 * gamma * v^2
- * from the Rayleigh dissipation function F = gamma * v^2 (always <= 0).
- */
 export function evaluateRayleighDissipationRate(velocity: number, gamma: number): number {
     if (!Number.isFinite(velocity) || !Number.isFinite(gamma)) return 0;
     const safeGamma = Math.max(0, gamma);
@@ -191,8 +189,6 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
         decayC0 = decay * Math.cos(phase);
         decayDtC1 = (decay * Math.sin(phase)) / omegaD;
     } else {
-        // Algebraic conjugate eigenvalue r+ = -k / (gamma + lambda) and expm1 avoid
-        // catastrophic cancellation when gamma >> sqrt(stiffness) or lambda * dt is small.
         const lambda = Math.sqrt(-discriminant);
         const sumRate = gamma + lambda;
         const slowEigenvalue = -stiffness / sumRate;
@@ -221,7 +217,7 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
     };
 }
 
-function getCachedSpringPropagator(dtSeconds: number, params: DampedSpringParams): SpringPropagator {
+export function getCachedSpringPropagator(dtSeconds: number, params: DampedSpringParams): SpringPropagator {
     const safeDt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0.016;
     const settleDisp = params.settleDisplacement ?? SETTLE_DISPLACEMENT;
     const settleVel = params.settleVelocity ?? SETTLE_VELOCITY;
@@ -304,7 +300,7 @@ function stepSpringWithPropagator(
         : { value: target + nextOffset, velocity: nextVelocity, settled: false };
 }
 
-function stepSpringInPlace(
+export function stepSpringInPlace(
     state: Float64Array,
     slotIndex: number,
     target: number,
@@ -373,6 +369,74 @@ export function stepDampedSpring(
     return { displacement: next.value, velocity: next.velocity, settled: next.settled };
 }
 
+const activeSpringDrivers = new Set<(dtBucket: number) => boolean>();
+let sharedSpringRafId: number | null = null;
+let sharedSpringLastTime = 0;
+let sharedSpringRafCtor: typeof requestAnimationFrame | null = null;
+
+function runSharedSpringCoordinatorTick(now: number): void {
+    sharedSpringRafId = null;
+    if (activeSpringDrivers.size === 0) {
+        sharedSpringLastTime = 0;
+        return;
+    }
+    const isBurstStart = sharedSpringLastTime <= 0;
+    recordActiveRenderFrame(now, isBurstStart);
+    const dtMs = sharedSpringLastTime > 0 ? Math.max(1, now - sharedSpringLastTime) : 16;
+    sharedSpringLastTime = now;
+    const dtBucket = resolveQuantizedDtBucket(dtMs);
+
+    const drivers = activeSpringDrivers.size === 1 ? null : Array.from(activeSpringDrivers);
+    if (drivers === null) {
+        for (const stepDriver of activeSpringDrivers) {
+            if (!stepDriver(dtBucket)) {
+                activeSpringDrivers.delete(stepDriver);
+            }
+        }
+    } else {
+        for (let index = 0; index < drivers.length; index++) {
+            const stepDriver = drivers[index]!;
+            if (!activeSpringDrivers.has(stepDriver)) continue;
+            if (!stepDriver(dtBucket)) {
+                activeSpringDrivers.delete(stepDriver);
+            }
+        }
+    }
+
+    if (activeSpringDrivers.size > 0 && typeof requestAnimationFrame === "function") {
+        sharedSpringRafCtor = requestAnimationFrame;
+        sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+    } else {
+        sharedSpringLastTime = 0;
+        sharedSpringRafCtor = null;
+    }
+}
+
+function registerSharedSpringDriver(stepDriver: (dtBucket: number) => boolean): void {
+    activeSpringDrivers.add(stepDriver);
+    if (typeof requestAnimationFrame !== "function") return;
+    if (sharedSpringRafId === null || sharedSpringRafCtor !== requestAnimationFrame) {
+        if (sharedSpringRafId !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(sharedSpringRafId);
+        }
+        sharedSpringLastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
+        sharedSpringRafCtor = requestAnimationFrame;
+        sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+    }
+}
+
+function unregisterSharedSpringDriver(stepDriver: (dtBucket: number) => boolean): void {
+    activeSpringDrivers.delete(stepDriver);
+    if (activeSpringDrivers.size === 0) {
+        if (sharedSpringRafId !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(sharedSpringRafId);
+        }
+        sharedSpringRafId = null;
+        sharedSpringLastTime = 0;
+        sharedSpringRafCtor = null;
+    }
+}
+
 export function createInteractiveSpring(
     onFrame: (frame: SpringFrame) => void,
     onRest: () => void,
@@ -387,8 +451,7 @@ export function createInteractiveSpring(
     let freeDragMode = false;
     let reducedMotion = false;
     let destroyed = false;
-    let rafId: number | null = null;
-    let lastTime = 0;
+    let running = false;
     const scratchStretchMatrix: [number, number, number, number] = [1, 0, 0, 1];
     const scratchFrame: SpringFrame = {
         scaleX: 1,
@@ -434,13 +497,13 @@ export function createInteractiveSpring(
                 const dirX = tensionX * invTensionMag;
                 const dirY = tensionY * invTensionMag;
                 const stretchMagnitude = Math.min(0.048, tensionMag * (1 / 2400));
-                const expStretch = Math.exp(stretchMagnitude);
-                const invExpStretch = 1 / expStretch;
-                const coshStretch = (expStretch + invExpStretch) * 0.5;
-                const sinhStretch = (expStretch - invExpStretch) * 0.5;
+                const stretchSq = stretchMagnitude * stretchMagnitude;
+                const sinhStretch = stretchMagnitude * (1 + stretchSq * (1 / 6 + stretchSq * (1 / 120)));
+                const coshStretch = Math.sqrt(1 + sinhStretch * sinhStretch);
                 const cos2Theta = dirX * dirX - dirY * dirY;
                 const sin2Theta = 2 * dirX * dirY;
-                dropletFactorX = Math.exp(stretchMagnitude * cos2Theta);
+                const u = stretchMagnitude * cos2Theta;
+                dropletFactorX = 1 + u * (1 + u * (0.5 + u * (1 / 6 + u * (1 / 24))));
                 dropletFactorY = 1 / dropletFactorX;
                 const s11 = coshStretch + sinhStretch * cos2Theta;
                 const s12 = sinhStretch * sin2Theta;
@@ -466,14 +529,6 @@ export function createInteractiveSpring(
         onFrame(scratchFrame);
     };
 
-    const stopLoop = () => {
-        if (rafId !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(rafId);
-        }
-        rafId = null;
-        lastTime = 0;
-    };
-
     const isAtRest = () =>
         !pressed &&
         Math.abs(springState[0]!) < SETTLE_DISPLACEMENT &&
@@ -497,13 +552,11 @@ export function createInteractiveSpring(
         springState[9] = 0;
     };
 
-    const tick = (now: number) => {
-        rafId = null;
-        if (destroyed) return;
-
-        const dtMs = lastTime > 0 ? Math.max(1, now - lastTime) : 16;
-        lastTime = now;
-        const dtBucket = resolveQuantizedDtBucket(dtMs);
+    const tick = (dtBucket: number): boolean => {
+        if (destroyed) {
+            running = false;
+            return false;
+        }
 
         let pressSettled = true;
         if (springState[0] !== target || springState[1] !== 0) {
@@ -549,14 +602,20 @@ export function createInteractiveSpring(
         const allSettled =
             pressSettled && tiltHSettled && tiltVSettled && dragXSettled && dragYSettled;
         if (!allSettled && !reducedMotion) {
-            rafId = requestAnimationFrame(tick);
-        } else {
-            lastTime = 0;
-            if (isAtRest()) {
-                resetSettledState();
-                onRest();
-            }
+            running = true;
+            return true;
         }
+        running = false;
+        if (isAtRest()) {
+            resetSettledState();
+            onRest();
+        }
+        return false;
+    };
+
+    const stopLoop = () => {
+        running = false;
+        unregisterSharedSpringDriver(tick);
     };
 
     const ensureRunning = () => {
@@ -569,9 +628,9 @@ export function createInteractiveSpring(
             }
             return;
         }
-        if (rafId === null) {
-            lastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-            rafId = requestAnimationFrame(tick);
+        if (!running) {
+            running = true;
+            registerSharedSpringDriver(tick);
         }
     };
 
@@ -592,15 +651,27 @@ export function createInteractiveSpring(
             pressed = false;
             target = 0;
             if (!reducedMotion && bounce && pressDepth > 0 && springState[0]! > -pressDepth * 0.4) {
-                // Keep a brief tap visible even when it ends before the first frame.
                 springState[1] = Math.min(springState[1]!, -pressDepth * 14);
             }
             ensureRunning();
         },
         setTilt(horizontal: number, vertical: number) {
             if (destroyed) return;
-            targetTiltHorizontal = Math.max(-1, Math.min(1, Number.isFinite(horizontal) ? horizontal : 0));
-            targetTiltVertical = Math.max(-1, Math.min(1, Number.isFinite(vertical) ? vertical : 0));
+            const nextHorizontal = Math.max(-1, Math.min(1, Number.isFinite(horizontal) ? horizontal : 0));
+            const nextVertical = Math.max(-1, Math.min(1, Number.isFinite(vertical) ? vertical : 0));
+            if (
+                !running &&
+                nextHorizontal === targetTiltHorizontal &&
+                nextVertical === targetTiltVertical &&
+                Math.abs(springState[2]! - nextHorizontal) < 1e-4 &&
+                Math.abs(springState[4]! - nextVertical) < 1e-4 &&
+                Math.abs(springState[3]!) < 1e-4 &&
+                Math.abs(springState[5]!) < 1e-4
+            ) {
+                return;
+            }
+            targetTiltHorizontal = nextHorizontal;
+            targetTiltVertical = nextVertical;
             if (reducedMotion) {
                 springState[2] = 0;
                 springState[3] = 0;
@@ -612,8 +683,21 @@ export function createInteractiveSpring(
         },
         setDrag(offsetX: number, offsetY: number, immediate = false) {
             if (destroyed) return;
-            targetDragX = Number.isFinite(offsetX) ? offsetX : 0;
-            targetDragY = Number.isFinite(offsetY) ? offsetY : 0;
+            const nextDragX = Number.isFinite(offsetX) ? offsetX : 0;
+            const nextDragY = Number.isFinite(offsetY) ? offsetY : 0;
+            if (
+                !running &&
+                nextDragX === targetDragX &&
+                nextDragY === targetDragY &&
+                Math.abs(springState[6]! - nextDragX) < 0.08 &&
+                Math.abs(springState[8]! - nextDragY) < 0.08 &&
+                Math.abs(springState[7]!) < 0.4 &&
+                Math.abs(springState[9]!) < 0.4
+            ) {
+                return;
+            }
+            targetDragX = nextDragX;
+            targetDragY = nextDragY;
             if (reducedMotion || immediate) {
                 springState[6] = targetDragX;
                 springState[8] = targetDragY;

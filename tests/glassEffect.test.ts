@@ -458,7 +458,29 @@ describe("glassEffect helper and HTMLElement prototype method", () => {
         const removedOnRelease = removeWindowSpy.mock.calls.filter(([type]) => type === "pointermove");
         expect(removedOnRelease).toHaveLength(1);
 
+        range.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+        const wrap = range.closest<HTMLElement>(".lg-slider")!;
+        expect(wrap.classList.contains("is-active")).toBe(true);
+        slider.update({ interactive: false });
+        expect(wrap.classList.contains("is-active")).toBe(false);
+        const removedOnDisable = removeWindowSpy.mock.calls.filter(([type]) => type === "pointermove");
+        expect(removedOnDisable).toHaveLength(2);
+
         slider.destroy();
+    });
+
+    it("restores pre-existing aria-orientation on switch destroy", () => {
+        document.body.innerHTML = `
+            <nav id="nav-aria" class="lg-switch" aria-orientation="vertical">
+                <button type="button" class="lg-switch-item" data-switch-value="a">A</button>
+                <button type="button" class="lg-switch-item" data-switch-value="b">B</button>
+            </nav>
+        `;
+        const nav = document.getElementById("nav-aria") as HTMLElement;
+        const instance = nav.glassEffect({ engine: "css", defaultValue: "a" });
+        expect(nav.getAttribute("aria-orientation")).toBe("horizontal");
+        instance.destroy();
+        expect(nav.getAttribute("aria-orientation")).toBe("vertical");
     });
 
     it("ignores non-HTMLElement nodes when given a mixed iterable", () => {

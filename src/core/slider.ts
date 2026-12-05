@@ -1,13 +1,18 @@
 import { resolveGlassConfig, resolveGlassSharpness } from "./config.js";
 import { createLiquidGlassController } from "./controller.js";
-import { getMediaQueries, observeSharedElementResize } from "./observer.js";
+import { getMediaQueries, observeSharedElementResize, subscribeSharedWindowScroll } from "./observer.js";
 import {
     acquireSharedSceneCapture,
     captureDomToCanvas,
     subscribeSceneCanvas,
     type CaptureBackdropSource,
 } from "./sceneCapture.js";
-import { quantizeSpringDtSeconds, stepSpring, type DampedSpringParams } from "./spring.js";
+import {
+    getCachedSpringPropagator,
+    quantizeSpringDtSeconds,
+    stepSpringInPlace,
+    type DampedSpringParams,
+} from "./spring.js";
 import type {
     GlassOrientation,
     LiquidGlassOptions,
@@ -175,6 +180,7 @@ export function createGlassSlider(
         }).blur;
         return resolveGlassSharpness(glassOptions.sharpness, resolvedBlur);
     };
+    let cachedSliderSharpness = resolveSliderSharpness();
     const thumbOptions: LiquidGlassOptions = {
         ...glassOptions,
         ...resolveThumbDefaults(),
@@ -192,7 +198,9 @@ export function createGlassSlider(
     let forceThumbRefresh = false;
     let motionRaf: number | null = null;
     let lastMotionTime = 0;
-    let targetProgress = computeRangeProgress(input);
+    const motionSpringState = new Float64Array(6);
+    motionSpringState[0] = computeRangeProgress(input);
+    let targetProgress = motionSpringState[0]!;
     let visualProgress = targetProgress;
     let visualVelocity = 0;
     let pressAmount = 0;
@@ -203,6 +211,8 @@ export function createGlassSlider(
     let pointerDownX: number | null = null;
     let activePointerId: number | null = null;
     let isHorizontalRtl = false;
+    let rtlMeasured = false;
+    let hasWrittenProgress = false;
     let bouncePos = 0;
     let bounceVel = 0;
     let lastBounceEdge: -1 | 0 | 1 = 0;
@@ -303,6 +313,12 @@ export function createGlassSlider(
         pressVelocity = 0;
         bouncePos = 0;
         bounceVel = 0;
+        motionSpringState[0] = visualProgress;
+        motionSpringState[1] = 0;
+        motionSpringState[2] = 0;
+        motionSpringState[3] = 0;
+        motionSpringState[4] = 0;
+        motionSpringState[5] = 0;
         applyMotionVars();
     };
 
@@ -320,35 +336,51 @@ export function createGlassSlider(
         lastMotionTime = now;
         const dt = quantizeSpringDtSeconds(dtMs);
 
-        const posStep = stepSpring(
-            visualProgress,
-            visualVelocity,
+        motionSpringState[0] = visualProgress;
+        motionSpringState[1] = visualVelocity;
+        motionSpringState[2] = pressAmount;
+        motionSpringState[3] = pressVelocity;
+        motionSpringState[4] = bouncePos;
+        motionSpringState[5] = bounceVel;
+
+        const posSettled = stepSpringInPlace(
+            motionSpringState,
+            0,
             targetProgress,
-            dt,
-            hasPointerDragged ? POSITION_DRAG_SPRING : POSITION_GLIDE_SPRING,
+            getCachedSpringPropagator(
+                dt,
+                hasPointerDragged ? POSITION_DRAG_SPRING : POSITION_GLIDE_SPRING,
+            ),
         );
-        visualProgress = posStep.value;
-        visualVelocity = posStep.velocity;
-
-        const pressStep = stepSpring(
-            pressAmount,
-            pressVelocity,
+        const pressSettled = stepSpringInPlace(
+            motionSpringState,
+            1,
             interactiveEnabled && isPressed ? pressTarget : 0,
-            dt,
-            isPressed ? PRESS_DOWN_SPRING : PRESS_RELEASE_SPRING,
+            getCachedSpringPropagator(dt, isPressed ? PRESS_DOWN_SPRING : PRESS_RELEASE_SPRING),
         );
-        pressAmount = pressStep.value;
-        pressVelocity = pressStep.velocity;
+        const bounceSettled = stepSpringInPlace(
+            motionSpringState,
+            2,
+            0,
+            getCachedSpringPropagator(dt, BOUNCE_SPRING),
+        );
 
-        const bounceStep = stepSpring(bouncePos, bounceVel, 0, dt, BOUNCE_SPRING);
-        bouncePos = bounceStep.value;
-        bounceVel = bounceStep.velocity;
+        visualProgress = motionSpringState[0]!;
+        visualVelocity = motionSpringState[1]!;
+        pressAmount = motionSpringState[2]!;
+        pressVelocity = motionSpringState[3]!;
+        bouncePos = motionSpringState[4]!;
+        bounceVel = motionSpringState[5]!;
 
-        const allSettled = posStep.settled && pressStep.settled && bounceStep.settled;
-        if (applyMotionVars() && thumbGlass.engine === "webgl") thumbGlass.refreshMotion();
+        const allSettled = posSettled && pressSettled && bounceSettled;
         const compositeThreshold = allSettled ? 0.0001 : 0.004;
-        if (needsCompositeScene() && Math.abs(visualProgress - lastCompositeVisualProgress) >= compositeThreshold) {
-            paintCompositeScene();
+        const shouldPaintComposite =
+            needsCompositeScene() &&
+            Math.abs(visualProgress - lastCompositeVisualProgress) >= compositeThreshold;
+        const premeasuredRects = shouldPaintComposite ? measureCompositeRects() : undefined;
+        if (applyMotionVars() && thumbGlass.engine === "webgl") thumbGlass.refreshMotion();
+        if (shouldPaintComposite) {
+            paintCompositeScene(false, premeasuredRects);
         }
 
         if (!allSettled && typeof requestAnimationFrame === "function") {
@@ -386,7 +418,18 @@ export function createGlassSlider(
         externalCapturedSource = null;
     };
 
-    const paintCompositeScene = (onlyIfBackdropMoved = false): void => {
+    const measureCompositeRects = ():
+        | {
+              backdropSource: CaptureBackdropSource | null;
+              hasBackdropMapping: boolean;
+              nextRelX: number;
+              nextRelY: number;
+              nextWidth: number;
+              nextHeight: number;
+              nextSourceWidth: number;
+              nextSourceHeight: number;
+          }
+        | undefined => {
         if (
             sliderDestroyed ||
             !needsCompositeScene() ||
@@ -395,7 +438,7 @@ export function createGlassSlider(
             !compositeRange ||
             !wrapper.isConnected
         ) {
-            return;
+            return undefined;
         }
         const backdropSource: CaptureBackdropSource | null = requestedSceneCanvas
             ? { canvas: requestedSceneCanvas, element: requestedSceneElement }
@@ -413,8 +456,13 @@ export function createGlassSlider(
         let nextHeight = 0;
         let nextSourceWidth = 0;
         let nextSourceHeight = 0;
-        if (source && source !== wrapper && source.isConnected && backdropSource.canvas.width > 0 &&
-            backdropSource.canvas.height > 0) {
+        if (
+            source &&
+            source !== wrapper &&
+            source.isConnected &&
+            backdropSource.canvas.width > 0 &&
+            backdropSource.canvas.height > 0
+        ) {
             const wrapperRect = wrapper.getBoundingClientRect();
             const sourceRect = source.getBoundingClientRect();
             hasBackdropMapping = true;
@@ -425,6 +473,35 @@ export function createGlassSlider(
             nextSourceWidth = sourceRect.width;
             nextSourceHeight = sourceRect.height;
         }
+        return {
+            backdropSource,
+            hasBackdropMapping,
+            nextRelX,
+            nextRelY,
+            nextWidth,
+            nextHeight,
+            nextSourceWidth,
+            nextSourceHeight,
+        };
+    };
+
+    const paintCompositeScene = (
+        onlyIfBackdropMoved = false,
+        premeasured = measureCompositeRects(),
+    ): void => {
+        if (!premeasured || !compositeCanvas || !compositeRange) {
+            return;
+        }
+        const {
+            backdropSource,
+            hasBackdropMapping,
+            nextRelX,
+            nextRelY,
+            nextWidth,
+            nextHeight,
+            nextSourceWidth,
+            nextSourceHeight,
+        } = premeasured;
         if (onlyIfBackdropMoved) {
             if (!hasBackdropMapping && !hasLastBackdropMapping) return;
             if (
@@ -441,7 +518,7 @@ export function createGlassSlider(
             }
         }
 
-        const sliderSharpness = resolveSliderSharpness();
+        const sliderSharpness = cachedSliderSharpness;
         if (
             captureDomToCanvas(
                 wrapper,
@@ -496,7 +573,7 @@ export function createGlassSlider(
         if (externalCapture?.source !== requestedSceneElement) {
             detachExternalCapture();
             externalCapture = acquireSharedSceneCapture(requestedSceneElement, () => {
-                const sliderSharpness = resolveSliderSharpness();
+                const sliderSharpness = cachedSliderSharpness;
                 return {
                     pixelRatio: requestedPixelRatio,
                     radius: 9999,
@@ -532,9 +609,12 @@ export function createGlassSlider(
         syncDisabledState();
         if (input.disabled && isPressed) onPointerUp();
         const progress = computeRangeProgress(input);
-        const needsProgressWrite = progress !== targetProgress || !wrapper.style.getPropertyValue("--lg-slider-progress");
+        const needsProgressWrite = !hasWrittenProgress || progress !== targetProgress;
         targetProgress = progress;
-        if (needsProgressWrite) wrapper.style.setProperty("--lg-slider-progress", progress.toFixed(4));
+        if (needsProgressWrite) {
+            hasWrittenProgress = true;
+            wrapper.style.setProperty("--lg-slider-progress", progress.toFixed(4));
+        }
 
         if (progress > 0 && progress < 1) {
             lastBounceEdge = 0;
@@ -601,7 +681,12 @@ export function createGlassSlider(
         lastBounceEdge = 0;
         cachedDragRect = null;
         attachDragWindowListeners();
-        isHorizontalRtl = orientation === "horizontal" && getComputedStyle(input).direction === "rtl";
+        if (orientation === "vertical") {
+            isHorizontalRtl = false;
+        } else if (!rtlMeasured) {
+            isHorizontalRtl = getComputedStyle(input).direction === "rtl";
+            rtlMeasured = true;
+        }
         const coord =
             orientation === "vertical"
                 ? ("clientY" in event && typeof event.clientY === "number" ? event.clientY : null)
@@ -682,6 +767,7 @@ export function createGlassSlider(
 
     const onLayoutChange = (): void => {
         cachedDragRect = null;
+        rtlMeasured = false;
         scheduleThumbRefresh();
     };
     const onReducedMotionChange = (): void => {
@@ -694,6 +780,7 @@ export function createGlassSlider(
         }
     };
     const syncInputAttributes = (): void => {
+        rtlMeasured = false;
         if (input.dir) wrapper.dir = input.dir;
         else wrapper.removeAttribute("dir");
         syncProgress();
@@ -722,9 +809,7 @@ export function createGlassSlider(
     input.addEventListener("lostpointercapture", onPointerUp);
     reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
     input.ownerDocument.addEventListener("reset", onFormReset, true);
-    if (typeof window !== "undefined") {
-        window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    }
+    const unsubSharedScroll = subscribeSharedWindowScroll(onScroll);
 
     return {
         get element() {
@@ -765,6 +850,7 @@ export function createGlassSlider(
                     nextOptions.orientation === "vertical" ? "vertical" : "horizontal";
                 if (nextOrientation !== orientation) {
                     orientationChanged = true;
+                    rtlMeasured = false;
                     onPointerUp();
                     orientation = nextOrientation;
                     syncOrientationAttr();
@@ -789,6 +875,7 @@ export function createGlassSlider(
             if ("interactive" in nextOptions) {
                 interactiveEnabled = nextOptions.interactive !== false;
                 if (!interactiveEnabled) {
+                    onPointerUp();
                     pressAmount = 0;
                     pressVelocity = 0;
                     bouncePos = 0;
@@ -798,12 +885,12 @@ export function createGlassSlider(
             }
 
             const useComposite = needsCompositeScene();
-            const prevEffectiveSharpness = resolveSliderSharpness();
+            const prevEffectiveSharpness = cachedSliderSharpness;
             const thumbPatch = stripSliderOwnOptions(nextOptions);
-            // These defaults belong to the slider and must be recomputed when its preset changes.
             glassOptions = { ...glassOptions, ...thumbPatch };
             const defaults = resolveThumbDefaults();
             const nextEffectiveSharpness = resolveSliderSharpness();
+            cachedSliderSharpness = nextEffectiveSharpness;
             if ("preset" in thumbPatch || "blur" in thumbPatch) thumbPatch.blur = defaults.blur;
             if ("preset" in thumbPatch || "bezel" in thumbPatch) thumbPatch.bezel = defaults.bezel;
             if ("preset" in thumbPatch || "thickness" in thumbPatch) thumbPatch.thickness = defaults.thickness;
@@ -834,6 +921,7 @@ export function createGlassSlider(
         },
         refresh() {
             if (sliderDestroyed) return;
+            rtlMeasured = false;
             syncProgress();
             if (thumbGlass.engine === "webgl" && needsCompositeScene()) {
                 externalCapture?.scheduleCapture();
@@ -877,9 +965,7 @@ export function createGlassSlider(
             input.ownerDocument.removeEventListener("reset", onFormReset, true);
             activePointerId = null;
             detachDragWindowListeners();
-            if (typeof window !== "undefined") {
-                window.removeEventListener("scroll", onScroll, true);
-            }
+            unsubSharedScroll();
 
             thumbGlass.destroy();
             compositeRange?.collapse(true);

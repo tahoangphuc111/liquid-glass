@@ -8,6 +8,8 @@ import {
 import type { GlassSurface } from "./types.js";
 
 export const OPTICAL_LUT_SIZE = 1024;
+export const WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE = 4;
+export const WEBGL_OPTICAL_LUT_HEIGHT_SCALE = 2;
 
 export type GlassMediumCoefficients = readonly [number, number, number, number];
 
@@ -22,7 +24,6 @@ export function resolveGlassMedium(
     if (alpha === 0) return [1, 1, 1, 0];
     const chroma = Math.max(red, green, blue) - Math.min(red, green, blue);
     const absorptionWeight = Math.min(0.85, chroma * 1.1);
-    // For a fixed material, tint and absorption are affine in the scene color.
     const frostedGain = (1 - alpha) * (1 - absorptionWeight);
     const tintWeight = alpha * (1 - absorptionWeight);
     if (absorptionWeight === 0) return [frostedGain, frostedGain, frostedGain, tintWeight];
@@ -37,54 +38,87 @@ export function resolveGlassMedium(
 }
 
 interface SurfaceGeometryBasis {
+    readonly height: Float32Array;
     readonly sinI: Float32Array;
     readonly cosI: Float32Array;
-    readonly scaledTilt: Float32Array;
+    readonly taperMask: Float32Array;
+    readonly meniscusTilt: Float32Array;
     readonly normalHi: Uint8Array;
     readonly normalLo: Uint8Array;
 }
 
-const opticalLutCache = new Map<string, Uint8Array>();
-const surfaceBasisCache = new Map<string, SurfaceGeometryBasis>();
+function surfaceToIndex(surface: GlassSurface): number {
+    if (surface === "convex_squircle") return 0;
+    if (surface === "convex_circle") return 1;
+    if (surface === "linear") return 2;
+    if (surface === "lip") return 3;
+    return 4;
+}
+
+const opticalLutCache = new Map<number, Uint8Array>();
+const webglOpticalLutCache = new Map<number, Uint8Array>();
+const surfaceBasisCache = new Map<number, SurfaceGeometryBasis>();
 let lastLutSurface: GlassSurface | "" = "";
 let lastLutIorRounded = -1;
 let lastLutSize = 0;
 let lastLutData: Uint8Array | null = null;
+let lastDuffyLutSurface: GlassSurface | "" = "";
+let lastDuffyLutIorRounded = -1;
+let lastDuffyLutSize = 0;
+let lastDuffyLutData: Uint8Array | null = null;
+let lastWebglLutSurface: GlassSurface | "" = "";
+let lastWebglLutIorRounded = -1;
+let lastWebglLutSize = 0;
+let lastWebglLutData: Uint8Array | null = null;
 
-function evaluateSurfaceSample(
+function evaluateSurfaceGeometrySample(
     depth: number,
     surface: GlassSurface,
-): { sinI: number; cosI: number; tilt: number; xy: number } {
+): { height: number; sinI: number; cosI: number; taperMask: number; tilt: number; xy: number } {
     const x = Math.min(0.999, Math.max(0.001, depth));
     const u = 1 - x;
     const u2 = u * u;
+    const oneMinusU2 = Math.max(1e-6, x * (2 - x));
+    let height: number;
     let slope: number;
     if (surface === "convex_circle") {
-        slope = u / Math.sqrt(Math.max(1e-6, 1 - u2));
+        height = Math.sqrt(oneMinusU2);
+        slope = u / height;
     } else if (surface === "linear") {
+        height = x;
         slope = 1;
     } else if (surface === "lip") {
-        slope = 6 * x * u + (1 - 2 * x) * 1.2;
+        height = Math.max(0, x * (1.2 + x * (1.8 - 2 * x)));
+        slope = 1.2 + x * (3.6 - 6 * x);
     } else if (surface === "concave") {
-        slope = -(u / Math.sqrt(Math.max(1e-6, 1 - u2)));
+        const convexHeight = Math.sqrt(oneMinusU2);
+        height = Math.max(0, 1 - convexHeight);
+        slope = -(u / convexHeight);
     } else {
-        const oneMinusU4 = Math.max(1e-6, 1 - u2 * u2);
-        const root4 = Math.sqrt(Math.sqrt(oneMinusU4));
-        slope =
-            u *
-            (0.30 / Math.sqrt(Math.max(1e-6, 1 - u2)) +
-                (0.70 * u2) / (root4 * root4 * root4));
+        const oneMinusU4 = Math.max(1e-6, oneMinusU2 * (1 + u2));
+        const circleHeight = Math.sqrt(oneMinusU2);
+        const squircleRoot = Math.sqrt(oneMinusU4);
+        const squircleHeight = Math.sqrt(squircleRoot);
+        height = 0.30 * circleHeight + 0.70 * squircleHeight;
+        slope = u * (0.30 / circleHeight + (0.70 * u2) / (squircleRoot * squircleHeight));
     }
     const fade = Math.min(1, Math.max(0, (depth - 0.90) * 10));
-    const mask = 1 - fade * fade * (3 - 2 * fade);
+    const taperMask = 1 - fade * fade * (3 - 2 * fade);
     const denom = 1 + depth * (0.725 + 0.21 * depth);
-    const tilt = mask / (denom * denom);
+    const tilt = taperMask / (denom * denom);
 
     const invNorm = 1 / Math.sqrt(1 + slope * slope);
     const sinI = slope * invNorm;
     const cosI = invNorm;
     const xy = Math.min(0.98, Math.max(-0.98, tilt * sinI));
-    return { sinI, cosI, tilt, xy };
+    return { height, sinI, cosI, taperMask, tilt, xy };
+}
+
+function evaluateSurfaceSample(
+    depth: number,
+    surface: GlassSurface,
+): { sinI: number; cosI: number; tilt: number; xy: number } {
+    return evaluateSurfaceGeometrySample(depth, surface);
 }
 
 function encodeSignedUnit16(value: number): number {
@@ -119,11 +153,6 @@ function evalAiryPolarizedReflectance(r01: number, r12: number, cosPhase: number
     return Math.min(1, Math.max(0, (r01Sq + r12Sq + cross) / denom));
 }
 
-/**
- * Exact Airy / Fabry-Perot multiple-beam thin-film interference for an unpolarized
- * wave across ambient (n0) -> dielectric film (n1, thickness d) -> substrate (n2).
- * Captures Stokes phase shifts, quarter-wave AR minima, and half-wave absentee layers.
- */
 export function evaluateThinFilmInterference(
     filmThicknessNm: number,
     cosIncidence: number,
@@ -188,10 +217,6 @@ export function evaluateThinFilmInterference(
     };
 }
 
-/**
- * Derjaguin harmonic effective curvature radius R_eff = 2*R1*R2 / (R1 + R2)
- * governing capillary bridge geometry between two unequal menisci.
- */
 export function evaluateDerjaguinEffectiveRadius(radiusA: number, radiusB: number): number {
     if (!Number.isFinite(radiusA) || !Number.isFinite(radiusB) || radiusA <= 0 || radiusB <= 0) {
         return 0;
@@ -199,11 +224,6 @@ export function evaluateDerjaguinEffectiveRadius(radiusA: number, radiusB: numbe
     return (2 * radiusA * radiusB) / (radiusA + radiusB);
 }
 
-/**
- * Young-Laplace capillary pressure jump DeltaP = gamma * (1/R1 + 1/R2) across
- * a curved liquid interface with principal radii of curvature R1, R2 (signed;
- * Infinity denotes a flat principal direction).
- */
 export function evaluateYoungLaplacePressure(
     principalRadius1: number,
     principalRadius2: number,
@@ -301,7 +321,6 @@ export interface SellmeierCoefficients {
     readonly c3: number;
 }
 
-/** Standard Schott N-BK7 borosilicate crown glass Sellmeier coefficients (C_i in um^2). */
 export const SCHOTT_BK7_SELLMEIER: SellmeierCoefficients = Object.freeze({
     b1: 1.03961212,
     b2: 0.231792344,
@@ -311,7 +330,6 @@ export const SCHOTT_BK7_SELLMEIER: SellmeierCoefficients = Object.freeze({
     c3: 103.560653,
 });
 
-/** Standard Schott SF11 high-dispersion dense flint glass Sellmeier coefficients (C_i in um^2). */
 export const SCHOTT_SF11_SELLMEIER: SellmeierCoefficients = Object.freeze({
     b1: 1.73759695,
     b2: 0.313747346,
@@ -321,10 +339,6 @@ export const SCHOTT_SF11_SELLMEIER: SellmeierCoefficients = Object.freeze({
     c3: 155.23629,
 });
 
-/**
- * 3-term Sellmeier dispersion equation:
- * n^2(lambda) = 1 + sum_i (B_i * lambda^2) / (lambda^2 - C_i), with lambda in micrometers.
- */
 export function evaluateSellmeierIndex(
     wavelengthNm: number,
     coefficients: SellmeierCoefficients = SCHOTT_BK7_SELLMEIER,
@@ -342,11 +356,6 @@ export function evaluateSellmeierIndex(
     return Math.sqrt(Math.max(1.0002, 1 + term1 + term2 + term3));
 }
 
-/**
- * Bouguer-Beer-Lambert volumetric transmittance along the Snell-refracted
- * optical path L(theta_t) = thickness / cos(theta_t):
- * T_c = exp(-absorption_c * L(theta_t)).
- */
 export function evaluateBeerLambertTransmittance(
     absorptionRgb: readonly [number, number, number],
     thickness: number,
@@ -507,31 +516,48 @@ export function evaluateSpectralRefraction(
     };
 }
 
-function getSurfaceGeometryBasis(surface: GlassSurface, size: number): SurfaceGeometryBasis {
-    const basisKey = `${surface}:${size}`;
+function getSurfaceGeometryBasis(
+    surface: GlassSurface,
+    size: number,
+    duffy = false,
+): SurfaceGeometryBasis {
+    const surfaceIndex = surfaceToIndex(surface);
+    const basisKey = ((size * 2 + (duffy ? 1 : 0)) * 8) + surfaceIndex;
     const existing = surfaceBasisCache.get(basisKey);
     if (existing) {
-        surfaceBasisCache.delete(basisKey);
-        surfaceBasisCache.set(basisKey, existing);
         return existing;
     }
+    const height = new Float32Array(size);
     const sinI = new Float32Array(size);
     const cosI = new Float32Array(size);
-    const scaledTilt = new Float32Array(size);
+    const taperMask = new Float32Array(size);
+    const meniscusTilt = new Float32Array(size);
     const normalHi = new Uint8Array(size);
     const normalLo = new Uint8Array(size);
     const invSpan = 1 / (size - 1);
     for (let index = 0; index < size; index++) {
-        const sample = evaluateSurfaceSample(index * invSpan, surface);
+        const coord = index * invSpan;
+        const depth = duffy ? coord * coord : coord;
+        const sample = evaluateSurfaceGeometrySample(depth, surface);
+        height[index] = sample.height;
         sinI[index] = sample.sinI;
         cosI[index] = sample.cosI;
-        scaledTilt[index] = sample.tilt * 0.52;
+        taperMask[index] = sample.taperMask;
+        meniscusTilt[index] = sample.tilt;
         const normal = encodeSignedUnit16(sample.xy);
         normalHi[index] = normal >>> 8;
         normalLo[index] = normal & 255;
     }
-    const basis: SurfaceGeometryBasis = { sinI, cosI, scaledTilt, normalHi, normalLo };
-    if (surfaceBasisCache.size >= 16) {
+    const basis: SurfaceGeometryBasis = {
+        height,
+        sinI,
+        cosI,
+        taperMask,
+        meniscusTilt,
+        normalHi,
+        normalLo,
+    };
+    if (surfaceBasisCache.size >= 24) {
         surfaceBasisCache.delete(surfaceBasisCache.keys().next().value!);
     }
     surfaceBasisCache.set(basisKey, basis);
@@ -586,13 +612,28 @@ export function evaluateChromaticDispersion(
     };
 }
 
-export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTICAL_LUT_SIZE): Uint8Array {
+function buildOpticalLutInternal(
+    surface: GlassSurface,
+    ior: number,
+    size: number,
+    duffy: boolean,
+): Uint8Array {
     if (!Number.isInteger(size) || size < 2) {
         throw new RangeError("Optical LUT size must be an integer of at least 2");
     }
     const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
     const roundedIor = Math.round(safeIor * 1000);
-    if (
+    if (duffy) {
+        if (
+            lastDuffyLutData !== null &&
+            surface === lastDuffyLutSurface &&
+            roundedIor === lastDuffyLutIorRounded &&
+            size === lastDuffyLutSize
+        ) {
+            return lastDuffyLutData;
+        }
+    } else if (
+        !duffy &&
         lastLutData !== null &&
         surface === lastLutSurface &&
         roundedIor === lastLutIorRounded &&
@@ -600,19 +641,25 @@ export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTIC
     ) {
         return lastLutData;
     }
-    const key = `${surface}:${roundedIor}:${size}`;
+    const surfaceIndex = surfaceToIndex(surface);
+    const key = (((roundedIor * 16384 + size) * 2) + (duffy ? 1 : 0)) * 8 + surfaceIndex;
     const cached = opticalLutCache.get(key);
     if (cached) {
-        opticalLutCache.delete(key);
-        opticalLutCache.set(key, cached);
-        lastLutSurface = surface;
-        lastLutIorRounded = roundedIor;
-        lastLutSize = size;
-        lastLutData = cached;
+        if (duffy) {
+            lastDuffyLutSurface = surface;
+            lastDuffyLutIorRounded = roundedIor;
+            lastDuffyLutSize = size;
+            lastDuffyLutData = cached;
+        } else {
+            lastLutSurface = surface;
+            lastLutIorRounded = roundedIor;
+            lastLutSize = size;
+            lastLutData = cached;
+        }
         return cached;
     }
-    const basis = getSurfaceGeometryBasis(surface, size);
-    const { sinI: sinIArr, cosI: cosIArr, scaledTilt: tiltArr, normalHi, normalLo } = basis;
+    const basis = getSurfaceGeometryBasis(surface, size, duffy);
+    const { sinI: sinIArr, cosI: cosIArr, meniscusTilt: tiltArr, normalHi, normalLo } = basis;
     const eta = 1 / (roundedIor / 1000);
     const data = new Uint8Array(size * 4);
     if (surface === "linear") {
@@ -622,7 +669,7 @@ export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTIC
         const cosT = Math.sqrt(1 - sinT * sinT);
         const sinDelta = sI * (cosT - eta * cI);
         const cosDelta = Math.max(0.55, cI * cosT + sI * sinT);
-        const tanDelta = sinDelta / cosDelta;
+        const tanDelta = 0.52 * (sinDelta / cosDelta);
         for (let index = 0; index < size; index++) {
             const displacement = Math.min(1, Math.max(-1, tiltArr[index]! * tanDelta));
             const offset = encodeSignedUnit16(displacement);
@@ -640,7 +687,7 @@ export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTIC
             const cosT = Math.sqrt(1 - sinT * sinT);
             const sinDelta = sI * (cosT - eta * cI);
             const cosDelta = Math.max(0.55, cI * cosT + sI * sinT);
-            const displacement = Math.min(1, Math.max(-1, tiltArr[index]! * (sinDelta / cosDelta)));
+            const displacement = Math.min(1, Math.max(-1, (0.52 * tiltArr[index]!) * (sinDelta / cosDelta)));
             const offset = encodeSignedUnit16(displacement);
             const baseIdx = index << 2;
             data[baseIdx] = normalHi[index]!;
@@ -653,18 +700,667 @@ export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTIC
         opticalLutCache.delete(opticalLutCache.keys().next().value!);
     }
     opticalLutCache.set(key, data);
-    lastLutSurface = surface;
-    lastLutIorRounded = roundedIor;
-    lastLutSize = size;
-    lastLutData = data;
+    if (duffy) {
+        lastDuffyLutSurface = surface;
+        lastDuffyLutIorRounded = roundedIor;
+        lastDuffyLutSize = size;
+        lastDuffyLutData = data;
+    } else {
+        lastLutSurface = surface;
+        lastLutIorRounded = roundedIor;
+        lastLutSize = size;
+        lastLutData = data;
+    }
     return data;
+}
+
+export function buildOpticalLut(surface: GlassSurface, ior: number, size = OPTICAL_LUT_SIZE): Uint8Array {
+    return buildOpticalLutInternal(surface, ior, size, false);
+}
+
+export function buildDuffyOpticalLut(surface: GlassSurface, ior: number, size = OPTICAL_LUT_SIZE): Uint8Array {
+    return buildOpticalLutInternal(surface, ior, size, true);
+}
+
+export function buildWebglOpticalLut(
+    surface: GlassSurface,
+    ior: number,
+    size = OPTICAL_LUT_SIZE,
+): Uint8Array {
+    if (!Number.isInteger(size) || size < 2) {
+        throw new RangeError("Optical LUT size must be an integer of at least 2");
+    }
+    const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
+    const roundedIor = Math.round(safeIor * 1000);
+    if (
+        lastWebglLutData !== null &&
+        surface === lastWebglLutSurface &&
+        roundedIor === lastWebglLutIorRounded &&
+        size === lastWebglLutSize
+    ) {
+        return lastWebglLutData;
+    }
+
+    const surfaceIndex = surfaceToIndex(surface);
+    const cacheKey = (roundedIor * 16384 + size) * 8 + surfaceIndex;
+    const cached = webglOpticalLutCache.get(cacheKey);
+    if (cached) {
+        lastWebglLutSurface = surface;
+        lastWebglLutIorRounded = roundedIor;
+        lastWebglLutSize = size;
+        lastWebglLutData = cached;
+        return cached;
+    }
+
+    const basis = getSurfaceGeometryBasis(surface, size, true);
+    const {
+        height: heightArr,
+        sinI: sinIArr,
+        cosI: cosIArr,
+        taperMask: taperArr,
+        meniscusTilt: meniscusArr,
+        normalHi,
+        normalLo,
+    } = basis;
+    const eta = 1 / (roundedIor / 1000);
+    const invUnitTanScale = 1 / WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE;
+    const invHeightScale = 1 / WEBGL_OPTICAL_LUT_HEIGHT_SCALE;
+    const row1ByteOffset = size << 2;
+    const data = new Uint8Array(size * 8);
+
+    if (surface === "linear") {
+        const sI = sinIArr[0]!;
+        const cI = cosIArr[0]!;
+        const sinT = Math.min(0.999, Math.max(-0.999, eta * sI));
+        const cosT = Math.sqrt(Math.max(1e-6, 1 - sinT * sinT));
+        const sinDelta = sI * cosT - cI * sinT;
+        const cosDelta = Math.max(1e-4, cI * cosT + sI * sinT);
+        const linearTanDelta = sinDelta / cosDelta;
+        for (let index = 0; index < size; index += 1) {
+            const unitTan = linearTanDelta * taperArr[index]!;
+            const unitTanEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, unitTan * invUnitTanScale)),
+            );
+            const heightEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, heightArr[index]! * invHeightScale)),
+            );
+            const meniscusEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, meniscusArr[index]!)),
+            );
+
+            const row0Idx = index << 2;
+            data[row0Idx] = normalHi[index]!;
+            data[row0Idx + 1] = normalLo[index]!;
+            data[row0Idx + 2] = unitTanEncoded >>> 8;
+            data[row0Idx + 3] = unitTanEncoded & 255;
+
+            const row1Idx = row1ByteOffset + row0Idx;
+            data[row1Idx] = heightEncoded >>> 8;
+            data[row1Idx + 1] = heightEncoded & 255;
+            data[row1Idx + 2] = meniscusEncoded >>> 8;
+            data[row1Idx + 3] = meniscusEncoded & 255;
+        }
+    } else {
+        for (let index = 0; index < size; index += 1) {
+            const sI = sinIArr[index]!;
+            const cI = cosIArr[index]!;
+            const sinT = Math.min(0.999, Math.max(-0.999, eta * sI));
+            const cosT = Math.sqrt(Math.max(1e-6, 1 - sinT * sinT));
+            const sinDelta = sI * cosT - cI * sinT;
+            const cosDelta = Math.max(1e-4, cI * cosT + sI * sinT);
+            const unitTan = (sinDelta / cosDelta) * taperArr[index]!;
+
+            const unitTanEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, unitTan * invUnitTanScale)),
+            );
+            const heightEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, heightArr[index]! * invHeightScale)),
+            );
+            const meniscusEncoded = encodeSignedUnit16(
+                Math.min(1, Math.max(-1, meniscusArr[index]!)),
+            );
+
+            const row0Idx = index << 2;
+            data[row0Idx] = normalHi[index]!;
+            data[row0Idx + 1] = normalLo[index]!;
+            data[row0Idx + 2] = unitTanEncoded >>> 8;
+            data[row0Idx + 3] = unitTanEncoded & 255;
+
+            const row1Idx = row1ByteOffset + row0Idx;
+            data[row1Idx] = heightEncoded >>> 8;
+            data[row1Idx + 1] = heightEncoded & 255;
+            data[row1Idx + 2] = meniscusEncoded >>> 8;
+            data[row1Idx + 3] = meniscusEncoded & 255;
+        }
+    }
+
+    if (webglOpticalLutCache.size >= 32) {
+        webglOpticalLutCache.delete(webglOpticalLutCache.keys().next().value!);
+    }
+    webglOpticalLutCache.set(cacheKey, data);
+    lastWebglLutSurface = surface;
+    lastWebglLutIorRounded = roundedIor;
+    lastWebglLutSize = size;
+    lastWebglLutData = data;
+    return data;
+}
+
+const DUFFY_BASIS_STEPS = 512;
+
+interface SvgDisplacementBasis {
+    readonly heightTan: Float32Array;
+    readonly unitTan: Float32Array;
+    readonly hullHeightTan: Float32Array;
+    readonly hullUnitTan: Float32Array;
+}
+
+function extractPositiveQuadrantHull(
+    xs: Float32Array,
+    ys: Float32Array,
+    sign: 1 | -1,
+): number[] {
+    const count = xs.length;
+    const indices = new Array<number>(count);
+    for (let index = 0; index < count; index += 1) {
+        indices[index] = index;
+    }
+    indices.sort((leftIdx, rightIdx) => {
+        const dx = sign * (xs[leftIdx]! - xs[rightIdx]!);
+        if (dx !== 0) return dx;
+        return sign * (ys[leftIdx]! - ys[rightIdx]!);
+    });
+
+    const upper: number[] = [];
+    for (let cursor = 0; cursor < count; cursor += 1) {
+        const pointIdx = indices[cursor]!;
+        const px = sign * xs[pointIdx]!;
+        const py = sign * ys[pointIdx]!;
+        while (upper.length >= 2) {
+            const prevIdx = upper[upper.length - 1]!;
+            const prev2Idx = upper[upper.length - 2]!;
+            const ax = sign * xs[prev2Idx]!;
+            const ay = sign * ys[prev2Idx]!;
+            const bx = sign * xs[prevIdx]!;
+            const by = sign * ys[prevIdx]!;
+            if ((bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0) {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(pointIdx);
+    }
+
+    let maxY = -Infinity;
+    const pareto: number[] = [];
+    for (let cursor = upper.length - 1; cursor >= 0; cursor -= 1) {
+        const pointIdx = upper[cursor]!;
+        const py = sign * ys[pointIdx]!;
+        if (py > maxY) {
+            maxY = py;
+            pareto.push(pointIdx);
+        }
+    }
+    return pareto;
+}
+
+const svgBasisCache = new Map<number, SvgDisplacementBasis>();
+
+const SVG_PEAK_CACHE_SLOTS = 16;
+const svgPeakCacheSurfaceIdx = new Int8Array(SVG_PEAK_CACHE_SLOTS).fill(-1);
+const svgPeakCacheIorRounded = new Int32Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheScaleInvariant = new Uint8Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheBezel = new Float64Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheThickness = new Float64Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheRatio = new Float64Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheResult = new Float64Array(SVG_PEAK_CACHE_SLOTS);
+let svgPeakCacheWriteCursor = 0;
+
+export function evaluateSvgSurfaceTerms(
+    depth: number,
+    surface: GlassSurface,
+    ior: number,
+): { unitTan: number; height: number } {
+    const clampedDepth = Math.min(0.999, Math.max(0.001, depth));
+    const complement = 1 - clampedDepth;
+    const oneMinusCompSq = Math.max(1e-6, clampedDepth * (2 - clampedDepth));
+
+    let height: number;
+    let slope: number;
+    if (surface === "convex_circle") {
+        height = Math.sqrt(oneMinusCompSq);
+        slope = complement / height;
+    } else if (surface === "linear") {
+        height = clampedDepth;
+        slope = 1;
+    } else if (surface === "lip") {
+        height = Math.max(0, clampedDepth * (1.2 + clampedDepth * (1.8 - 2 * clampedDepth)));
+        slope = 1.2 + clampedDepth * (3.6 - 6 * clampedDepth);
+    } else if (surface === "concave") {
+        const convexHeight = Math.sqrt(oneMinusCompSq);
+        height = Math.max(0, 1 - convexHeight);
+        slope = -(complement / convexHeight);
+    } else {
+        const complementSq = complement * complement;
+        const oneMinusCompQ4 = Math.max(1e-6, oneMinusCompSq * (1 + complementSq));
+        const circleHeight = Math.sqrt(oneMinusCompSq);
+        const squircleRoot = Math.sqrt(oneMinusCompQ4);
+        const squircleHeight = Math.sqrt(squircleRoot);
+        height = 0.30 * circleHeight + 0.70 * squircleHeight;
+        slope = complement * (0.30 / circleHeight + (0.70 * complementSq) / (squircleRoot * squircleHeight));
+    }
+
+    const fade = Math.min(1, Math.max(0, (depth - 0.90) * 10));
+    const taperMask = 1 - fade * fade * (3 - 2 * fade);
+    const invNorm = 1 / Math.sqrt(1 + slope * slope);
+    const sinI = slope * invNorm;
+    const cosI = invNorm;
+    const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
+    const eta = 1 / safeIor;
+    const sinT = Math.min(0.999, Math.max(-0.999, eta * sinI));
+    const cosT = Math.sqrt(Math.max(1e-6, 1 - sinT * sinT));
+    const sinDelta = sinI * cosT - cosI * sinT;
+    const cosDelta = Math.max(1e-4, cosI * cosT + sinI * sinT);
+    return {
+        unitTan: (sinDelta / cosDelta) * taperMask,
+        height,
+    };
+}
+
+export function evaluateSvgRawDisplacement(
+    depth: number,
+    surface: GlassSurface,
+    bezel: number,
+    thickness: number,
+    ior: number,
+): number {
+    const terms = evaluateSvgSurfaceTerms(depth, surface, ior);
+    return (bezel * terms.height + thickness) * terms.unitTan;
+}
+
+export function resolveSvgPeakDisplacement(
+    surface: GlassSurface,
+    bezel: number,
+    thickness: number,
+    ior: number,
+): number {
+    const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
+    const roundedIor = Math.round(safeIor * 1000);
+    const surfaceIndex = surfaceToIndex(surface);
+    const canScaleRatio = bezel > 1e-6;
+    const ratio = canScaleRatio ? thickness / bezel : 0;
+
+    for (let slot = 0; slot < SVG_PEAK_CACHE_SLOTS; slot += 1) {
+        if (
+            svgPeakCacheSurfaceIdx[slot] === surfaceIndex &&
+            svgPeakCacheIorRounded[slot] === roundedIor
+        ) {
+            if (canScaleRatio && svgPeakCacheScaleInvariant[slot] === 1) {
+                const cachedRatio = svgPeakCacheRatio[slot]!;
+                if (
+                    cachedRatio === ratio ||
+                    Math.abs(ratio - cachedRatio) <= 1e-12 * Math.max(1, Math.abs(ratio))
+                ) {
+                    return Math.max(1e-4, bezel * svgPeakCacheResult[slot]!);
+                }
+            } else if (
+                svgPeakCacheScaleInvariant[slot] === 0 &&
+                svgPeakCacheBezel[slot] === bezel &&
+                svgPeakCacheThickness[slot] === thickness
+            ) {
+                return svgPeakCacheResult[slot]!;
+            }
+        }
+    }
+
+    const cacheKey = roundedIor * 8 + surfaceIndex;
+    let basis = svgBasisCache.get(cacheKey);
+    if (!basis) {
+        const geomBasis = getSurfaceGeometryBasis(surface, DUFFY_BASIS_STEPS, true);
+        const { height: heightArr, sinI: sinIArr, cosI: cosIArr, taperMask: taperArr } = geomBasis;
+        const heightTan = new Float32Array(DUFFY_BASIS_STEPS);
+        const unitTan = new Float32Array(DUFFY_BASIS_STEPS);
+        const eta = 1 / safeIor;
+        for (let stepIndex = 0; stepIndex < DUFFY_BASIS_STEPS; stepIndex += 1) {
+            const sI = sinIArr[stepIndex]!;
+            const cI = cosIArr[stepIndex]!;
+            const sinT = Math.min(0.999, Math.max(-0.999, eta * sI));
+            const cosT = Math.sqrt(Math.max(1e-6, 1 - sinT * sinT));
+            const sinDelta = sI * cosT - cI * sinT;
+            const cosDelta = Math.max(1e-4, cI * cosT + sI * sinT);
+            const uTan = (sinDelta / cosDelta) * taperArr[stepIndex]!;
+            unitTan[stepIndex] = uTan;
+            heightTan[stepIndex] = heightArr[stepIndex]! * uTan;
+        }
+        const posHull = extractPositiveQuadrantHull(unitTan, heightTan, 1);
+        const negHull = extractPositiveQuadrantHull(unitTan, heightTan, -1);
+        const hullCount = posHull.length + negHull.length;
+        const hullHeightTan = new Float32Array(hullCount);
+        const hullUnitTan = new Float32Array(hullCount);
+        let writeIdx = 0;
+        for (let idx = 0; idx < posHull.length; idx += 1) {
+            const pointIdx = posHull[idx]!;
+            hullHeightTan[writeIdx] = heightTan[pointIdx]!;
+            hullUnitTan[writeIdx] = unitTan[pointIdx]!;
+            writeIdx += 1;
+        }
+        for (let idx = 0; idx < negHull.length; idx += 1) {
+            const pointIdx = negHull[idx]!;
+            hullHeightTan[writeIdx] = heightTan[pointIdx]!;
+            hullUnitTan[writeIdx] = unitTan[pointIdx]!;
+            writeIdx += 1;
+        }
+        if (svgBasisCache.size >= 32) {
+            svgBasisCache.delete(svgBasisCache.keys().next().value!);
+        }
+        basis = { heightTan, unitTan, hullHeightTan, hullUnitTan };
+        svgBasisCache.set(cacheKey, basis);
+    }
+
+    let maxAbsDisplacement = 0;
+    const scanHeightTan = bezel >= 0 && thickness >= 0 ? basis.hullHeightTan : basis.heightTan;
+    const scanUnitTan = bezel >= 0 && thickness >= 0 ? basis.hullUnitTan : basis.unitTan;
+    const scanLength = scanHeightTan.length;
+    if (canScaleRatio) {
+        for (let stepIndex = 0; stepIndex < scanLength; stepIndex += 1) {
+            const unitDisp = scanHeightTan[stepIndex]! + ratio * scanUnitTan[stepIndex]!;
+            const absUnitDisp = unitDisp < 0 ? -unitDisp : unitDisp;
+            if (absUnitDisp > maxAbsDisplacement) {
+                maxAbsDisplacement = absUnitDisp;
+            }
+        }
+        const slot = svgPeakCacheWriteCursor;
+        svgPeakCacheWriteCursor = (slot + 1) & (SVG_PEAK_CACHE_SLOTS - 1);
+        svgPeakCacheSurfaceIdx[slot] = surfaceIndex;
+        svgPeakCacheIorRounded[slot] = roundedIor;
+        svgPeakCacheScaleInvariant[slot] = 1;
+        svgPeakCacheRatio[slot] = ratio;
+        svgPeakCacheResult[slot] = maxAbsDisplacement;
+        return Math.max(1e-4, bezel * maxAbsDisplacement);
+    }
+
+    for (let stepIndex = 0; stepIndex < scanLength; stepIndex += 1) {
+        const displacement = bezel * scanHeightTan[stepIndex]! + thickness * scanUnitTan[stepIndex]!;
+        const absDisplacement = displacement < 0 ? -displacement : displacement;
+        if (absDisplacement > maxAbsDisplacement) {
+            maxAbsDisplacement = absDisplacement;
+        }
+    }
+    const result = Math.max(1e-4, maxAbsDisplacement);
+    const slot = svgPeakCacheWriteCursor;
+    svgPeakCacheWriteCursor = (slot + 1) & (SVG_PEAK_CACHE_SLOTS - 1);
+    svgPeakCacheSurfaceIdx[slot] = surfaceIndex;
+    svgPeakCacheIorRounded[slot] = roundedIor;
+    svgPeakCacheScaleInvariant[slot] = 0;
+    svgPeakCacheBezel[slot] = bezel;
+    svgPeakCacheThickness[slot] = thickness;
+    svgPeakCacheResult[slot] = result;
+    return result;
+}
+
+export interface SeparableGaussianKernel {
+    readonly centerWeight: number;
+    readonly offset1: number;
+    readonly offset2: number;
+    readonly offset3: number;
+    readonly offset4: number;
+    readonly weight1: number;
+    readonly weight2: number;
+    readonly weight3: number;
+    readonly weight4: number;
+    readonly tapCount: number;
+}
+
+const IDENTITY_GAUSSIAN_KERNEL: SeparableGaussianKernel = Object.freeze({
+    centerWeight: 1,
+    offset1: 0,
+    offset2: 0,
+    offset3: 0,
+    offset4: 0,
+    weight1: 0,
+    weight2: 0,
+    weight3: 0,
+    weight4: 0,
+    tapCount: 1,
+});
+
+const separableKernelCache = new Map<number, SeparableGaussianKernel>();
+const MAX_SEPARABLE_KERNEL_CACHE = 128;
+
+function solveMaxEntropyGaussianBeta(targetVariance: number, discreteRadius: number): number {
+    const maxAchievableVariance = (discreteRadius * (discreteRadius + 1)) / 3;
+    if (targetVariance >= maxAchievableVariance * (1 - 1e-9)) {
+        return 0;
+    }
+    const evalMoments = (beta: number): { variance: number; derivative: number } => {
+        let weightSum = 1;
+        let secondMomentSum = 0;
+        let fourthMomentSum = 0;
+        for (let distance = 1; distance <= discreteRadius; distance += 1) {
+            const distSq = distance * distance;
+            const weight = Math.exp(-beta * distSq);
+            weightSum += 2 * weight;
+            secondMomentSum += 2 * weight * distSq;
+            fourthMomentSum += 2 * weight * distSq * distSq;
+        }
+        const variance = secondMomentSum / weightSum;
+        const fourthMoment = fourthMomentSum / weightSum;
+        return {
+            variance,
+            derivative: -(fourthMoment - variance * variance),
+        };
+    };
+
+    let betaLow = 0;
+    let betaHigh = Math.max(1 / (2 * targetVariance), 1);
+    while (evalMoments(betaHigh).variance > targetVariance && betaHigh < 1e6) {
+        betaHigh *= 2;
+    }
+
+    let beta = Math.min(betaHigh, Math.max(betaLow, 1 / (2 * targetVariance)));
+    const tolerance = 1e-12 * targetVariance;
+    for (let iteration = 0; iteration < 16; iteration += 1) {
+        const { variance, derivative } = evalMoments(beta);
+        const residual = variance - targetVariance;
+        if (Math.abs(residual) <= tolerance) {
+            break;
+        }
+        if (residual > 0) {
+            betaLow = beta;
+        } else {
+            betaHigh = beta;
+        }
+        const newtonStep =
+            derivative < -1e-18 ? beta - residual / derivative : (betaLow + betaHigh) * 0.5;
+        beta =
+            newtonStep > betaLow && newtonStep < betaHigh
+                ? newtonStep
+                : (betaLow + betaHigh) * 0.5;
+    }
+    return beta;
+}
+
+export function buildSeparableGaussianKernel(sigmaTexels: number): SeparableGaussianKernel {
+    if (!Number.isFinite(sigmaTexels) || sigmaTexels <= 0.05) {
+        return IDENTITY_GAUSSIAN_KERNEL;
+    }
+    const quantizedKey = Math.round(sigmaTexels * 200);
+    const cached = separableKernelCache.get(quantizedKey);
+    if (cached) return cached;
+
+    const effectiveSigma = quantizedKey / 200;
+    const pairCount =
+        effectiveSigma <= 0.85 ? 1 : effectiveSigma <= 1.65 ? 2 : effectiveSigma <= 2.55 ? 3 : 4;
+    const discreteRadius = pairCount * 2;
+    const optimalBeta = solveMaxEntropyGaussianBeta(effectiveSigma * effectiveSigma, discreteRadius);
+
+    const rawWeights = new Float64Array(discreteRadius + 1);
+    rawWeights[0] = 1;
+    let weightSum = 1;
+    for (let distance = 1; distance <= discreteRadius; distance += 1) {
+        const rawWeight = Math.exp(-(distance * distance) * optimalBeta);
+        rawWeights[distance] = rawWeight;
+        weightSum += 2 * rawWeight;
+    }
+    const invWeightSum = 1 / weightSum;
+    const centerWeight = rawWeights[0]! * invWeightSum;
+
+    let offset1 = 0;
+    let offset2 = 0;
+    let offset3 = 0;
+    let offset4 = 0;
+    let weight1 = 0;
+    let weight2 = 0;
+    let weight3 = 0;
+    let weight4 = 0;
+
+    for (let pairIdx = 1; pairIdx <= pairCount; pairIdx += 1) {
+        const innerTap = pairIdx * 2 - 1;
+        const outerTap = pairIdx * 2;
+        const innerWeight = rawWeights[innerTap]! * invWeightSum;
+        const outerWeight = rawWeights[outerTap]! * invWeightSum;
+        const combinedWeight = innerWeight + outerWeight;
+        const combinedOffset =
+            combinedWeight > 1e-7
+                ? (innerWeight * innerTap + outerWeight * outerTap) / combinedWeight
+                : innerTap;
+        if (pairIdx === 1) {
+            offset1 = combinedOffset;
+            weight1 = combinedWeight;
+        } else if (pairIdx === 2) {
+            offset2 = combinedOffset;
+            weight2 = combinedWeight;
+        } else if (pairIdx === 3) {
+            offset3 = combinedOffset;
+            weight3 = combinedWeight;
+        } else {
+            offset4 = combinedOffset;
+            weight4 = combinedWeight;
+        }
+    }
+
+    const kernel: SeparableGaussianKernel = {
+        centerWeight,
+        offset1,
+        offset2,
+        offset3,
+        offset4,
+        weight1,
+        weight2,
+        weight3,
+        weight4,
+        tapCount: 1 + pairCount * 2,
+    };
+    if (separableKernelCache.size >= MAX_SEPARABLE_KERNEL_CACHE) {
+        separableKernelCache.delete(separableKernelCache.keys().next().value!);
+    }
+    separableKernelCache.set(quantizedKey, kernel);
+    return kernel;
+}
+
+export interface WebglBlurSamplingParams {
+    shaderSigmaPx: number;
+    blurOffset1X: number;
+    blurOffset1Y: number;
+    blurOffset2X: number;
+    blurOffset2Y: number;
+    clampNeeded: boolean;
+}
+
+export function resolveWebglBlurSamplingParams(
+    targetBlurPx: number,
+    preBlurVarianceSrcPxSq: number,
+    frameWidth: number,
+    frameHeight: number,
+    relX: number,
+    relY: number,
+    relW: number,
+    relH: number,
+    sceneCanvasWidth: number,
+    sceneCanvasHeight: number,
+    out?: WebglBlurSamplingParams,
+): WebglBlurSamplingParams {
+    const target: WebglBlurSamplingParams = out ?? {
+        shaderSigmaPx: 0,
+        blurOffset1X: 0,
+        blurOffset1Y: 0,
+        blurOffset2X: 0,
+        blurOffset2Y: 0,
+        clampNeeded: false,
+    };
+    const safeBlurPx = targetBlurPx > 0 ? targetBlurPx : 0;
+    let shaderSigmaPx = safeBlurPx;
+    if (safeBlurPx > 0 && preBlurVarianceSrcPxSq > 0 && sceneCanvasWidth > 0 && sceneCanvasHeight > 0) {
+        const invFrameWidth = 1 / Math.max(1, frameWidth);
+        const invFrameHeight = 1 / Math.max(1, frameHeight);
+        const texelsPerCssX = Math.abs(relW) * sceneCanvasWidth * invFrameWidth;
+        const texelsPerCssY = Math.abs(relH) * sceneCanvasHeight * invFrameHeight;
+        const texelScaleSq = Math.max(1e-6, texelsPerCssX * texelsPerCssY);
+        const preBlurVarianceCssPxSq = preBlurVarianceSrcPxSq / texelScaleSq;
+        const remainingVar = safeBlurPx * safeBlurPx - preBlurVarianceCssPxSq;
+        shaderSigmaPx = remainingVar > 0 ? Math.sqrt(remainingVar) : 0;
+    }
+
+    if (shaderSigmaPx <= 0) {
+        target.shaderSigmaPx = 0;
+        target.blurOffset1X = 0;
+        target.blurOffset1Y = 0;
+        target.blurOffset2X = 0;
+        target.blurOffset2Y = 0;
+        target.clampNeeded =
+            relX < 0.002 ||
+            relX + relW > 0.998 ||
+            relY < 0.002 ||
+            relY + relH > 0.998;
+        return target;
+    }
+
+    const blurUvX = (relW / Math.max(1, frameWidth)) * shaderSigmaPx;
+    const blurUvY = (relH / Math.max(1, frameHeight)) * shaderSigmaPx;
+    const blurOffset1X = blurUvX * 0.9299;
+    const blurOffset1Y = blurUvY * 0.3676;
+    const blurOffset2X = -blurUvX * 0.3676;
+    const blurOffset2Y = blurUvY * 0.9299;
+
+    const absB1X = blurOffset1X < 0 ? -blurOffset1X : blurOffset1X;
+    const absB1Y = blurOffset1Y < 0 ? -blurOffset1Y : blurOffset1Y;
+    const absB2X = blurOffset2X < 0 ? -blurOffset2X : blurOffset2X;
+    const absB2Y = blurOffset2Y < 0 ? -blurOffset2Y : blurOffset2Y;
+    const SQRT3 = 1.7320508075688772;
+    const padX = Math.max(3.0 * absB1X, 3.0 * absB2X, SQRT3 * (absB1X + absB2X));
+    const padY = Math.max(3.0 * absB1Y, 3.0 * absB2Y, SQRT3 * (absB1Y + absB2Y));
+
+    target.shaderSigmaPx = shaderSigmaPx;
+    target.blurOffset1X = blurOffset1X;
+    target.blurOffset1Y = blurOffset1Y;
+    target.blurOffset2X = blurOffset2X;
+    target.blurOffset2Y = blurOffset2Y;
+    target.clampNeeded =
+        relX - padX < 0.002 ||
+        relX + relW + padX > 0.998 ||
+        relY - padY < 0.002 ||
+        relY + relH + padY > 0.998;
+    return target;
 }
 
 export function resetOpticalLutCacheForTesting(): void {
     opticalLutCache.clear();
+    webglOpticalLutCache.clear();
     surfaceBasisCache.clear();
+    svgBasisCache.clear();
+    separableKernelCache.clear();
+    svgPeakCacheSurfaceIdx.fill(-1);
+    svgPeakCacheWriteCursor = 0;
     lastLutSurface = "";
     lastLutIorRounded = -1;
     lastLutSize = 0;
     lastLutData = null;
+    lastDuffyLutSurface = "";
+    lastDuffyLutIorRounded = -1;
+    lastDuffyLutSize = 0;
+    lastDuffyLutData = null;
+    lastWebglLutSurface = "";
+    lastWebglLutIorRounded = -1;
+    lastWebglLutSize = 0;
+    lastWebglLutData = null;
 }

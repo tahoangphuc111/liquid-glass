@@ -302,6 +302,39 @@ describe("SVG displacement filter builder", () => {
         expect(panelRecord!.archetype!.effectiveScale).toBeGreaterThan(1.5);
         expect(panelRecord!.archetype!.blob.size).toBeGreaterThan(64);
         releaseSharedFilter("large_panel_within_wasm_cap", panelRecord ?? undefined);
+
+        const oversizedRecT0 = acquireSharedFilter(
+            {
+                sharedKey: "oversized_clamp_t0",
+                config: resolveGlassConfig({ radius: 20, blur: 4 }),
+                w: 1200,
+                h: 800,
+                radius: 20,
+                surface: "convex_squircle",
+                rasterScale: 2,
+                halfMinDim: 400,
+                svgDefs,
+            },
+            0,
+        );
+        const oversizedRecCloned = acquireSharedFilter(
+            {
+                sharedKey: "oversized_clamp_cloned",
+                config: resolveGlassConfig({ radius: 20, blur: 4 }),
+                w: 1200,
+                h: 800,
+                radius: 20,
+                surface: "convex_squircle",
+                rasterScale: 2,
+                halfMinDim: 400,
+                svgDefs,
+            },
+            0,
+        );
+        expect(oversizedRecCloned?.archetype).toBe(oversizedRecT0?.archetype);
+        expect(oversizedRecT0!.archetype!.targetW * oversizedRecT0!.archetype!.targetH).toBeLessThanOrEqual(136_000);
+        disposeSharedFilter("oversized_clamp_t0", true);
+        disposeSharedFilter("oversized_clamp_cloned", true);
     });
 
     it("recycles standard SVG filter DOM subtrees across filter evictions", () => {
@@ -596,7 +629,6 @@ describe("SVG displacement filter builder", () => {
         expect(highPasses[1]).toBeCloseTo(expectedHigh.blueScale, 2);
         expect(highPasses[1]! - highPasses[0]!).toBeGreaterThan(lowPasses[1]! - lowPasses[0]!);
 
-        // High-IOR effectiveChroma > 1 must not be re-clamped and must remain within travel caps.
         const svgDefs = document.createElementNS(SVG_NS, "defs");
         const diamondCapRecord = acquireSharedFilter({
             sharedKey: "diamond_high_chroma_cap",

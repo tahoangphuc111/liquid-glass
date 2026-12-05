@@ -94,14 +94,29 @@ function updateInstanceOptions(
     }
 }
 
-function applyGlassToElement(
+interface PreparedGlassApplication {
+    element: HTMLElement;
+    existing: LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance | undefined;
+    resolvedOptions: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions;
+    isRangeInput: boolean;
+    isSwitch: boolean;
+    controllerOptions: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions;
+}
+
+function prepareGlassApplication(
     element: HTMLElement,
-    options: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions = {},
-): LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance {
+    options: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions,
+): PreparedGlassApplication {
     const existing = activeGlassInstances.get(element);
     if (existing) {
-        updateInstanceOptions(existing, options);
-        return existing;
+        return {
+            element,
+            existing,
+            resolvedOptions: options,
+            isRangeInput: false,
+            isSwitch: false,
+            controllerOptions: options,
+        };
     }
 
     const attrOverrides = parseElementGlassAttributes(element);
@@ -118,11 +133,33 @@ function applyGlassToElement(
         element.type === "range";
 
     const isSwitch = !isRangeInput && isSwitchContainer(element, resolvedOptions);
+    const controllerOptions =
+        isRangeInput || isSwitch ? resolvedOptions : inferMinimalOptions(element, resolvedOptions);
+    return {
+        element,
+        existing: undefined,
+        resolvedOptions,
+        isRangeInput,
+        isSwitch,
+        controllerOptions,
+    };
+}
+
+function commitGlassApplication(
+    prepared: PreparedGlassApplication,
+    options: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions,
+): LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance {
+    const { element, existing, isRangeInput, isSwitch, controllerOptions } = prepared;
+    if (existing) {
+        updateInstanceOptions(existing, options);
+        return existing;
+    }
+
     const baseInstance = isRangeInput
-        ? createGlassSlider(element, resolvedOptions as LiquidGlassSliderOptions)
+        ? createGlassSlider(element as HTMLInputElement, controllerOptions as LiquidGlassSliderOptions)
         : isSwitch
-          ? createGlassSwitch(element, resolvedOptions as LiquidGlassSwitchOptions)
-          : createLiquidGlass(element, inferMinimalOptions(element, resolvedOptions));
+          ? createGlassSwitch(element, controllerOptions as LiquidGlassSwitchOptions)
+          : createLiquidGlass(element, controllerOptions);
 
     const wrappedObj: Record<string, unknown> = {
         get element() {
@@ -179,6 +216,13 @@ function applyGlassToElement(
     return wrappedInstance;
 }
 
+function applyGlassToElement(
+    element: HTMLElement,
+    options: LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions = {},
+): LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance {
+    return commitGlassApplication(prepareGlassApplication(element, options), options);
+}
+
 export function glassEffect(
     target: HTMLInputElement,
     options?: LiquidGlassSliderOptions,
@@ -203,20 +247,27 @@ export function glassEffect(
         return applyGlassToElement(target, options);
     }
 
-    const instances: Array<LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance> = [];
+    const prepared: PreparedGlassApplication[] = [];
     if (typeof target === "string") {
         if (typeof document !== "undefined") {
             const matched = document.querySelectorAll<HTMLElement>(target);
             for (const element of matched) {
-                if (element instanceof HTMLElement) instances.push(applyGlassToElement(element, options));
+                if (element instanceof HTMLElement) {
+                    prepared.push(prepareGlassApplication(element, options));
+                }
             }
         }
     } else {
         for (const el of new Set(target as Iterable<HTMLElement>)) {
             if (typeof HTMLElement === "undefined" || el instanceof HTMLElement) {
-                instances.push(applyGlassToElement(el, options));
+                prepared.push(prepareGlassApplication(el, options));
             }
         }
+    }
+    const instances: Array<LiquidGlassInstance | LiquidGlassSwitchInstance | LiquidGlassSliderInstance> =
+        new Array(prepared.length);
+    for (let index = 0; index < prepared.length; index += 1) {
+        instances[index] = commitGlassApplication(prepared[index]!, options);
     }
 
     const forEachInstance = (

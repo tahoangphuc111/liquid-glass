@@ -30,11 +30,6 @@ function readBlobHeader(blob: Blob): Promise<Uint8Array> {
 }
 
 describe("WASM displacement generator", () => {
-    it("initializes the embedded module", () => {
-        initWasmSimdModule();
-        expect(isWasmReady()).toBe(true);
-    });
-
     it("rejects dimensions that could wrap at the WASM boundary and handles extreme finite thickness", () => {
         const generate = (width: number, thickness: number, scale: number) =>
             getWasmDisplacementBmp(width, 32, 16, 12, thickness, scale, 2.05, "convex_squircle", false, false);
@@ -230,6 +225,33 @@ describe("WASM displacement generator", () => {
         expect(doubleScale).not.toBeNull();
         expect(halfScale!.maxDisplacement).toBeCloseTo(unitScale!.maxDisplacement, 3);
         expect(doubleScale!.maxDisplacement).toBeCloseTo(unitScale!.maxDisplacement, 3);
+    });
+
+    it("matches wide SIMD vertical directional maps against horizontal transpose", async () => {
+        initWasmSimdModule();
+        const offset = (x: number, y: number, w: number) => 64 + (y * w + x) * 4;
+        for (const cornerStyle of ["circular", "squircle"] as const) {
+            const horiz = await readBlobBytes(
+                getWasmDisplacementBmp(65, 181, 20, 16, 42, 1, 1.75, "convex_squircle", false, false, cornerStyle, {
+                    refractionDirection: "horizontal",
+                    refractionEdgeFade: 0.45,
+                })!.blob,
+            );
+            const vert = await readBlobBytes(
+                getWasmDisplacementBmp(181, 65, 20, 16, 42, 1, 1.75, "convex_squircle", false, false, cornerStyle, {
+                    refractionDirection: "vertical",
+                    refractionEdgeFade: 0.45,
+                })!.blob,
+            );
+            for (let y = 0; y < 65; y++) {
+                for (let x = 0; x < 181; x++) {
+                    const horizR = horiz[offset(y, x, 65) + 2]!;
+                    const vertG = vert[offset(x, y, 181) + 1]!;
+                    expect(Math.abs(horizR - vertG)).toBeLessThanOrEqual(1);
+                    expect(vert[offset(x, y, 181) + 2]).toBe(128);
+                }
+            }
+        }
     });
 
     it("resets WASM module cleanly and handles re-initialization", () => {

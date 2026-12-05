@@ -84,7 +84,8 @@ function promoteStandbyIfPossible(): void {
     promotingStandby = true;
     let failedTokens: Set<symbol> | undefined;
     try {
-        while (activeEntries.size < resolveMaxActiveContexts()) {
+        const maxContexts = resolveMaxActiveContexts();
+        while (activeEntries.size < maxContexts) {
             const candidate = findBestStandbyCandidate(failedTokens);
             if (!candidate) break;
             standbyEntries.delete(candidate.token);
@@ -105,8 +106,6 @@ export function acquireWebglSlot(entry: WebglPoolEntry, allowEvictVisible = !use
     standbyEntries.delete(entry.token);
 
     if (activeEntries.has(entry.token)) {
-        activeEntries.delete(entry.token);
-        activeEntries.set(entry.token, entry);
         return true;
     }
 

@@ -2,6 +2,21 @@
 
 All notable changes to `@tahoangphuc111/liquid-glass` are documented in this file.
 
+## [0.6.0] - 2026-12-05
+
+### Added
+- `buildDuffyOpticalLut` export for Duffy-regularized optical lookup tables with improved outer-rim interpolation accuracy.
+- Lazy separable Gaussian blur pyramid and variance-exact maximum-entropy kernels in WebGL for smooth multi-scale blur and hollow interior rendering.
+- Two-row Duffy WebGL optical LUTs, Degree-7 13-tap and 5-tap Stroud Gaussian cubature, and permutation-invariant multi-body coalescence junctions.
+
+### Changed
+- Optimized WASM SIMD displacement map generation with scale-invariant refraction caching, Duffy-regularized tables, monotonic corner arc sweeps, and wide SIMD directional maps.
+- Improved WebGL optical transfer rim packing, SVG filter sharing across blur levels, shared spring `requestAnimationFrame` batching, and telemetry bounce-back cooldown backoff.
+- Accelerated DOM scene capture, CSS Color 4 parsing, bracketed secant text wrapping, and two-phase spatial coalescence queries.
+
+### Fixed
+- Guarded prototype color keys and `color-mix` syntax in CSS color parsing, restored pre-existing `aria-orientation` on switch destroy, and ignored non-visual ARIA/tabindex mutations during scene capture.
+
 ## [0.5.0] - 2026-11-25
 
 ### Added

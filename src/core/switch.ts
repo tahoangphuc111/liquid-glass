@@ -312,6 +312,7 @@ export function createGlassSwitch(
     if (assignedRole) {
         element.setAttribute("role", "tablist");
     }
+    const originalAriaOrientation = element.getAttribute("aria-orientation");
 
     let itemSelector = options.itemSelector ?? DEFAULT_ITEM_SELECTOR;
     let isVertical = options.orientation === "vertical";
@@ -748,6 +749,9 @@ export function createGlassSwitch(
         spatialAnchors = isMonotonicLeft
             ? anchors
             : [...anchors].sort((first, second) => first.left - second.left);
+        if (hasLayoutGeometry) {
+            anchorsDirty = false;
+        }
         if (spatialAnchors.length < 2) {
             cachedTravelSpan = spatialAnchors[0]?.width ?? FALLBACK_ITEM_WIDTH_PX;
         } else {
@@ -1078,9 +1082,9 @@ export function createGlassSwitch(
         }
     }
 
-    function checkSettled(restingSwell: number): boolean {
+    function checkSettled(restingSwell: number, nowMs = performance.now()): boolean {
         if (isDragging && Math.abs(smoothedDragVel) >= 0.005) return false;
-        if (performance.now() < holdSwellUntil) {
+        if (nowMs < holdSwellUntil) {
             return false;
         }
 
@@ -1093,13 +1097,13 @@ export function createGlassSwitch(
         return isPosSettled && isSwellSettled && isWobbleSettled;
     }
 
-    function stepPhysics(dt: number): void {
+    function stepPhysics(dt: number, nowMs = performance.now()): void {
         if (anchors.length === 0) {
             return;
         }
 
         syncPropagator(dt);
-        const isHoldingSwell = performance.now() < holdSwellUntil;
+        const isHoldingSwell = nowMs < holdSwellUntil;
 
         if (!isDragging) {
             const dispPos = posX - targetPosX;
@@ -1192,9 +1196,9 @@ export function createGlassSwitch(
         const dt = Math.min(0.064, Math.max(0.001, (timestamp - lastFrameTime) * 0.001));
         lastFrameTime = timestamp;
 
-        stepPhysics(dt);
+        stepPhysics(dt, timestamp);
 
-        if (checkSettled(targetSwell)) {
+        if (checkSettled(targetSwell, timestamp)) {
             if (isDragging) smoothedDragVel = 0;
             settleGlider(targetSwell);
             return;
@@ -1503,24 +1507,39 @@ export function createGlassSwitch(
     }
 
     function handleKeyDown(event: KeyboardEvent): void {
-        measureAnchors();
+        const key = event.key;
+        if (
+            key !== "ArrowRight" &&
+            key !== "ArrowLeft" &&
+            key !== "ArrowDown" &&
+            key !== "ArrowUp" &&
+            key !== "Home" &&
+            key !== "End" &&
+            key !== "Enter" &&
+            key !== " "
+        ) {
+            return;
+        }
+        if (anchorsDirty || anchors.length === 0) {
+            measureAnchors();
+        }
         if (anchors.length === 0) {
             return;
         }
 
         let targetIndex = -1;
-        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        if (key === "ArrowRight" || key === "ArrowLeft") {
             const rtl = !isVertical && getComputedStyle(element).direction === "rtl";
-            const step = (event.key === "ArrowRight") !== rtl ? 1 : -1;
+            const step = (key === "ArrowRight") !== rtl ? 1 : -1;
             targetIndex = findEnabledAnchorIndex(currentIndex + step, step);
-        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            const step = event.key === "ArrowDown" ? 1 : -1;
+        } else if (key === "ArrowDown" || key === "ArrowUp") {
+            const step = key === "ArrowDown" ? 1 : -1;
             targetIndex = findEnabledAnchorIndex(currentIndex + step, step);
-        } else if (event.key === "Home") {
+        } else if (key === "Home") {
             targetIndex = findEnabledAnchorIndex(0, 1);
-        } else if (event.key === "End") {
+        } else if (key === "End") {
             targetIndex = findEnabledAnchorIndex(anchors.length - 1, -1);
-        } else if (event.key === "Enter" || event.key === " ") {
+        } else {
             const matched = resolveHitAnchor(event.target as HTMLElement | null);
             const tagName = (event.target as HTMLElement | null)?.tagName;
             if (
@@ -1543,6 +1562,7 @@ export function createGlassSwitch(
         anchors[targetIndex]?.element.focus();
     }
 
+    let anchorsDirty = true;
     measureAnchors();
 
     isSwitchInitialized = true;
@@ -1575,6 +1595,7 @@ export function createGlassSwitch(
     }
 
     function scheduleLayoutRefresh(): void {
+        anchorsDirty = true;
         if (isDestroyed || layoutRefreshRaf !== null) return;
         layoutRefreshRaf = requestAnimationFrame(() => {
             layoutRefreshRaf = null;
@@ -1618,7 +1639,10 @@ export function createGlassSwitch(
                     break;
                 }
             }
-            if (relevant) refreshAnchorLayout();
+            if (relevant) {
+                anchorsDirty = true;
+                refreshAnchorLayout();
+            }
         });
         switchMutationObserver.observe(element, {
             childList: true,
@@ -1644,7 +1668,7 @@ export function createGlassSwitch(
         setValue(value: string, animate = true): void {
             if (isDestroyed) return;
             pendingWantedValue = undefined;
-            measureAnchors();
+            if (anchorsDirty || anchors.length === 0) measureAnchors();
             const foundIndex = anchorIndexByValue.get(value);
             if (foundIndex !== undefined) {
                 if (!isItemDisabled(anchors[foundIndex]!.element)) {
@@ -1657,7 +1681,7 @@ export function createGlassSwitch(
         setActiveIndex(index: number, animate = true): void {
             if (isDestroyed || !Number.isFinite(index)) return;
             pendingWantedValue = undefined;
-            measureAnchors();
+            if (anchorsDirty || anchors.length === 0) measureAnchors();
             if (anchors.length === 0) return;
             const boundedIndex = Math.max(0, Math.min(anchors.length - 1, Math.round(index)));
             if (isItemDisabled(anchors[boundedIndex]!.element)) return;
@@ -1697,7 +1721,7 @@ export function createGlassSwitch(
             }
             if ("value" in nextOptions) pendingWantedValue = undefined;
             if (nextOptions.value !== undefined) {
-                measureAnchors();
+                if (anchorsDirty || anchors.length === 0) measureAnchors();
                 const foundIndex = anchorIndexByValue.get(nextOptions.value);
                 if (foundIndex !== undefined) {
                     if (
@@ -1723,7 +1747,7 @@ export function createGlassSwitch(
                 trackOptions = nextTrack;
                 gliderOptions = nextGlider;
                 if (nextGlider.highlight !== prevGlider.highlight) {
-                    appliedGliderHighlight = nextGlider.highlight ?? 0.46;
+                    appliedGliderHighlight = nextGlider.highlight ?? 0.62;
                 }
                 updateGlassPart(trackGlass, prevTrack, nextTrack);
                 updateGlassPart(gliderGlass, prevGlider, nextGlider);
@@ -1732,6 +1756,7 @@ export function createGlassSwitch(
         },
         refresh(): void {
             if (isDestroyed) return;
+            anchorsDirty = true;
             measureAnchors();
             if (!isPointerDown && anchors.length > 0) {
                 targetPosX = anchors[currentIndex]?.left ?? 0;
@@ -1797,7 +1822,11 @@ export function createGlassSwitch(
             if (assignedRole) {
                 element.removeAttribute("role");
             }
-            element.removeAttribute("aria-orientation");
+            if (originalAriaOrientation === null) {
+                element.removeAttribute("aria-orientation");
+            } else {
+                element.setAttribute("aria-orientation", originalAriaOrientation);
+            }
             element.removeAttribute("data-lg-switch-orientation");
             element.removeAttribute("data-lg-switch-glass");
             element.classList.remove(

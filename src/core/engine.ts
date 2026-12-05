@@ -2,6 +2,7 @@ import {
     DEFAULT_GLASS_CONFIG,
     MAX_ELEMENT_DEVICE_AREA,
     MAX_TOTAL_DEVICE_AREA,
+    PREBLUR_MODE,
     formatCssFallbackFilter,
     formatGlassCoreFilter,
     formatGlassFilterStyle,
@@ -26,6 +27,7 @@ import {
     releaseSharedFilter,
     resetActiveBlobUrlCount,
     resetArchetypeHotSlots,
+    resolveSvgMapScale,
     sharedFilters,
     startMapPreload,
     tryUpdateFilterScalesInPlace,
@@ -77,7 +79,6 @@ export interface ElementGlassState {
     isHollow: boolean;
     isIntersecting: boolean;
     rejectionReason: string | null;
-    compositorRefreshId: number | null;
     premeasured?: PremeasuredBox;
 }
 
@@ -163,19 +164,24 @@ export function getElementState(
             isHollow: false,
             isIntersecting: config.alwaysOn,
             rejectionReason: null,
-            compositorRefreshId: null,
         };
         elementStateMap.set(element, state);
     } else {
         if (state.config.radius !== config.radius || state.config.pill !== config.pill) {
             state.cachedRadiusStr = null;
-            if (config.pill) {
-                element.style.removeProperty("--lg-radius");
-                state.appliedRadius = null;
-            } else {
-                const nextRadiusVal = `${config.radius}px`;
-                element.style.setProperty("--lg-radius", nextRadiusVal);
-                state.appliedRadius = nextRadiusVal;
+            if (!controllerOwnedElements.has(element)) {
+                if (config.pill) {
+                    if (state.appliedRadius !== null) {
+                        element.style.removeProperty("--lg-radius");
+                        state.appliedRadius = null;
+                    }
+                } else {
+                    const nextRadiusVal = `${config.radius}px`;
+                    if (state.appliedRadius !== nextRadiusVal) {
+                        element.style.setProperty("--lg-radius", nextRadiusVal);
+                        state.appliedRadius = nextRadiusVal;
+                    }
+                }
             }
         }
         state.config = config;
@@ -183,11 +189,11 @@ export function getElementState(
     return state;
 }
 
-export function cancelPendingCommit(state: ElementGlassState): void {
+export function cancelPendingCommit(state: ElementGlassState, element?: HTMLElement): void {
     cancelPendingFilter(state);
-    if (state.compositorRefreshId != null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(state.compositorRefreshId);
-        state.compositorRefreshId = null;
+    if (element) {
+        pendingBackdropStage1.delete(element);
+        pendingBackdropStage2.delete(element);
     }
 }
 
@@ -198,31 +204,52 @@ function cancelPendingFilter(state: ElementGlassState): void {
     releaseSharedFilter(pending.record.key, pending.record);
 }
 
+const pendingBackdropStage1 = new Map<HTMLElement, ElementGlassState>();
+const pendingBackdropStage2 = new Map<HTMLElement, ElementGlassState>();
+let backdropRefreshRafId: number | null = null;
+let flushInProgress: Promise<void> | null = null;
+let flushPendingReRun = false;
+
+function runSharedBackdropRefresh(): void {
+    backdropRefreshRafId = null;
+    if (pendingBackdropStage2.size > 0) {
+        for (const [element, state] of pendingBackdropStage2) {
+            if (element.isConnected && state.appliedFilterVal) {
+                element.style.setProperty("--lg-filter", state.appliedFilterVal);
+            }
+        }
+        pendingBackdropStage2.clear();
+    }
+    if (pendingBackdropStage1.size > 0) {
+        for (const [element, state] of pendingBackdropStage1) {
+            if (element.isConnected && state.appliedFilterVal) {
+                element.style.setProperty("--lg-filter", `${state.appliedFilterVal} contrast(1)`);
+                pendingBackdropStage2.set(element, state);
+            }
+        }
+        pendingBackdropStage1.clear();
+    }
+    if ((pendingBackdropStage1.size > 0 || pendingBackdropStage2.size > 0) && typeof requestAnimationFrame === "function") {
+        backdropRefreshRafId = requestAnimationFrame(runSharedBackdropRefresh);
+    }
+}
+
 function scheduleSvgBackdropRefresh(
     element: HTMLElement,
     state: ElementGlassState,
-    filterVal: string,
 ): void {
     if (typeof requestAnimationFrame !== "function") return;
-    if (state.compositorRefreshId != null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(state.compositorRefreshId);
+    pendingBackdropStage2.delete(element);
+    pendingBackdropStage1.set(element, state);
+    if (backdropRefreshRafId === null) {
+        backdropRefreshRafId = requestAnimationFrame(runSharedBackdropRefresh);
     }
-    state.compositorRefreshId = requestAnimationFrame(() => {
-        state.compositorRefreshId = null;
-        if (!element.isConnected || state.appliedFilterVal !== filterVal) return;
-        element.style.setProperty("--lg-filter", `${filterVal} contrast(1)`);
-        state.compositorRefreshId = requestAnimationFrame(() => {
-            state.compositorRefreshId = null;
-            if (!element.isConnected || state.appliedFilterVal !== filterVal) return;
-            element.style.setProperty("--lg-filter", filterVal);
-        });
-    });
 }
 
 export function detachElementFilter(element: HTMLElement, state: ElementGlassState): void {
     if (!state) return;
 
-    cancelPendingCommit(state);
+    cancelPendingCommit(state, element);
 
     if (state.sharedKey) {
         const keyToRelease = state.sharedKey;
@@ -257,7 +284,7 @@ export function applyCssFallback(
 ): void {
     if (!state) return;
     state.rejectionReason = reason;
-    cancelPendingCommit(state);
+    cancelPendingCommit(state, element);
 
     if (state.sharedKey) {
         const keyToRelease = state.sharedKey;
@@ -451,11 +478,11 @@ function commitFilter(
     const activeFilterId =
         qualityTier >= 1 && record.filterIdT1 ? record.filterIdT1 : record.filterId;
     const filterVal = formatGlassFilterStyle(activeFilterId, meta.blur, qualityTier, meta.saturation);
-    const filterChanged = state.appliedFilterVal !== filterVal;
-    if (filterChanged) {
+    if (state.appliedFilterVal !== filterVal) {
+        const attachingSvg = !state.appliedFilterVal?.includes(`url(#${activeFilterId})`);
         element.style.setProperty("--lg-filter", filterVal);
         state.appliedFilterVal = filterVal;
-        scheduleSvgBackdropRefresh(element, state, filterVal);
+        if (attachingSvg) scheduleSvgBackdropRefresh(element, state);
     }
 
     if (!element.classList.contains("lg-on")) {
@@ -483,7 +510,7 @@ function commitFilter(
             element.style.setProperty("--lg-bezel", bezelVal);
             state.appliedBezel = bezelVal;
         }
-        const innerRadiusVal = `${Math.max(0, Math.round(meta.radius - meta.clampedBezel))}px`;
+        const innerRadiusVal = `${Math.max(0, Number((meta.radius - meta.clampedBezel).toFixed(2)))}px`;
         if (state.appliedInnerRadius !== innerRadiusVal) {
             element.style.setProperty("--lg-inner-radius", innerRadiusVal);
             state.appliedInnerRadius = innerRadiusVal;
@@ -560,7 +587,7 @@ export function rebuildLiquidGlassFilterForElement(
                 detachElementFilter(activeEl, childState);
             }
         };
-        if (activeElements.size <= 4) {
+        if (activeElements.size <= 32) {
             for (const activeEl of activeElements) {
                 if (element.contains(activeEl)) {
                     detachIfNestedChild(activeEl);
@@ -687,7 +714,7 @@ export function rebuildLiquidGlassFilterForElement(
         if (config.alwaysOn) {
             for (const activeEl of activeElements) {
                 const activeState = elementStateMap.get(activeEl);
-                if (activeState && !activeState.config.alwaysOn) {
+                if (activeState && activeState.deviceArea > 0 && !activeState.config.alwaysOn) {
                     applyCssFallback(activeEl, activeState, "budget_evicted");
                     if (currentTotalDeviceArea - oldElementArea + deviceArea <= MAX_TOTAL_DEVICE_AREA) {
                         break;
@@ -713,10 +740,11 @@ export function rebuildLiquidGlassFilterForElement(
 
     const quantizedChromaAmount = Math.round(chromaAmount * 1000) / 1000;
     const filterTier = qualityTier === 2 || (qualityTier === 1 && chromaAmount > 0) ? qualityTier : 0;
+    const mapScale = resolveSvgMapScale(config, w, h, radius, clampedBezel, rasterScale, qualityTier);
     const baseFilterKey = [
         surface, w, h, radius, clampedBezel, config.thickness,
-        config.blur, sharpnessAmount, config.ior, config.pill, config.axis,
-        config.colorMatrix, rasterScale, config.cornerStyle, adaptive, filterTier,
+        PREBLUR_MODE === "svg" ? config.blur : 0, mapScale, config.ior, config.pill, config.axis,
+        config.colorMatrix, config.cornerStyle, adaptive, filterTier,
         config.refractionDirection, config.refractionEdgeFade,
     ].join("|");
     const newSharedKey = [
@@ -771,6 +799,7 @@ export function rebuildLiquidGlassFilterForElement(
             radius,
             surface,
             rasterScale,
+            mapScale,
             halfMinDim,
             svgDefs,
         },
@@ -935,6 +964,12 @@ export function rebuildAllLiquidGlassFilters(
         document.documentElement.classList.remove("liquid-glass-enabled");
         detachGlobalListeners();
         cleanupAllTargetStates();
+    pendingBackdropStage1.clear();
+    pendingBackdropStage2.clear();
+    if (backdropRefreshRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(backdropRefreshRafId);
+        backdropRefreshRafId = null;
+    }
         return;
     }
     attachGlobalListeners();
@@ -981,60 +1016,84 @@ export function rebuildAllLiquidGlassFilters(
     batchMeasureAndRebuild(elementsWithConfigs);
 }
 
-export async function flushDirtyElements(): Promise<void> {
-    if (!canUseSvgGlass()) {
-        rebuildAllLiquidGlassFilters();
-        dirtyElements.clear();
+export function flushDirtyElements(): Promise<void> {
+    if (flushInProgress) {
+        flushPendingReRun = true;
+        return flushInProgress;
+    }
+    flushInProgress = (async () => {
+        do {
+            flushPendingReRun = false;
+            if (!canUseSvgGlass()) {
+                rebuildAllLiquidGlassFilters();
+                dirtyElements.clear();
+                break;
+            }
+
+            const scheduledTasks: Array<{
+                el: HTMLElement;
+                state: ElementGlassState;
+                revision: number;
+                premeasured: PremeasuredBox;
+            }> = [];
+            for (const el of dirtyElements) {
+                if (!el.isConnected) {
+                    cleanupElementState(el);
+                    continue;
+                }
+                const state = elementStateMap.get(el);
+                if (!state || !observedElements.has(el)) continue;
+                scheduledTasks.push({
+                    el,
+                    state,
+                    revision: state.revision,
+                    premeasured: { ...measureElement(el) },
+                });
+            }
+            dirtyElements.clear();
+
+            const win = typeof window !== "undefined" ? (window as unknown as { scheduler?: { yield?: () => Promise<void> } }) : null;
+            const hasSchedulerYield = Boolean(win?.scheduler && typeof win.scheduler.yield === "function");
+
+            for (let index = 0; index < scheduledTasks.length; index++) {
+                if (index > 0 && (index & 3) === 0 && hasSchedulerYield) {
+                    await win!.scheduler!.yield!();
+                    if (!isEngineInitialized || !canUseSvgGlass()) return;
+                }
+                const task = scheduledTasks[index];
+                if (elementStateMap.get(task.el) !== task.state || task.state.revision !== task.revision ||
+                    dirtyElements.has(task.el)) continue;
+                if (!task.el.isConnected) {
+                    cleanupElementState(task.el);
+                    continue;
+                }
+                try {
+                    rebuildLiquidGlassFilterForElement(task.el, task.state.config, task.premeasured);
+                } catch (err) {
+                    if (!warnedFailedElements.has(task.el)) {
+                        console.warn("[LiquidGlass] rebuild failed:", err);
+                        warnedFailedElements.add(task.el);
+                    }
+                    cleanupElementState(task.el);
+                }
+            }
+        } while (flushPendingReRun && dirtyElements.size > 0);
+    })().finally(() => {
+        flushInProgress = null;
+    });
+    return flushInProgress;
+}
+
+function scheduleDirtyFlushRaf(): void {
+    if (resizeFlushRafId !== null) return;
+    if (typeof requestAnimationFrame !== "function") {
+        void flushDirtyElements();
         return;
     }
-
-    const scheduledTasks: Array<{
-        el: HTMLElement;
-        state: ElementGlassState;
-        revision: number;
-        premeasured: PremeasuredBox;
-    }> = [];
-    for (const el of dirtyElements) {
-        if (!el.isConnected) {
-            cleanupElementState(el);
-            continue;
-        }
-        const state = elementStateMap.get(el);
-        if (!state || !observedElements.has(el)) continue;
-        scheduledTasks.push({
-            el,
-            state,
-            revision: state.revision,
-            premeasured: { ...measureElement(el) },
-        });
-    }
-    dirtyElements.clear();
-
-    const win = typeof window !== "undefined" ? (window as unknown as { scheduler?: { yield?: () => Promise<void> } }) : null;
-    const hasSchedulerYield = Boolean(win?.scheduler && typeof win.scheduler.yield === "function");
-
-    for (let index = 0; index < scheduledTasks.length; index++) {
-        if (index > 0 && (index & 3) === 0 && hasSchedulerYield) {
-            await win!.scheduler!.yield!();
-            if (!isEngineInitialized || !canUseSvgGlass()) return;
-        }
-        const task = scheduledTasks[index];
-        if (elementStateMap.get(task.el) !== task.state || task.state.revision !== task.revision ||
-            dirtyElements.has(task.el)) continue;
-        if (!task.el.isConnected) {
-            cleanupElementState(task.el);
-            continue;
-        }
-        try {
-            rebuildLiquidGlassFilterForElement(task.el, task.state.config, task.premeasured);
-        } catch (err) {
-            if (!warnedFailedElements.has(task.el)) {
-                console.warn("[LiquidGlass] rebuild failed:", err);
-                warnedFailedElements.add(task.el);
-            }
-            cleanupElementState(task.el);
-        }
-    }
+    resizeFlushRafId = requestAnimationFrame(() => {
+        resizeFlushRafId = null;
+        void flushDirtyElements();
+    });
 }
 
 export function scheduleRebuildLiquidGlass(entries?: ResizeObserverEntry[] | Event): void {
@@ -1053,8 +1112,8 @@ export function scheduleRebuildLiquidGlass(entries?: ResizeObserverEntry[] | Eve
                         ? entry.borderBoxSize[0]
                         : entry.borderBoxSize
                     : null;
-                const w = targetElement.offsetWidth || Math.round(box?.inlineSize ?? entry.contentRect.width);
-                const h = targetElement.offsetHeight || Math.round(box?.blockSize ?? entry.contentRect.height);
+                const w = Math.round(box?.inlineSize ?? entry.contentRect.width) || targetElement.offsetWidth;
+                const h = Math.round(box?.blockSize ?? entry.contentRect.height) || targetElement.offsetHeight;
 
                 if (!state.pendingFilter && state.lastW > 0 && w === state.lastW && h === state.lastH) continue;
 
@@ -1079,14 +1138,6 @@ export function scheduleRebuildLiquidGlass(entries?: ResizeObserverEntry[] | Eve
 
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (resizeLiquidTimer !== null) clearTimeout(resizeLiquidTimer);
-
-    const scheduleDirtyFlushRaf = () => {
-        if (resizeFlushRafId !== null) return;
-        resizeFlushRafId = requestAnimationFrame(() => {
-            resizeFlushRafId = null;
-            void flushDirtyElements();
-        });
-    };
 
     if (now - resizeLastScheduleTime > 250) {
         resizeLastScheduleTime = now;
@@ -1127,6 +1178,12 @@ export function downgradeLiquidGlassToCss(): void {
         document.documentElement.classList.add("low-end-device");
     }
     cleanupAllTargetStates();
+    pendingBackdropStage1.clear();
+    pendingBackdropStage2.clear();
+    if (backdropRefreshRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(backdropRefreshRafId);
+        backdropRefreshRafId = null;
+    }
 
     sharedResizeObserver?.disconnect();
     sharedResizeObserver = null;
@@ -1168,6 +1225,12 @@ function handlePageShow(event: PageTransitionEvent): void {
 function handlePageHide(): void {
     detachGlobalListeners();
     cleanupAllTargetStates();
+    pendingBackdropStage1.clear();
+    pendingBackdropStage2.clear();
+    if (backdropRefreshRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(backdropRefreshRafId);
+        backdropRefreshRafId = null;
+    }
 }
 
 function onMediaQueryChange(): void {
@@ -1205,7 +1268,7 @@ function bindGlobalEngineCallbacks(): void {
             }
         }
         if (needsFlush) {
-            void flushDirtyElements();
+            scheduleDirtyFlushRaf();
         }
     });
 
@@ -1294,6 +1357,12 @@ export function destroyLiquidGlass(): void {
     }
     detachGlobalListeners();
     cleanupAllTargetStates();
+    pendingBackdropStage1.clear();
+    pendingBackdropStage2.clear();
+    if (backdropRefreshRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(backdropRefreshRafId);
+        backdropRefreshRafId = null;
+    }
     ownedSvgRoot?.remove();
     ownedSvgRoot = null;
     if (typeof document !== "undefined") document.documentElement.classList.remove("liquid-glass-enabled");

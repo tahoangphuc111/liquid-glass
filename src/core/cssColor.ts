@@ -1,79 +1,160 @@
-const NAMED_CSS_RGB: Record<string, readonly [number, number, number]> = {
-    black: [0, 0, 0],
-    white: [1, 1, 1],
-    red: [1, 0, 0],
-    lime: [0, 1, 0],
-    green: [0, 128 / 255, 0],
-    blue: [0, 0, 1],
-    yellow: [1, 1, 0],
-    cyan: [0, 1, 1],
+function normalizedRgb(redByte: number, greenByte: number, blueByte: number): readonly [number, number, number] {
+    return [redByte / 255, greenByte / 255, blueByte / 255];
+}
+
+const NAMED_CSS_RGB: Record<string, readonly [number, number, number]> = Object.assign(
+    Object.create(null) as Record<string, readonly [number, number, number]>,
+    {
+    aliceblue: normalizedRgb(240, 248, 255),
+    antiquewhite: normalizedRgb(250, 235, 215),
     aqua: [0, 1, 1],
-    magenta: [1, 0, 1],
+    aquamarine: normalizedRgb(127, 255, 212),
+    azure: normalizedRgb(240, 255, 255),
+    beige: normalizedRgb(245, 245, 220),
+    bisque: normalizedRgb(255, 228, 196),
+    black: [0, 0, 0],
+    blanchedalmond: normalizedRgb(255, 235, 205),
+    blue: [0, 0, 1],
+    blueviolet: normalizedRgb(138, 43, 226),
+    brown: normalizedRgb(165, 42, 42),
+    burlywood: normalizedRgb(222, 184, 135),
+    cadetblue: normalizedRgb(95, 158, 160),
+    chartreuse: normalizedRgb(127, 255, 0),
+    chocolate: normalizedRgb(210, 105, 30),
+    coral: normalizedRgb(255, 127, 80),
+    cornflowerblue: normalizedRgb(100, 149, 237),
+    cornsilk: normalizedRgb(255, 248, 220),
+    crimson: normalizedRgb(220, 20, 60),
+    cyan: [0, 1, 1],
+    darkblue: normalizedRgb(0, 0, 139),
+    darkcyan: normalizedRgb(0, 139, 139),
+    darkgoldenrod: normalizedRgb(184, 134, 11),
+    darkgray: normalizedRgb(169, 169, 169),
+    darkgreen: normalizedRgb(0, 100, 0),
+    darkgrey: normalizedRgb(169, 169, 169),
+    darkkhaki: normalizedRgb(189, 183, 107),
+    darkmagenta: normalizedRgb(139, 0, 139),
+    darkolivegreen: normalizedRgb(85, 107, 47),
+    darkorange: normalizedRgb(255, 140, 0),
+    darkorchid: normalizedRgb(153, 50, 204),
+    darkred: normalizedRgb(139, 0, 0),
+    darksalmon: normalizedRgb(233, 150, 122),
+    darkseagreen: normalizedRgb(143, 188, 143),
+    darkslateblue: normalizedRgb(72, 61, 139),
+    darkslategray: normalizedRgb(47, 79, 79),
+    darkslategrey: normalizedRgb(47, 79, 79),
+    darkturquoise: normalizedRgb(0, 206, 209),
+    darkviolet: normalizedRgb(148, 0, 211),
+    deeppink: normalizedRgb(255, 20, 147),
+    deepskyblue: normalizedRgb(0, 191, 255),
+    dimgray: normalizedRgb(105, 105, 105),
+    dimgrey: normalizedRgb(105, 105, 105),
+    dodgerblue: normalizedRgb(30, 144, 255),
+    firebrick: normalizedRgb(178, 34, 34),
+    floralwhite: normalizedRgb(255, 250, 240),
+    forestgreen: normalizedRgb(34, 139, 34),
     fuchsia: [1, 0, 1],
-    silver: [192 / 255, 192 / 255, 192 / 255],
-    gray: [128 / 255, 128 / 255, 128 / 255],
-    grey: [128 / 255, 128 / 255, 128 / 255],
-    maroon: [128 / 255, 0, 0],
-    olive: [128 / 255, 128 / 255, 0],
-    purple: [128 / 255, 0, 128 / 255],
-    teal: [0, 128 / 255, 128 / 255],
-    navy: [0, 0, 128 / 255],
-    orange: [1, 165 / 255, 0],
-    pink: [1, 192 / 255, 203 / 255],
-    coral: [1, 127 / 255, 80 / 255],
-    crimson: [220 / 255, 20 / 255, 60 / 255],
-    gold: [1, 215 / 255, 0],
-    indigo: [75 / 255, 0, 130 / 255],
-    violet: [238 / 255, 130 / 255, 238 / 255],
-    rebeccapurple: [102 / 255, 51 / 255, 153 / 255],
-    skyblue: [135 / 255, 206 / 255, 235 / 255],
-    slategray: [112 / 255, 128 / 255, 144 / 255],
-    slategrey: [112 / 255, 128 / 255, 144 / 255],
-    aliceblue: [240 / 255, 248 / 255, 1],
-    beige: [245 / 255, 245 / 255, 220 / 255],
-    brown: [165 / 255, 42 / 255, 42 / 255],
-    chocolate: [210 / 255, 105 / 255, 30 / 255],
-    cornflowerblue: [100 / 255, 149 / 255, 237 / 255],
-    darkblue: [0, 0, 139 / 255],
-    darkgray: [169 / 255, 169 / 255, 169 / 255],
-    darkgrey: [169 / 255, 169 / 255, 169 / 255],
-    darkgreen: [0, 100 / 255, 0],
-    darkred: [139 / 255, 0, 0],
-    deeppink: [1, 20 / 255, 147 / 255],
-    deepskyblue: [0, 191 / 255, 1],
-    dodgerblue: [30 / 255, 144 / 255, 1],
-    firebrick: [178 / 255, 34 / 255, 34 / 255],
-    forestgreen: [34 / 255, 139 / 255, 34 / 255],
-    gainsboro: [220 / 255, 220 / 255, 220 / 255],
-    ghostwhite: [248 / 255, 248 / 255, 1],
-    hotpink: [1, 105 / 255, 180 / 255],
-    ivory: [1, 1, 240 / 255],
-    khaki: [240 / 255, 230 / 255, 140 / 255],
-    lavender: [230 / 255, 230 / 255, 250 / 255],
-    lightblue: [173 / 255, 216 / 255, 230 / 255],
-    lightgray: [211 / 255, 211 / 255, 211 / 255],
-    lightgrey: [211 / 255, 211 / 255, 211 / 255],
-    lightgreen: [144 / 255, 238 / 255, 144 / 255],
-    midnightblue: [25 / 255, 25 / 255, 112 / 255],
-    mintcream: [245 / 255, 1, 250 / 255],
-    orangered: [1, 69 / 255, 0],
-    orchid: [218 / 255, 112 / 255, 214 / 255],
-    plum: [221 / 255, 160 / 255, 221 / 255],
-    royalblue: [65 / 255, 105 / 255, 225 / 255],
-    salmon: [250 / 255, 128 / 255, 114 / 255],
-    seagreen: [46 / 255, 139 / 255, 87 / 255],
-    slateblue: [106 / 255, 90 / 255, 205 / 255],
-    snow: [1, 250 / 255, 250 / 255],
-    springgreen: [0, 1, 127 / 255],
-    steelblue: [70 / 255, 130 / 255, 180 / 255],
-    tan: [210 / 255, 180 / 255, 140 / 255],
-    thistle: [216 / 255, 191 / 255, 216 / 255],
-    tomato: [1, 99 / 255, 71 / 255],
-    turquoise: [64 / 255, 224 / 255, 208 / 255],
-    wheat: [245 / 255, 222 / 255, 179 / 255],
-    whitesmoke: [245 / 255, 245 / 255, 245 / 255],
-    yellowgreen: [154 / 255, 205 / 255, 50 / 255],
-};
+    gainsboro: normalizedRgb(220, 220, 220),
+    ghostwhite: normalizedRgb(248, 248, 255),
+    gold: normalizedRgb(255, 215, 0),
+    goldenrod: normalizedRgb(218, 165, 32),
+    gray: normalizedRgb(128, 128, 128),
+    green: normalizedRgb(0, 128, 0),
+    greenyellow: normalizedRgb(173, 255, 47),
+    grey: normalizedRgb(128, 128, 128),
+    honeydew: normalizedRgb(240, 255, 240),
+    hotpink: normalizedRgb(255, 105, 180),
+    indianred: normalizedRgb(205, 92, 92),
+    indigo: normalizedRgb(75, 0, 130),
+    ivory: normalizedRgb(255, 255, 240),
+    khaki: normalizedRgb(240, 230, 140),
+    lavender: normalizedRgb(230, 230, 250),
+    lavenderblush: normalizedRgb(255, 240, 245),
+    lawngreen: normalizedRgb(124, 252, 0),
+    lemonchiffon: normalizedRgb(255, 250, 205),
+    lightblue: normalizedRgb(173, 216, 230),
+    lightcoral: normalizedRgb(240, 128, 128),
+    lightcyan: normalizedRgb(224, 255, 255),
+    lightgoldenrodyellow: normalizedRgb(250, 250, 210),
+    lightgray: normalizedRgb(211, 211, 211),
+    lightgreen: normalizedRgb(144, 238, 144),
+    lightgrey: normalizedRgb(211, 211, 211),
+    lightpink: normalizedRgb(255, 182, 193),
+    lightsalmon: normalizedRgb(255, 160, 122),
+    lightseagreen: normalizedRgb(32, 178, 170),
+    lightskyblue: normalizedRgb(135, 206, 250),
+    lightslategray: normalizedRgb(119, 136, 153),
+    lightslategrey: normalizedRgb(119, 136, 153),
+    lightsteelblue: normalizedRgb(176, 196, 222),
+    lightyellow: normalizedRgb(255, 255, 224),
+    lime: [0, 1, 0],
+    limegreen: normalizedRgb(50, 205, 50),
+    linen: normalizedRgb(250, 240, 230),
+    magenta: [1, 0, 1],
+    maroon: normalizedRgb(128, 0, 0),
+    mediumaquamarine: normalizedRgb(102, 205, 170),
+    mediumblue: normalizedRgb(0, 0, 205),
+    mediumorchid: normalizedRgb(186, 85, 211),
+    mediumpurple: normalizedRgb(147, 112, 219),
+    mediumseagreen: normalizedRgb(60, 179, 113),
+    mediumslateblue: normalizedRgb(123, 104, 238),
+    mediumspringgreen: normalizedRgb(0, 250, 154),
+    mediumturquoise: normalizedRgb(72, 209, 204),
+    mediumvioletred: normalizedRgb(199, 21, 133),
+    midnightblue: normalizedRgb(25, 25, 112),
+    mintcream: normalizedRgb(245, 255, 250),
+    mistyrose: normalizedRgb(255, 228, 225),
+    moccasin: normalizedRgb(255, 228, 181),
+    navajowhite: normalizedRgb(255, 222, 173),
+    navy: normalizedRgb(0, 0, 128),
+    oldlace: normalizedRgb(253, 245, 230),
+    olive: normalizedRgb(128, 128, 0),
+    olivedrab: normalizedRgb(107, 142, 35),
+    orange: normalizedRgb(255, 165, 0),
+    orangered: normalizedRgb(255, 69, 0),
+    orchid: normalizedRgb(218, 112, 214),
+    palegoldenrod: normalizedRgb(238, 232, 170),
+    palegreen: normalizedRgb(152, 251, 152),
+    paleturquoise: normalizedRgb(175, 238, 238),
+    palevioletred: normalizedRgb(219, 112, 147),
+    papayawhip: normalizedRgb(255, 239, 213),
+    peachpuff: normalizedRgb(255, 218, 185),
+    peru: normalizedRgb(205, 133, 63),
+    pink: normalizedRgb(255, 192, 203),
+    plum: normalizedRgb(221, 160, 221),
+    powderblue: normalizedRgb(176, 224, 230),
+    purple: normalizedRgb(128, 0, 128),
+    rebeccapurple: normalizedRgb(102, 51, 153),
+    red: [1, 0, 0],
+    rosybrown: normalizedRgb(188, 143, 143),
+    royalblue: normalizedRgb(65, 105, 225),
+    saddlebrown: normalizedRgb(139, 69, 19),
+    salmon: normalizedRgb(250, 128, 114),
+    sandybrown: normalizedRgb(244, 164, 96),
+    seagreen: normalizedRgb(46, 139, 87),
+    seashell: normalizedRgb(255, 245, 238),
+    sienna: normalizedRgb(160, 82, 45),
+    silver: normalizedRgb(192, 192, 192),
+    skyblue: normalizedRgb(135, 206, 235),
+    slateblue: normalizedRgb(106, 90, 205),
+    slategray: normalizedRgb(112, 128, 144),
+    slategrey: normalizedRgb(112, 128, 144),
+    snow: normalizedRgb(255, 250, 250),
+    springgreen: normalizedRgb(0, 255, 127),
+    steelblue: normalizedRgb(70, 130, 180),
+    tan: normalizedRgb(210, 180, 140),
+    teal: normalizedRgb(0, 128, 128),
+    thistle: normalizedRgb(216, 191, 216),
+    tomato: normalizedRgb(255, 99, 71),
+    turquoise: normalizedRgb(64, 224, 208),
+    violet: normalizedRgb(238, 130, 238),
+    wheat: normalizedRgb(245, 222, 179),
+    white: [1, 1, 1],
+    whitesmoke: normalizedRgb(245, 245, 245),
+    yellow: [1, 1, 0],
+    yellowgreen: normalizedRgb(154, 205, 50),
+    },
+);
 
 function clamp01(value: number): number {
     return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
@@ -295,16 +376,27 @@ function xyzD65ToD50(xD65: number, yD65: number, zD65: number): [number, number,
     ];
 }
 
+const LAB_EPSILON = 216 / 24389;
+const LAB_KAPPA = 24389 / 27;
+
+function labTransfer(ratio: number): number {
+    return ratio > LAB_EPSILON ? Math.cbrt(ratio) : (LAB_KAPPA * ratio + 16) / 116;
+}
+
+function linearXyzD65ToDisplayP3(xD65: number, yD65: number, zD65: number): [number, number, number] {
+    return [
+        linearSrgbToSrgbChannel(2.493496911941425 * xD65 - 0.9313836179191237 * yD65 - 0.4027107844507168 * zD65),
+        linearSrgbToSrgbChannel(-0.8294889695615747 * xD65 + 1.7626640603183459 * yD65 + 0.023624685841943584 * zD65),
+        linearSrgbToSrgbChannel(0.03584583024378436 * xD65 - 0.07617238926804176 * yD65 + 0.9568845240076871 * zD65),
+    ];
+}
+
 function srgbToCieLabD50(red: number, green: number, blue: number): [number, number, number] {
     const [xD65, yD65, zD65] = srgbToXyzD65(red, green, blue);
     const [xD50, yD50, zD50] = xyzD65ToD50(xD65, yD65, zD65);
     const xr = xD50 / (0.3457 / 0.3585);
     const yr = yD50;
     const zr = zD50 / ((1 - 0.3457 - 0.3585) / 0.3585);
-    const epsilon = 216 / 24389;
-    const kappa = 24389 / 27;
-    const labTransfer = (ratio: number) =>
-        ratio > epsilon ? Math.cbrt(ratio) : (kappa * ratio + 16) / 116;
     const fx = labTransfer(xr);
     const fy = labTransfer(yr);
     const fz = labTransfer(zr);
@@ -454,8 +546,6 @@ function splitTopLevelByComma(text: string): string[] {
     return parts;
 }
 
-const LEADING_PERCENT_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)%)\s+([\s\S]+)$/;
-const TRAILING_PERCENT_RE = /^([\s\S]+?)\s+([+-]?(?:\d+\.?\d*|\.\d+)%)$/;
 const MAX_COLOR_MIX_DEPTH = 4;
 
 interface ColorMixFrame {
@@ -465,25 +555,100 @@ interface ColorMixFrame {
     alphaMultiplier: number;
     expr1: string;
     expr2: string;
-    rgba1: [number, number, number, number] | null;
-    rgba2: [number, number, number, number] | null;
+    rgba1: readonly [number, number, number, number] | null;
+    rgba2: readonly [number, number, number, number] | null;
+}
+
+function isSignedNumberEndPercent(trimmed: string): { splitAt: number; numStart: number } | null {
+    const len = trimmed.length;
+    if (len < 3 || trimmed.charCodeAt(len - 1) !== 37) return null;
+    let cursor = len - 2;
+    let hasDigits = false;
+    while (cursor >= 0) {
+        const ch = trimmed.charCodeAt(cursor);
+        if (ch >= 48 && ch <= 57) {
+            hasDigits = true;
+            cursor--;
+        } else {
+            break;
+        }
+    }
+    if (cursor >= 0 && trimmed.charCodeAt(cursor) === 46) {
+        cursor--;
+        while (cursor >= 0) {
+            const ch = trimmed.charCodeAt(cursor);
+            if (ch >= 48 && ch <= 57) {
+                hasDigits = true;
+                cursor--;
+            } else {
+                break;
+            }
+        }
+    }
+    if (!hasDigits) return null;
+    if (cursor >= 0) {
+        const ch = trimmed.charCodeAt(cursor);
+        if (ch === 43 || ch === 45) cursor--;
+    }
+    if (cursor < 0 || trimmed.charCodeAt(cursor) > 32) return null;
+    const numStart = cursor + 1;
+    while (cursor >= 0 && trimmed.charCodeAt(cursor) <= 32) cursor--;
+    if (cursor < 0) return null;
+    return { splitAt: cursor + 1, numStart };
+}
+
+function isSignedNumberStartPercent(trimmed: string): { numEnd: number; exprStart: number } | null {
+    const len = trimmed.length;
+    if (len < 3) return null;
+    let cursor = 0;
+    const ch0 = trimmed.charCodeAt(0);
+    if (ch0 === 43 || ch0 === 45) cursor = 1;
+    let hasDigits = false;
+    while (cursor < len) {
+        const ch = trimmed.charCodeAt(cursor);
+        if (ch >= 48 && ch <= 57) {
+            hasDigits = true;
+            cursor++;
+        } else {
+            break;
+        }
+    }
+    if (cursor < len && trimmed.charCodeAt(cursor) === 46) {
+        cursor++;
+        while (cursor < len) {
+            const ch = trimmed.charCodeAt(cursor);
+            if (ch >= 48 && ch <= 57) {
+                hasDigits = true;
+                cursor++;
+            } else {
+                break;
+            }
+        }
+    }
+    if (!hasDigits || cursor >= len || trimmed.charCodeAt(cursor) !== 37) return null;
+    const numEnd = cursor + 1;
+    cursor = numEnd;
+    if (cursor >= len || trimmed.charCodeAt(cursor) > 32) return null;
+    while (cursor < len && trimmed.charCodeAt(cursor) <= 32) cursor++;
+    if (cursor >= len) return null;
+    return { numEnd, exprStart: cursor };
 }
 
 function parseColorMixStopExpr(component: string): { expr: string; percent: number | null } | null {
     const trimmed = component.trim();
     if (!trimmed) return null;
-    const trailingMatch = trimmed.match(TRAILING_PERCENT_RE);
-    if (trailingMatch) {
-        const pct = parseFloat(trailingMatch[2]!);
+    const trailing = isSignedNumberEndPercent(trimmed);
+    if (trailing) {
+        const pct = parseFloat(trimmed.slice(trailing.numStart, trimmed.length - 1));
         if (Number.isFinite(pct)) {
-            return { expr: trailingMatch[1]!.trim(), percent: pct };
+            return { expr: trimmed.slice(0, trailing.splitAt).trimEnd(), percent: pct };
         }
     }
-    const leadingMatch = trimmed.match(LEADING_PERCENT_RE);
-    if (leadingMatch) {
-        const pct = parseFloat(leadingMatch[1]!);
+    const leading = isSignedNumberStartPercent(trimmed);
+    if (leading) {
+        const pct = parseFloat(trimmed.slice(0, leading.numEnd - 1));
         if (Number.isFinite(pct)) {
-            return { expr: leadingMatch[2]!.trim(), percent: pct };
+            return { expr: trimmed.slice(leading.exprStart), percent: pct };
         }
     }
     return { expr: trimmed, percent: null };
@@ -532,8 +697,8 @@ function mixResolvedRgba(
     hueMode: string,
     weight2: number,
     alphaMultiplier: number,
-    c1: [number, number, number, number],
-    c2: [number, number, number, number],
+    c1: readonly [number, number, number, number],
+    c2: readonly [number, number, number, number],
 ): [number, number, number, number] {
     const mixedAlpha = clamp01(((1 - weight2) * c1[3] + weight2 * c2[3]) * alphaMultiplier);
     const w1 = (1 - weight2) * c1[3];
@@ -673,13 +838,8 @@ function mixResolvedRgba(
     }
 
     if (space === "display-p3") {
-        const linearToP3 = (xD65: number, yD65: number, zD65: number): [number, number, number] => [
-            linearSrgbToSrgbChannel(2.493496911941425 * xD65 - 0.9313836179191237 * yD65 - 0.4027107844507168 * zD65),
-            linearSrgbToSrgbChannel(-0.8294889695615747 * xD65 + 1.7626640603183459 * yD65 + 0.023624685841943584 * zD65),
-            linearSrgbToSrgbChannel(0.03584583024378436 * xD65 - 0.07617238926804176 * yD65 + 0.9568845240076871 * zD65),
-        ];
-        const p3First = linearToP3(...srgbToXyzD65(c1[0], c1[1], c1[2]));
-        const p3Second = linearToP3(...srgbToXyzD65(c2[0], c2[1], c2[2]));
+        const p3First = linearXyzD65ToDisplayP3(...srgbToXyzD65(c1[0], c1[1], c1[2]));
+        const p3Second = linearXyzD65ToDisplayP3(...srgbToXyzD65(c2[0], c2[1], c2[2]));
         const [r, g, b] = displayP3ToSrgb(
             (p3First[0] * w1 + p3Second[0] * w2) / denom,
             (p3First[1] * w1 + p3Second[1] * w2) / denom,
@@ -696,8 +856,24 @@ function mixResolvedRgba(
     ];
 }
 
-const MAX_CSS_COLOR_CACHE_ENTRIES = 256;
-const cssColorCache = new Map<string, readonly [number, number, number, number] | null>();
+const CSS_COLOR_CACHE_GEN_LIMIT = 256;
+let cssColorCacheCurrent = new Map<string, readonly [number, number, number, number] | null>();
+let cssColorCachePrevious = new Map<string, readonly [number, number, number, number] | null>();
+
+const TRANSPARENT_RGBA: readonly [number, number, number, number] = Object.freeze([0, 0, 0, 0]);
+const WHITE_RGBA: readonly [number, number, number, number] = Object.freeze([1, 1, 1, 1]);
+const BLACK_RGBA: readonly [number, number, number, number] = Object.freeze([0, 0, 0, 1]);
+
+function storeCssColorCache(
+    key: string,
+    value: readonly [number, number, number, number] | null,
+): void {
+    if (cssColorCacheCurrent.size >= CSS_COLOR_CACHE_GEN_LIMIT) {
+        cssColorCachePrevious = cssColorCacheCurrent;
+        cssColorCacheCurrent = new Map();
+    }
+    cssColorCacheCurrent.set(key, value);
+}
 
 function hexNibble(code: number): number {
     if (code >= 48 && code <= 57) return code - 48;
@@ -829,10 +1005,21 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
         return [named[0], named[1], named[2], 1];
     }
 
-    const fnMatch = trimmed.match(/^([a-zA-Z-]+)\(([\s\S]+)\)$/);
-    if (!fnMatch) return null;
-    const fnName = fnMatch[1]!.toLowerCase();
-    const { args, alpha } = splitColorFunctionArgs(fnMatch[2]!);
+    const openParen = trimmed.indexOf("(");
+    const trimmedLen = trimmed.length;
+    if (openParen <= 0 || trimmed.charCodeAt(trimmedLen - 1) !== 41) return null;
+    for (let index = 0; index < openParen; index++) {
+        const code = trimmed.charCodeAt(index);
+        if (
+            !((code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 45)
+        ) {
+            return null;
+        }
+    }
+    const rawInner = trimmed.slice(openParen + 1, trimmedLen - 1);
+    if (!rawInner) return null;
+    const fnName = trimmed.slice(0, openParen).toLowerCase();
+    const { args, alpha } = splitColorFunctionArgs(rawInner);
 
     if (fnName === "rgb" || fnName === "rgba") {
         if (args.length < 3) return null;
@@ -950,6 +1137,22 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
 
 const COLOR_MIX_WRAPPER_RE = /^color-mix\(([\s\S]+)\)$/i;
 
+function resolveCachedLeafCssColor(colorStr: string): readonly [number, number, number, number] | null {
+    if (colorStr === "rgba(0, 0, 0, 0)" || colorStr === "transparent") return TRANSPARENT_RGBA;
+    if (colorStr === "rgb(255, 255, 255)" || colorStr === "#ffffff") return WHITE_RGBA;
+    if (colorStr === "rgb(0, 0, 0)" || colorStr === "#000000") return BLACK_RGBA;
+    const currentHit = cssColorCacheCurrent.get(colorStr);
+    if (currentHit !== undefined) return currentHit;
+    const previousHit = cssColorCachePrevious.get(colorStr);
+    if (previousHit !== undefined) {
+        storeCssColorCache(colorStr, previousHit);
+        return previousHit;
+    }
+    const parsed = parseLeafCssColorToRgba(colorStr);
+    storeCssColorCache(colorStr, parsed);
+    return parsed;
+}
+
 function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, number] | null {
     if (!trimmed) return null;
     const rootMixMatch =
@@ -976,7 +1179,7 @@ function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, 
                 stack.push(child);
                 continue;
             }
-            const parsed = parseLeafCssColorToRgba(frame.expr1);
+            const parsed = resolveCachedLeafCssColor(frame.expr1);
             if (!parsed) return null;
             frame.rgba1 = parsed;
         }
@@ -989,7 +1192,7 @@ function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, 
                 stack.push(child);
                 continue;
             }
-            const parsed = parseLeafCssColorToRgba(frame.expr2);
+            const parsed = resolveCachedLeafCssColor(frame.expr2);
             if (!parsed) return null;
             frame.rgba2 = parsed;
         }
@@ -1020,24 +1223,23 @@ function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, 
 export function parseCssColorToRgbaReadonly(
     colorStr = "#ffffff",
 ): readonly [number, number, number, number] | null {
-    const cached = cssColorCache.get(colorStr);
-    if (cached !== undefined) {
-        if (cssColorCache.size >= MAX_CSS_COLOR_CACHE_ENTRIES) {
-            cssColorCache.delete(colorStr);
-            cssColorCache.set(colorStr, cached);
-        }
-        return cached;
+    if (colorStr === "rgba(0, 0, 0, 0)" || colorStr === "transparent") return TRANSPARENT_RGBA;
+    if (colorStr === "rgb(255, 255, 255)" || colorStr === "#ffffff") return WHITE_RGBA;
+    if (colorStr === "rgb(0, 0, 0)" || colorStr === "#000000") return BLACK_RGBA;
+
+    const currentHit = cssColorCacheCurrent.get(colorStr);
+    if (currentHit !== undefined) {
+        return currentHit;
+    }
+    const previousHit = cssColorCachePrevious.get(colorStr);
+    if (previousHit !== undefined) {
+        storeCssColorCache(colorStr, previousHit);
+        return previousHit;
     }
     const len = colorStr.length;
     const needsTrim = len > 0 && (colorStr.charCodeAt(0) <= 32 || colorStr.charCodeAt(len - 1) <= 32);
     const parsed = parseCssColorToRgbaUncached(needsTrim ? colorStr.trim() : colorStr);
-    if (cssColorCache.size >= MAX_CSS_COLOR_CACHE_ENTRIES) {
-        const oldestKey = cssColorCache.keys().next().value;
-        if (oldestKey !== undefined) {
-            cssColorCache.delete(oldestKey);
-        }
-    }
-    cssColorCache.set(colorStr, parsed);
+    storeCssColorCache(colorStr, parsed);
     return parsed;
 }
 
@@ -1047,8 +1249,16 @@ export function parseCssColorToRgba(colorStr = "#ffffff"): [number, number, numb
 }
 
 export function parseCssColorToRgb(colorStr = "#ffffff"): [number, number, number] {
-    if (colorStr === "transparent" || colorStr.trim().toLowerCase() === "transparent") {
-        return [1, 1, 1];
+    if (colorStr === "transparent") return [1, 1, 1];
+    const len = colorStr.length;
+    if (len >= 11) {
+        let start = 0;
+        while (start < len && colorStr.charCodeAt(start) <= 32) start++;
+        if (start < len && (colorStr.charCodeAt(start) | 32) === 116) {
+            if (colorStr.trim().toLowerCase() === "transparent") {
+                return [1, 1, 1];
+            }
+        }
     }
     const parsed = parseCssColorToRgbaReadonly(colorStr);
     return parsed ? [parsed[0], parsed[1], parsed[2]] : [1, 1, 1];

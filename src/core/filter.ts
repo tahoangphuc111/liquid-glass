@@ -16,6 +16,7 @@ import type { GlassConfig, GlassSurface } from "./types.js";
 import {
     acquireCachedDisplacementBlobUrl,
     getWasmDisplacementBmp,
+    markDisplacementBlobUrlDecoded,
     MAX_DISPLACEMENT_TEXELS,
     releaseCachedDisplacementBlobUrl,
     setOnBlobUrlEvicted,
@@ -101,6 +102,7 @@ export interface AcquireFilterOptions {
     radius: number;
     surface: GlassSurface;
     rasterScale: number;
+    mapScale?: number;
     halfMinDim: number;
     svgDefs: SVGDefsElement;
 }
@@ -116,11 +118,11 @@ let lruEvictionTimer: ReturnType<typeof setTimeout> | null = null;
 
 const MAX_LRU_FILTERS = 2;
 const LRU_IDLE_EVICT_MS = 5000;
-const MAX_FILTER_ARCHETYPES = 16;
+const MAX_FILTER_ARCHETYPES = 64;
 const MAX_POOLED_STD_FILTERS = 16;
 const MAX_POOLED_CHROMA_FILTERS = 16;
 const MAX_POOLED_PRELOAD_IMAGES = 8;
-const MIN_CHROMATIC_SCALE_DELTA = 0.6;
+const MIN_CHROMATIC_SCALE_DELTA = 0.4;
 const RESOLVED_VOID_PROMISE = Promise.resolve();
 
 function formatBoundedDisplacementScale(scale: number): string {
@@ -137,33 +139,16 @@ export function clearFilterElementPools(): void {
     freePreloadImages.length = 0;
 }
 
-let lastArchCfg1: GlassConfig | null = null;
-let lastArchW1 = 0;
-let lastArchH1 = 0;
-let lastArchRad1 = -1;
-let lastArchSurf1 = "";
-let lastArchCornerStyle1 = "";
-let lastArchScale1 = 0;
-let lastArchTier1 = -1;
+let lastArchKey1: string | null = null;
 let lastArchVal1: FilterArchetype | null = null;
-
-let lastArchCfg2: GlassConfig | null = null;
-let lastArchW2 = 0;
-let lastArchH2 = 0;
-let lastArchRad2 = -1;
-let lastArchSurf2 = "";
-let lastArchCornerStyle2 = "";
-let lastArchScale2 = 0;
-let lastArchTier2 = -1;
+let lastArchKey2: string | null = null;
 let lastArchVal2: FilterArchetype | null = null;
 
 export function resetArchetypeHotSlots(): void {
-    lastArchCfg1 = null;
-    lastArchCfg2 = null;
+    lastArchKey1 = null;
+    lastArchKey2 = null;
     lastArchVal1 = null;
     lastArchVal2 = null;
-    lastArchCornerStyle1 = "";
-    lastArchCornerStyle2 = "";
 }
 
 const getNowMs = (): number =>
@@ -539,6 +524,7 @@ export function startMapPreload(
             record.preloadTimerId = null;
             record.ready = true;
             if (archetype) archetype.decoded = true;
+            markDisplacementBlobUrlDecoded(blobUrl);
             record.preloadImage = null;
             resolve();
         };
@@ -675,6 +661,32 @@ export function tryUpdateFilterScalesInPlace(
     return record;
 }
 
+export function resolveSvgMapScale(
+    config: GlassConfig, w: number, h: number, radius: number,
+    bezel: number, rasterScale: number, tier: number,
+): number {
+    const isAxisX = config.axis === "x";
+    const base = pickMapScale(w, h, bezel, radius, config.blur, isAxisX);
+    if (radius <= 0) return base;
+    const maxTexelScale = isAxisX
+        ? Math.min(4, MAX_DISPLACEMENT_TEXELS / Math.max(1, w))
+        : Math.sqrt(MAX_DISPLACEMENT_TEXELS / Math.max(1, w * h));
+    let scale: number;
+    if (tier === 2) {
+        scale = Math.max(MAP_MIN_SCALE, base * 0.5);
+    } else if (tier === 1 && resolveGlassSharpness(config.sharpness, config.blur) <= 0) {
+        const chroma = resolveEffectiveChromaticAberration(config.chromaticAberration, config.abbeNumber, config.ior);
+        scale = chroma > 0 ? Math.max(MAP_MIN_SCALE, base * 0.5) : base;
+    } else if (isAxisX) {
+        scale = base;
+    } else if (config.blur > 8 && resolveGlassSharpness(config.sharpness, config.blur) <= 0) {
+        scale = base;
+    } else {
+        scale = Math.max(base, Math.min(rasterScale, maxTexelScale));
+    }
+    return isAxisX ? scale : Math.min(scale, maxTexelScale);
+}
+
 export function acquireSharedFilter(
     options: AcquireFilterOptions,
     tier = 0,
@@ -726,47 +738,26 @@ export function acquireSharedFilter(
     const blurAmt = config.blur;
     const ior = config.ior;
     const cornerStyle = config.cornerStyle === "squircle" ? "squircle" : "circular";
-    const effectiveChroma = resolveEffectiveChromaticAberration(
-        config.chromaticAberration,
-        config.abbeNumber,
-        ior,
-    );
-    const sharpnessAmount = resolveGlassSharpness(config.sharpness, blurAmt);
-    const effectiveArchTier = tier === 1 && effectiveChroma > 0 && sharpnessAmount <= 0 ? 3 : tier;
+    const isAxisX = config.axis === "x";
+    const clampedBezel = resolveRefractionBezel(isAxisX ? w : Math.min(w, h), config.bezel, config.adaptiveRefraction === true);
+    const activeScale = options.mapScale ?? resolveSvgMapScale(config, w, h, radius, clampedBezel, rasterScale, tier);
+    const svgBlur = PREBLUR_MODE === "svg" ? blurAmt : 0;
+    const glassThickness = config.thickness;
+    const canonicalRadius = config.pill ? 0 : radius;
+    const canonicalH = isAxisX ? 1 : h;
+    const canonicalEdgeFade =
+        isAxisX || config.refractionDirection === "all" ? 0 : config.refractionEdgeFade;
+    const archetypeKey = `${w}|${canonicalH}|${canonicalRadius}|${clampedBezel}|${glassThickness}|${Math.fround(ior)}|${surface}|${cornerStyle}|${config.pill ? 1 : 0}|${isAxisX ? 1 : 0}|${config.refractionDirection}|${canonicalEdgeFade}|${svgBlur}|${activeScale}`;
     let archetype: FilterArchetype | null = null;
-    if (
-        lastArchVal1 &&
-        !lastArchVal1.evicted &&
-        config === lastArchCfg1 &&
-        w === lastArchW1 &&
-        h === lastArchH1 &&
-        radius === lastArchRad1 &&
-        surface === lastArchSurf1 &&
-        cornerStyle === lastArchCornerStyle1 &&
-        rasterScale === lastArchScale1 &&
-        effectiveArchTier === lastArchTier1
-    ) {
+    if (lastArchVal1 && !lastArchVal1.evicted && archetypeKey === lastArchKey1) {
         archetype = lastArchVal1;
-    } else if (
-        lastArchVal2 &&
-        !lastArchVal2.evicted &&
-        config === lastArchCfg2 &&
-        w === lastArchW2 &&
-        h === lastArchH2 &&
-        radius === lastArchRad2 &&
-        surface === lastArchSurf2 &&
-        cornerStyle === lastArchCornerStyle2 &&
-        rasterScale === lastArchScale2 &&
-        effectiveArchTier === lastArchTier2
-    ) {
+    } else if (lastArchVal2 && !lastArchVal2.evicted && archetypeKey === lastArchKey2) {
         archetype = lastArchVal2;
+        lastArchKey2 = lastArchKey1;
+        lastArchVal2 = lastArchVal1;
+        lastArchKey1 = archetypeKey;
+        lastArchVal1 = archetype;
     } else {
-        const isAxisX = config.axis === "x";
-        const bezelSpan = isAxisX ? w : Math.min(w, h);
-        const clampedBezel = resolveRefractionBezel(bezelSpan, config.bezel, config.adaptiveRefraction === true);
-        const glassThickness = config.thickness;
-
-        const archetypeKey = `${w}|${h}|${radius}|${clampedBezel}|${glassThickness}|${Math.fround(ior)}|${surface}|${cornerStyle}|${config.pill ? 1 : 0}|${isAxisX ? 1 : 0}|${config.refractionDirection}|${config.refractionEdgeFade}|${blurAmt}|${rasterScale}|${effectiveArchTier}`;
         archetype = filterArchetypeCache.get(archetypeKey) ?? null;
         if (archetype) {
             filterArchetypeCache.delete(archetypeKey);
@@ -774,25 +765,6 @@ export function acquireSharedFilter(
         }
 
         if (!archetype) {
-            const baseScale = pickMapScale(w, h, clampedBezel, radius, blurAmt, isAxisX);
-            const useHighResMap =
-                !isAxisX &&
-                radius > 0 &&
-                (tier === 0 || (tier === 1 && sharpnessAmount > 0));
-            const hidpiFitScale = useHighResMap
-                ? Math.min(
-                      rasterScale,
-                      Math.sqrt(MAX_DISPLACEMENT_TEXELS / Math.max(1, w * h)),
-                  )
-                : baseScale;
-            const activeScale =
-                radius <= 0
-                    ? baseScale
-                    : tier === 2 || (tier === 1 && effectiveChroma > 0 && sharpnessAmount <= 0)
-                      ? baseScale * 0.5 > MAP_MIN_SCALE
-                          ? baseScale * 0.5
-                          : MAP_MIN_SCALE
-                      : Math.max(baseScale, hidpiFitScale);
             let targetW: number;
             let targetH: number;
             let effectiveScale: number;
@@ -837,7 +809,7 @@ export function acquireSharedFilter(
                 return null;
             }
 
-            const { blobUrl, createdNew } = acquireCachedDisplacementBlobUrl(wasmRes.blob);
+            const { blobUrl, createdNew, decoded: blobDecoded } = acquireCachedDisplacementBlobUrl(wasmRes.blob);
             if (createdNew) {
                 activeBlobUrlCount++;
             }
@@ -863,7 +835,7 @@ export function acquireSharedFilter(
                 filterW,
                 filterH,
                 debugStr: `${targetW}x${targetH} @${effectiveScale.toFixed(2)}x (element ${w}x${h})`,
-                decoded: false,
+                decoded: !createdNew && blobDecoded,
                 preloadPromise: null,
                 refCount: 0,
                 evicted: false,
@@ -897,24 +869,10 @@ export function acquireSharedFilter(
             filterArchetypeCache.set(archetypeKey, archetype);
         }
 
-        lastArchCfg2 = lastArchCfg1;
-        lastArchW2 = lastArchW1;
-        lastArchH2 = lastArchH1;
-        lastArchRad2 = lastArchRad1;
-        lastArchSurf2 = lastArchSurf1;
-        lastArchCornerStyle2 = lastArchCornerStyle1;
-        lastArchScale2 = lastArchScale1;
-        lastArchTier2 = lastArchTier1;
+        lastArchKey2 = lastArchKey1;
         lastArchVal2 = lastArchVal1;
 
-        lastArchCfg1 = config;
-        lastArchW1 = w;
-        lastArchH1 = h;
-        lastArchRad1 = radius;
-        lastArchSurf1 = surface;
-        lastArchCornerStyle1 = cornerStyle;
-        lastArchScale1 = rasterScale;
-        lastArchTier1 = effectiveArchTier;
+        lastArchKey1 = archetypeKey;
         lastArchVal1 = archetype;
     }
 

@@ -2,7 +2,7 @@ import { parseCssCornerRadiusPx, resolveSharpnessPixelRatio } from "./config.js"
 import { automaticRoundedPixelRatio, resizeCanvas, SMALL_SCENE_DIMENSION, useSmallMemoryBudget } from "./renderBudget.js";
 import { parseCssColorToRgbaReadonly } from "./cssColor.js";
 import { observeSharedElementResize } from "./observer.js";
-import { subscribeSceneCaptureSignals } from "./sceneCaptureSignals.js";
+import { getSceneThemeEpoch, subscribeSceneCaptureSignals } from "./sceneCaptureSignals.js";
 import {
     prepareSceneTextLayouts,
     resolveWrappedTextLines,
@@ -11,27 +11,56 @@ import {
 import type { SceneCaptureController } from "./types.js";
 
 const MODERN_COLOR_PREFIX_PATTERN = /^(?:oklch|oklab|lch|lab|hwb|color-mix|color)\(/i;
+const CSS_BLUR_FILTER_PATTERN = /blur\(\s*([\d.]+)px\s*\)/i;
+const CSS_DEG_PATTERN = /^(-?[\d.]+)deg$/;
+const CSS_RAD_PATTERN = /^(-?[\d.]+)rad$/;
+const CSS_GRAD_PATTERN = /^(-?[\d.]+)grad$/;
+const CSS_TURN_PATTERN = /^(-?[\d.]+)turn$/;
+const CSS_COLOR_FUNC_NAME_PATTERN = /^(?:color-mix|rgba?|hsla?|hwb|oklch|oklab|lch|lab|color)$/i;
+const SIMPLE_COLOR_STOP_PATTERN = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})(.*)$/;
+const STOP_POSITION_TOKENS_PATTERN = /-?[\d.]+(?:%|px|deg|rad|grad|turn)/gi;
+const CSS_URL_PATTERN = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)/i;
+const BOX_SHADOW_LENGTH_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px)?$/i;
+const RGB_FALLBACK_PATTERN = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i;
+const CAPITALIZE_WORD_PATTERN = /\b\w/g;
 
-function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
-    const value = cache.get(key);
-    if (value !== undefined) {
-        cache.delete(key);
-        cache.set(key, value);
-    }
-    return value;
-}
+class TwoGenCache<K, V> {
+    private current = new Map<K, V>();
+    private previous = new Map<K, V>();
+    private readonly generationLimit: number;
 
-function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
-    if (cache.has(key)) {
-        cache.delete(key);
-    } else if (cache.size >= maxEntries) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) cache.delete(oldestKey);
+    constructor(maxEntries: number) {
+        this.generationLimit = Math.max(1, Math.ceil(maxEntries * 0.5));
     }
-    cache.set(key, value);
+
+    get(key: K): V | undefined {
+        const hit = this.current.get(key);
+        if (hit !== undefined) return hit;
+        const previousHit = this.previous.get(key);
+        if (previousHit !== undefined) {
+            this.set(key, previousHit);
+            return previousHit;
+        }
+        return undefined;
+    }
+
+    peek(key: K): V | undefined {
+        const hit = this.current.get(key);
+        return hit !== undefined ? hit : this.previous.get(key);
+    }
+
+    set(key: K, value: V): void {
+        if (this.current.size >= this.generationLimit) {
+            this.previous = this.current;
+            this.current = new Map();
+        }
+        this.current.set(key, value);
+    }
 }
 
 type CornerRadii = number | readonly [number, number, number, number];
+
+const modernColorCanvasCache = new TwoGenCache<string, string>(256);
 
 function toCanvasCssColor(rawColor: string): string {
     const len = rawColor.length;
@@ -44,14 +73,18 @@ function toCanvasCssColor(rawColor: string): string {
     if (!MODERN_COLOR_PREFIX_PATTERN.test(trimmed)) {
         return trimmed;
     }
+    const cached = modernColorCanvasCache.get(trimmed);
+    if (cached !== undefined) return cached;
     const parsed = parseCssColorToRgbaReadonly(trimmed);
     if (!parsed) return trimmed;
     const red = Math.round(parsed[0] * 255);
     const green = Math.round(parsed[1] * 255);
     const blue = Math.round(parsed[2] * 255);
-    return parsed[3] >= 0.999
+    const formatted = parsed[3] >= 0.999
         ? `rgb(${red}, ${green}, ${blue})`
         : `rgba(${red}, ${green}, ${blue}, ${Number(parsed[3].toFixed(4))})`;
+    modernColorCanvasCache.set(trimmed, formatted);
+    return formatted;
 }
 
 interface GradientStopSpec {
@@ -67,18 +100,18 @@ function applyLetterSpacing(ctx: CanvasRenderingContext2D, letterSpacing: string
 }
 
 const MAX_BLUR_CACHE = 200;
-const blurCache = new Map<string, number>();
+const blurCache = new TwoGenCache<string, number>(MAX_BLUR_CACHE);
 function parseCssBlurPx(filterStr: string): number {
     if (!filterStr || filterStr === "none") return 0;
-    const cached = lruGet(blurCache, filterStr);
+    const cached = blurCache.get(filterStr);
     if (cached !== undefined) return cached;
-    const match = filterStr.match(/blur\(\s*([\d.]+)px\s*\)/i);
+    const match = CSS_BLUR_FILTER_PATTERN.exec(filterStr);
     let value = 0;
     if (match) {
-        const parsed = Number.parseFloat(match[1]);
+        const parsed = Number.parseFloat(match[1]!);
         value = Number.isFinite(parsed) && parsed > 0 ? Math.min(80, parsed) : 0;
     }
-    lruSet(blurCache, filterStr, value, MAX_BLUR_CACHE);
+    blurCache.set(filterStr, value);
     return value;
 }
 
@@ -128,24 +161,24 @@ function extractFunctionInner(source: string, fnName: string): { isRepeating: bo
 
 function parseCssGradientAngle(token: string): { dx: number; dy: number } | null {
     const normalized = token.trim().toLowerCase();
-    const degMatch = normalized.match(/^(-?[\d.]+)deg$/);
+    const degMatch = CSS_DEG_PATTERN.exec(normalized);
     if (degMatch) {
-        const rad = (Number.parseFloat(degMatch[1]) * Math.PI) / 180;
+        const rad = (Number.parseFloat(degMatch[1]!) * Math.PI) / 180;
         return { dx: Math.sin(rad), dy: -Math.cos(rad) };
     }
-    const radMatch = normalized.match(/^(-?[\d.]+)rad$/);
+    const radMatch = CSS_RAD_PATTERN.exec(normalized);
     if (radMatch) {
-        const rad = Number.parseFloat(radMatch[1]);
+        const rad = Number.parseFloat(radMatch[1]!);
         return { dx: Math.sin(rad), dy: -Math.cos(rad) };
     }
-    const gradMatch = normalized.match(/^(-?[\d.]+)grad$/);
+    const gradMatch = CSS_GRAD_PATTERN.exec(normalized);
     if (gradMatch) {
-        const rad = (Number.parseFloat(gradMatch[1]) * Math.PI) / 200;
+        const rad = (Number.parseFloat(gradMatch[1]!) * Math.PI) / 200;
         return { dx: Math.sin(rad), dy: -Math.cos(rad) };
     }
-    const turnMatch = normalized.match(/^(-?[\d.]+)turn$/);
+    const turnMatch = CSS_TURN_PATTERN.exec(normalized);
     if (turnMatch) {
-        const rad = Number.parseFloat(turnMatch[1]) * Math.PI * 2;
+        const rad = Number.parseFloat(turnMatch[1]!) * Math.PI * 2;
         return { dx: Math.sin(rad), dy: -Math.cos(rad) };
     }
     if (!normalized.startsWith("to ")) return null;
@@ -161,25 +194,25 @@ function parseCssGradientAngle(token: string): { dx: number; dy: number } | null
 
 function parseCssAngleRadians(token: string): number | null {
     const normalized = token.trim().toLowerCase();
-    const degMatch = normalized.match(/^(-?[\d.]+)deg$/);
-    if (degMatch) return (Number.parseFloat(degMatch[1]) * Math.PI) / 180;
-    const radMatch = normalized.match(/^(-?[\d.]+)rad$/);
-    if (radMatch) return Number.parseFloat(radMatch[1]);
-    const gradMatch = normalized.match(/^(-?[\d.]+)grad$/);
-    if (gradMatch) return (Number.parseFloat(gradMatch[1]) * Math.PI) / 200;
-    const turnMatch = normalized.match(/^(-?[\d.]+)turn$/);
-    if (turnMatch) return Number.parseFloat(turnMatch[1]) * Math.PI * 2;
+    const degMatch = CSS_DEG_PATTERN.exec(normalized);
+    if (degMatch) return (Number.parseFloat(degMatch[1]!) * Math.PI) / 180;
+    const radMatch = CSS_RAD_PATTERN.exec(normalized);
+    if (radMatch) return Number.parseFloat(radMatch[1]!);
+    const gradMatch = CSS_GRAD_PATTERN.exec(normalized);
+    if (gradMatch) return (Number.parseFloat(gradMatch[1]!) * Math.PI) / 200;
+    const turnMatch = CSS_TURN_PATTERN.exec(normalized);
+    if (turnMatch) return Number.parseFloat(turnMatch[1]!) * Math.PI * 2;
     return null;
 }
 
 const MAX_SPLIT_BG_LAYERS_CACHE = 128;
-const splitBgLayersCache = new Map<string, readonly string[]>();
+const splitBgLayersCache = new TwoGenCache<string, readonly string[]>(MAX_SPLIT_BG_LAYERS_CACHE);
 
 function getCachedBackgroundLayers(backgroundImage: string): readonly string[] {
-    const cached = lruGet(splitBgLayersCache, backgroundImage);
+    const cached = splitBgLayersCache.get(backgroundImage);
     if (cached !== undefined) return cached;
     const layers = splitTopLevelArgs(backgroundImage);
-    lruSet(splitBgLayersCache, backgroundImage, layers, MAX_SPLIT_BG_LAYERS_CACHE);
+    splitBgLayersCache.set(backgroundImage, layers);
     return layers;
 }
 
@@ -190,7 +223,7 @@ interface ParsedStopToken {
 }
 
 const MAX_PARSED_STOPS_CACHE = 128;
-const parsedGradientStopsCache = new Map<string, readonly ParsedStopToken[]>();
+const parsedGradientStopsCache = new TwoGenCache<string, readonly ParsedStopToken[]>(MAX_PARSED_STOPS_CACHE);
 
 function extractGradientStopColorAndRest(part: string): { colorToken: string; rest: string } | null {
     const trimmed = part.trim();
@@ -198,9 +231,7 @@ function extractGradientStopColorAndRest(part: string): { colorToken: string; re
     const parenIndex = trimmed.indexOf("(");
     if (
         parenIndex > 0 &&
-        /^(?:color-mix|rgba?|hsla?|hwb|oklch|oklab|lch|lab|color)$/i.test(
-            trimmed.slice(0, parenIndex),
-        )
+        CSS_COLOR_FUNC_NAME_PATTERN.test(trimmed.slice(0, parenIndex))
     ) {
         let depth = 0;
         for (let index = parenIndex; index < trimmed.length; index++) {
@@ -219,7 +250,7 @@ function extractGradientStopColorAndRest(part: string): { colorToken: string; re
         }
         return null;
     }
-    const simpleMatch = trimmed.match(/^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})(.*)$/);
+    const simpleMatch = SIMPLE_COLOR_STOP_PATTERN.exec(trimmed);
     if (!simpleMatch) return null;
     return {
         colorToken: simpleMatch[1]!,
@@ -228,7 +259,7 @@ function extractGradientStopColorAndRest(part: string): { colorToken: string; re
 }
 
 function getCachedStopTokens(cacheKey: string, args: readonly string[], angleStops: boolean): readonly ParsedStopToken[] {
-    const cached = lruGet(parsedGradientStopsCache, cacheKey);
+    const cached = parsedGradientStopsCache.get(cacheKey);
     if (cached !== undefined) return cached;
     const tokens: ParsedStopToken[] = [];
     for (let idx = 0; idx < args.length; idx++) {
@@ -241,7 +272,7 @@ function getCachedStopTokens(cacheKey: string, args: readonly string[], angleSto
             tokens.push({ color, kind: "none", value: 0 });
             continue;
         }
-        const positionTokens = rest.match(/-?[\d.]+(?:%|px|deg|rad|grad|turn)/gi) ?? [];
+        const positionTokens = rest.match(STOP_POSITION_TOKENS_PATTERN) ?? [];
         if (positionTokens.length === 0) {
             tokens.push({ color, kind: "none", value: 0 });
             continue;
@@ -278,7 +309,7 @@ function getCachedStopTokens(cacheKey: string, args: readonly string[], angleSto
             tokens.push({ color, kind: "none", value: 0 });
         }
     }
-    lruSet(parsedGradientStopsCache, cacheKey, tokens, MAX_PARSED_STOPS_CACHE);
+    parsedGradientStopsCache.set(cacheKey, tokens);
     return tokens;
 }
 
@@ -431,13 +462,21 @@ function parseElementCornerRadii(
     widthPx: number,
     heightPx: number,
 ): CornerRadii {
-    const tl = parseStyleCornerRadiusPx(style.borderTopLeftRadius, widthPx, heightPx);
-    if (!style.borderTopRightRadius && !style.borderBottomRightRadius && !style.borderBottomLeftRadius) {
+    const tlRaw = style.borderTopLeftRadius;
+    const trRaw = style.borderTopRightRadius;
+    const brRaw = style.borderBottomRightRadius;
+    const blRaw = style.borderBottomLeftRadius;
+    if (!tlRaw && !trRaw && !brRaw && !blRaw) return 0;
+    const tl = parseStyleCornerRadiusPx(tlRaw, widthPx, heightPx);
+    if (!trRaw && !brRaw && !blRaw) {
         return tl;
     }
-    const tr = parseStyleCornerRadiusPx(style.borderTopRightRadius, widthPx, heightPx);
-    const br = parseStyleCornerRadiusPx(style.borderBottomRightRadius, widthPx, heightPx);
-    const bl = parseStyleCornerRadiusPx(style.borderBottomLeftRadius, widthPx, heightPx);
+    if (trRaw === tlRaw && brRaw === tlRaw && blRaw === tlRaw) {
+        return tl;
+    }
+    const tr = parseStyleCornerRadiusPx(trRaw, widthPx, heightPx);
+    const br = parseStyleCornerRadiusPx(brRaw, widthPx, heightPx);
+    const bl = parseStyleCornerRadiusPx(blRaw, widthPx, heightPx);
     if (tl === tr && tl === br && tl === bl) {
         return tl;
     }
@@ -475,10 +514,44 @@ interface CompiledLinearGradient {
     readonly preResolvedFractions: readonly number[] | null;
 }
 
+type CompiledGradientAxisPos =
+    | { readonly kind: "frac"; readonly value: number }
+    | { readonly kind: "px"; readonly value: number }
+    | { readonly kind: "token"; readonly token: string };
+
+function compileGradientAxisPosition(token: string | null): CompiledGradientAxisPos | null {
+    if (!token) return null;
+    const lower = token.trim().toLowerCase();
+    if (!lower) return null;
+    if (lower === "left" || lower === "top") return { kind: "frac", value: 0 };
+    if (lower === "right" || lower === "bottom") return { kind: "frac", value: 1 };
+    if (lower === "center") return { kind: "frac", value: 0.5 };
+    if (lower.endsWith("%")) {
+        const pct = Number.parseFloat(lower);
+        return { kind: "frac", value: Number.isFinite(pct) ? pct / 100 : 0.5 };
+    }
+    if (lower.endsWith("px")) {
+        const px = Number.parseFloat(lower);
+        if (Number.isFinite(px)) return { kind: "px", value: px };
+    }
+    return { kind: "token", token };
+}
+
+function resolveCompiledGradientAxisCenter(
+    compiledPos: CompiledGradientAxisPos | null,
+    origin: number,
+    size: number,
+): number {
+    if (!compiledPos) return origin + size * 0.5;
+    if (compiledPos.kind === "frac") return origin + size * compiledPos.value;
+    if (compiledPos.kind === "px") return origin + compiledPos.value;
+    return origin + size * parseObjectPositionFraction(compiledPos.token, size, 0);
+}
+
 interface CompiledRadialGradient {
     readonly isRepeating: boolean;
-    readonly atXToken: string | null;
-    readonly atYToken: string | null;
+    readonly atX: CompiledGradientAxisPos | null;
+    readonly atY: CompiledGradientAxisPos | null;
     readonly sizeKeyword: "closest-side" | "farthest-side" | "closest-corner" | "farthest-corner";
     readonly tokens: readonly ParsedStopToken[];
     readonly preResolvedFractions: readonly number[] | null;
@@ -487,16 +560,16 @@ interface CompiledRadialGradient {
 interface CompiledConicGradient {
     readonly isRepeating: boolean;
     readonly startAngleRad: number;
-    readonly atXToken: string | null;
-    readonly atYToken: string | null;
+    readonly atX: CompiledGradientAxisPos | null;
+    readonly atY: CompiledGradientAxisPos | null;
     readonly tokens: readonly ParsedStopToken[];
     readonly preResolvedFractions: readonly number[] | null;
 }
 
 const MAX_COMPILED_GRADIENTS = 128;
-const compiledLinearGradientCache = new Map<string, CompiledLinearGradient | null>();
-const compiledRadialGradientCache = new Map<string, CompiledRadialGradient | null>();
-const compiledConicGradientCache = new Map<string, CompiledConicGradient | null>();
+const compiledLinearGradientCache = new TwoGenCache<string, CompiledLinearGradient | null>(MAX_COMPILED_GRADIENTS);
+const compiledRadialGradientCache = new TwoGenCache<string, CompiledRadialGradient | null>(MAX_COMPILED_GRADIENTS);
+const compiledConicGradientCache = new TwoGenCache<string, CompiledConicGradient | null>(MAX_COMPILED_GRADIENTS);
 
 function preResolveUnitFractions(
     tokens: readonly ParsedStopToken[],
@@ -566,7 +639,7 @@ function applyCompiledGradientStops(
 }
 
 function getCompiledLinearGradient(backgroundImage: string): CompiledLinearGradient | null {
-    const cached = lruGet(compiledLinearGradientCache, backgroundImage);
+    const cached = compiledLinearGradientCache.get(backgroundImage);
     if (cached !== undefined) return cached;
     let compiled: CompiledLinearGradient | null = null;
     const parsed = extractFunctionInner(backgroundImage, "linear-gradient");
@@ -589,12 +662,12 @@ function getCompiledLinearGradient(backgroundImage: string): CompiledLinearGradi
             }
         }
     }
-    lruSet(compiledLinearGradientCache, backgroundImage, compiled, MAX_COMPILED_GRADIENTS);
+    compiledLinearGradientCache.set(backgroundImage, compiled);
     return compiled;
 }
 
 function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradient | null {
-    const cached = lruGet(compiledRadialGradientCache, backgroundImage);
+    const cached = compiledRadialGradientCache.get(backgroundImage);
     if (cached !== undefined) return cached;
     let compiled: CompiledRadialGradient | null = null;
     const parsed = extractFunctionInner(backgroundImage, "radial-gradient");
@@ -626,8 +699,8 @@ function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradi
             if (tokens.length >= 2) {
                 compiled = {
                     isRepeating: parsed.isRepeating,
-                    atXToken,
-                    atYToken,
+                    atX: compileGradientAxisPosition(atXToken),
+                    atY: compileGradientAxisPosition(atYToken),
                     sizeKeyword,
                     tokens,
                     preResolvedFractions: preResolveUnitFractions(tokens, parsed.isRepeating),
@@ -635,12 +708,12 @@ function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradi
             }
         }
     }
-    lruSet(compiledRadialGradientCache, backgroundImage, compiled, MAX_COMPILED_GRADIENTS);
+    compiledRadialGradientCache.set(backgroundImage, compiled);
     return compiled;
 }
 
 function getCompiledConicGradient(backgroundImage: string): CompiledConicGradient | null {
-    const cached = lruGet(compiledConicGradientCache, backgroundImage);
+    const cached = compiledConicGradientCache.get(backgroundImage);
     if (cached !== undefined) return cached;
     let compiled: CompiledConicGradient | null = null;
     const parsed = extractFunctionInner(backgroundImage, "conic-gradient");
@@ -672,15 +745,15 @@ function getCompiledConicGradient(backgroundImage: string): CompiledConicGradien
                 compiled = {
                     isRepeating: parsed.isRepeating,
                     startAngleRad,
-                    atXToken,
-                    atYToken,
+                    atX: compileGradientAxisPosition(atXToken),
+                    atY: compileGradientAxisPosition(atYToken),
                     tokens,
                     preResolvedFractions: preResolveUnitFractions(tokens, parsed.isRepeating),
                 };
             }
         }
     }
-    lruSet(compiledConicGradientCache, backgroundImage, compiled, MAX_COMPILED_GRADIENTS);
+    compiledConicGradientCache.set(backgroundImage, compiled);
     return compiled;
 }
 
@@ -735,12 +808,8 @@ function drawRadialGradientBox(
     const compiled = getCompiledRadialGradient(backgroundImage);
     if (!compiled) return false;
 
-    const cx = compiled.atXToken
-        ? x + width * parseObjectPositionFraction(compiled.atXToken, width, 0)
-        : x + width * 0.5;
-    const cy = compiled.atYToken
-        ? y + height * parseObjectPositionFraction(compiled.atYToken, height, 0)
-        : y + height * 0.5;
+    const cx = resolveCompiledGradientAxisCenter(compiled.atX, x, width);
+    const cy = resolveCompiledGradientAxisCenter(compiled.atY, y, height);
 
     const dxLeft = Math.abs(cx - x);
     const dxRight = Math.abs(x + width - cx);
@@ -797,12 +866,8 @@ function drawConicGradientBox(
     const compiled = getCompiledConicGradient(backgroundImage);
     if (!compiled) return false;
 
-    const cx = compiled.atXToken
-        ? x + width * parseObjectPositionFraction(compiled.atXToken, width, 0)
-        : x + width * 0.5;
-    const cy = compiled.atYToken
-        ? y + height * parseObjectPositionFraction(compiled.atYToken, height, 0)
-        : y + height * 0.5;
+    const cx = resolveCompiledGradientAxisCenter(compiled.atX, x, width);
+    const cy = resolveCompiledGradientAxisCenter(compiled.atY, y, height);
 
     const gradient = ctx.createConicGradient(compiled.startAngleRad, cx, cy);
     if (
@@ -827,11 +892,11 @@ interface BackgroundUrlCacheEntry {
     listeners: Set<() => void>;
 }
 
-const MAX_BG_URL_CACHE_ENTRIES = 64;
-const backgroundUrlCache = new Map<string, BackgroundUrlCacheEntry>();
+const MAX_BG_URL_CACHE_ENTRIES = 128;
+const backgroundUrlCache = new TwoGenCache<string, BackgroundUrlCacheEntry>(MAX_BG_URL_CACHE_ENTRIES);
 
 function extractCssUrl(layer: string): string | null {
-    const match = layer.match(/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)/i);
+    const match = CSS_URL_PATTERN.exec(layer);
     if (!match) return null;
     const raw = (match[1] ?? match[2] ?? match[3] ?? "").trim();
     return raw.length > 0 ? raw : null;
@@ -865,7 +930,7 @@ function drawBackgroundUrlLayer(
     const baseUrl = (ctx.canvas?.ownerDocument ?? document).baseURI;
     const cacheKey = `${baseUrl}\n${imageUrl}`;
 
-    let entry = lruGet(backgroundUrlCache, cacheKey);
+    let entry = backgroundUrlCache.get(cacheKey);
     if (!entry) {
         let url: URL;
         try {
@@ -880,14 +945,14 @@ function drawBackgroundUrlLayer(
         };
         entry = createdEntry;
         if (onAsyncAssetReady) createdEntry.listeners.add(onAsyncAssetReady);
-        lruSet(backgroundUrlCache, cacheKey, createdEntry, MAX_BG_URL_CACHE_ENTRIES);
+        backgroundUrlCache.set(cacheKey, createdEntry);
 
         const img = new Image();
         if (url.protocol === "http:" || url.protocol === "https:") img.crossOrigin = "anonymous";
         const finalize = (success: boolean) => {
             img.onload = null;
             img.onerror = null;
-            if (backgroundUrlCache.get(cacheKey) !== createdEntry) {
+            if (backgroundUrlCache.peek(cacheKey) !== createdEntry) {
                 createdEntry.listeners.clear();
                 return;
             }
@@ -1142,7 +1207,7 @@ interface ParsedBoxShadow {
 }
 
 const MAX_BOX_SHADOW_CACHE = 200;
-const boxShadowCache = new Map<string, readonly ParsedBoxShadow[]>();
+const boxShadowCache = new TwoGenCache<string, readonly ParsedBoxShadow[]>(MAX_BOX_SHADOW_CACHE);
 const EMPTY_BOX_SHADOWS: readonly ParsedBoxShadow[] = Object.freeze([]);
 
 function isOverflowClipped(value: string): boolean {
@@ -1178,7 +1243,7 @@ function splitTopLevelWhitespace(text: string): string[] {
 
 function parseCssBoxShadows(boxShadowStr: string): readonly ParsedBoxShadow[] {
     if (!boxShadowStr || boxShadowStr === "none") return EMPTY_BOX_SHADOWS;
-    const cached = lruGet(boxShadowCache, boxShadowStr);
+    const cached = boxShadowCache.get(boxShadowStr);
     if (cached) return cached;
 
     const layers = splitTopLevelArgs(boxShadowStr);
@@ -1197,7 +1262,7 @@ function parseCssBoxShadows(boxShadowStr: string): readonly ParsedBoxShadow[] {
             const token = tokens[tokenIndex]!;
             if (token.toLowerCase() === "inset") {
                 inset = true;
-            } else if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:px)?$/i.test(token)) {
+            } else if (BOX_SHADOW_LENGTH_PATTERN.test(token)) {
                 const value = Number.parseFloat(token);
                 if (Number.isFinite(value)) lengths.push(value);
             } else {
@@ -1217,7 +1282,7 @@ function parseCssBoxShadows(boxShadowStr: string): readonly ParsedBoxShadow[] {
         }
     }
 
-    lruSet(boxShadowCache, boxShadowStr, parsed, MAX_BOX_SHADOW_CACHE);
+    boxShadowCache.set(boxShadowStr, parsed);
     return parsed;
 }
 
@@ -1235,6 +1300,14 @@ function drawBoxShadows(
     for (let index = shadows.length - 1; index >= 0; index--) {
         const shadow = shadows[index];
         if (shadow.inset !== insetPass) continue;
+        if (
+            shadow.blur === 0 &&
+            shadow.spread === 0 &&
+            shadow.offsetX === 0 &&
+            shadow.offsetY === 0
+        ) {
+            continue;
+        }
 
         ctx.save();
         if (!insetPass) {
@@ -1320,6 +1393,17 @@ function applyBorderLineDash(
     }
 }
 
+interface ResolvedBorderMetrics {
+    topW: number;
+    rightW: number;
+    bottomW: number;
+    leftW: number;
+    topStyle: string;
+    rightStyle: string;
+    bottomStyle: string;
+    leftStyle: string;
+}
+
 function drawElementBorder(
     ctx: CanvasRenderingContext2D,
     style: CSSStyleDeclaration,
@@ -1328,18 +1412,31 @@ function drawElementBorder(
     widthPx: number,
     heightPx: number,
     radiusPx: CornerRadii,
+    metrics?: ResolvedBorderMetrics,
 ): void {
     if (typeof ctx.stroke !== "function") return;
-    const hasBorderStyle = (value: string) => Boolean(value && value !== "none" && value !== "hidden");
-    const topStyle = style.borderTopStyle;
-    const rightStyle = style.borderRightStyle;
-    const bottomStyle = style.borderBottomStyle;
-    const leftStyle = style.borderLeftStyle;
-    const topW = hasBorderStyle(topStyle) ? Number.parseFloat(style.borderTopWidth || "0") || 0 : 0;
-    const rightW = hasBorderStyle(rightStyle) ? Number.parseFloat(style.borderRightWidth || "0") || 0 : 0;
-    const bottomW = hasBorderStyle(bottomStyle) ? Number.parseFloat(style.borderBottomWidth || "0") || 0 : 0;
-    const leftW = hasBorderStyle(leftStyle) ? Number.parseFloat(style.borderLeftWidth || "0") || 0 : 0;
-    if (topW <= 0 && rightW <= 0 && bottomW <= 0 && leftW <= 0) return;
+    let topStyle: string;
+    let rightStyle: string;
+    let bottomStyle: string;
+    let leftStyle: string;
+    let topW: number;
+    let rightW: number;
+    let bottomW: number;
+    let leftW: number;
+    if (metrics) {
+        ({ topStyle, rightStyle, bottomStyle, leftStyle, topW, rightW, bottomW, leftW } = metrics);
+    } else {
+        const hasBorderStyle = (value: string) => Boolean(value && value !== "none" && value !== "hidden");
+        topStyle = style.borderTopStyle;
+        rightStyle = style.borderRightStyle;
+        bottomStyle = style.borderBottomStyle;
+        leftStyle = style.borderLeftStyle;
+        topW = hasBorderStyle(topStyle) ? Number.parseFloat(style.borderTopWidth || "0") || 0 : 0;
+        rightW = hasBorderStyle(rightStyle) ? Number.parseFloat(style.borderRightWidth || "0") || 0 : 0;
+        bottomW = hasBorderStyle(bottomStyle) ? Number.parseFloat(style.borderBottomWidth || "0") || 0 : 0;
+        leftW = hasBorderStyle(leftStyle) ? Number.parseFloat(style.borderLeftWidth || "0") || 0 : 0;
+        if (topW <= 0 && rightW <= 0 && bottomW <= 0 && leftW <= 0) return;
+    }
 
     const topColor = style.borderTopColor;
     const rightColor = style.borderRightColor;
@@ -1482,12 +1579,18 @@ function drawMediaElementFitted(
 interface SvgRasterEntry {
     hash: string;
     rawKey: string | null;
+    widthPx: number;
+    heightPx: number;
+    color: string;
+    themeEpoch: number;
     image: HTMLImageElement | null;
     status: "loading" | "ready" | "error";
     listeners: Set<() => void>;
 }
 
 const svgRasterCache = new WeakMap<SVGSVGElement, SvgRasterEntry>();
+const dirtySvgs = new WeakSet<SVGSVGElement>();
+const decodedSvgImageCache = new TwoGenCache<string, HTMLImageElement>(128);
 let sharedXmlSerializer: XMLSerializer | null = null;
 
 function drawInlineSvgElement(
@@ -1499,6 +1602,7 @@ function drawInlineSvgElement(
     widthPx: number,
     heightPx: number,
     onAsyncReady?: () => void,
+    useObservedSvgDirty = false,
 ): void {
     if (
         typeof XMLSerializer === "undefined" ||
@@ -1510,9 +1614,29 @@ function drawInlineSvgElement(
     }
 
     const existing = svgRasterCache.get(svgEl);
+    const colorStr = style.color || "";
+    const themeEpoch = getSceneThemeEpoch();
+    if (
+        useObservedSvgDirty &&
+        existing &&
+        !dirtySvgs.has(svgEl) &&
+        existing.widthPx === widthPx &&
+        existing.heightPx === heightPx &&
+        existing.color === colorStr &&
+        existing.themeEpoch === themeEpoch
+    ) {
+        if (existing.status === "ready" && existing.image) {
+            ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+        } else if (existing.status === "loading" && onAsyncReady) {
+            existing.listeners.add(onAsyncReady);
+        }
+        return;
+    }
+
     const rawHtml = typeof svgEl.outerHTML === "string" ? svgEl.outerHTML : null;
-    const rawKey = rawHtml !== null ? `${widthPx}x${heightPx}|${style.color || ""}|${rawHtml}` : null;
-    if (existing && rawKey !== null && existing.rawKey === rawKey) {
+    const rawKey = rawHtml !== null ? `${widthPx}x${heightPx}|${colorStr}|${rawHtml}` : null;
+    if (existing && rawKey !== null && existing.rawKey === rawKey && (!useObservedSvgDirty || existing.themeEpoch === themeEpoch)) {
+        dirtySvgs.delete(svgEl);
         if (existing.status === "ready" && existing.image) {
             ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
         } else if (existing.status === "loading" && onAsyncReady) {
@@ -1529,8 +1653,8 @@ function drawInlineSvgElement(
         }
         clone.setAttribute("width", String(widthPx));
         clone.setAttribute("height", String(heightPx));
-        if (style.color && !clone.style.color) {
-            clone.style.color = style.color;
+        if (colorStr && !clone.style.color) {
+            clone.style.color = colorStr;
         }
         sharedXmlSerializer ??= new XMLSerializer();
         serialized = sharedXmlSerializer.serializeToString(clone);
@@ -1538,9 +1662,14 @@ function drawInlineSvgElement(
         return;
     }
 
+    dirtySvgs.delete(svgEl);
     const hash = `${widthPx}x${heightPx}|${serialized}`;
     if (existing && existing.hash === hash) {
         existing.rawKey = rawKey;
+        existing.widthPx = widthPx;
+        existing.heightPx = heightPx;
+        existing.color = colorStr;
+        existing.themeEpoch = themeEpoch;
         if (existing.status === "ready" && existing.image) {
             ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
         } else if (existing.status === "loading" && onAsyncReady) {
@@ -1549,11 +1678,32 @@ function drawInlineSvgElement(
         return;
     }
 
+    const pooledDecoded = decodedSvgImageCache.get(hash);
+    if (pooledDecoded && pooledDecoded.complete && pooledDecoded.naturalWidth > 0) {
+        svgRasterCache.set(svgEl, {
+            hash,
+            rawKey,
+            widthPx,
+            heightPx,
+            color: colorStr,
+            themeEpoch,
+            image: pooledDecoded,
+            status: "ready",
+            listeners: new Set(),
+        });
+        ctx.drawImage(pooledDecoded, leftPx, topPx, widthPx, heightPx);
+        return;
+    }
+
     const listeners = new Set<() => void>();
     if (onAsyncReady) listeners.add(onAsyncReady);
     const entry: SvgRasterEntry = {
         hash,
         rawKey,
+        widthPx,
+        heightPx,
+        color: colorStr,
+        themeEpoch,
         image: null,
         status: "loading",
         listeners,
@@ -1581,6 +1731,7 @@ function drawInlineSvgElement(
         if (success) {
             entry.image = img;
             entry.status = "ready";
+            decodedSvgImageCache.set(hash, img);
             for (let idx = 0; idx < pendingListeners.length; idx++) {
                 pendingListeners[idx]!();
             }
@@ -1705,7 +1856,7 @@ function getCssColorLuminance(color: string | undefined): number | null {
     if (parsed) {
         return 0.299 * parsed[0] + 0.587 * parsed[1] + 0.114 * parsed[2];
     }
-    const match = color.trim().match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+    const match = RGB_FALLBACK_PATTERN.exec(color.trim());
     if (!match) return null;
     const red = Number.parseFloat(match[1]) / 255;
     const green = Number.parseFloat(match[2]) / 255;
@@ -1751,10 +1902,13 @@ function isDarkColorScheme(source: HTMLElement, rootStyle: CSSStyleDeclaration):
         if (inkLuma > 0.65) return true;
     }
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-        return Boolean(window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+        cachedDarkColorSchemeQuery ??= window.matchMedia("(prefers-color-scheme: dark)");
+        return Boolean(cachedDarkColorSchemeQuery?.matches);
     }
     return false;
 }
+
+let cachedDarkColorSchemeQuery: MediaQueryList | null | undefined;
 
 export interface CaptureBackdropSource {
     canvas: HTMLCanvasElement;
@@ -1770,9 +1924,18 @@ export function captureDomToCanvas(
     backdropOverride?: CaptureBackdropSource | null,
     onAsyncAssetReady?: () => void,
     sharpness?: number,
+    useObservedSvgDirty = false,
 ): boolean {
     const sourceRect = source.getBoundingClientRect();
     if (sourceRect.width < 2 || sourceRect.height < 2) return false;
+    const overrideElement = backdropOverride?.element;
+    const overrideRect =
+        backdropOverride?.canvas &&
+        backdropOverride.canvas.width > 0 &&
+        backdropOverride.canvas.height > 0 &&
+        overrideElement?.isConnected
+            ? overrideElement.getBoundingClientRect()
+            : null;
 
     const { texWidth, texHeight } = resolveCaptureDimensions(
         sourceRect.width,
@@ -1851,9 +2014,7 @@ export function captureDomToCanvas(
     ) {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         const overrideCanvas = backdropOverride.canvas;
-        const overrideElement = backdropOverride.element;
-        if (overrideElement?.isConnected) {
-            const overrideRect = overrideElement.getBoundingClientRect();
+        if (overrideRect) {
             if (overrideRect.width >= 2 && overrideRect.height >= 2) {
                 const overlapLeft = Math.max(sourceRect.left, overrideRect.left);
                 const overlapTop = Math.max(sourceRect.top, overrideRect.top);
@@ -1887,6 +2048,26 @@ export function captureDomToCanvas(
     let clipMaxY = sourceRect.height;
     let currentOpacity = 1;
     let textLayouts: SceneTextLayouts | null | undefined;
+    let activeTextFont = "";
+    let activeTextLetterSpacing: string | null = null;
+    let activeTextAlign = "";
+    let activeTextBaseline = "";
+    let activeTextFill: string | CanvasGradient | CanvasPattern | null = null;
+    let activeGlobalAlpha = -1;
+
+    const clipTextStateStack: Array<
+        [number, string, string | null, string, string, string | CanvasGradient | CanvasPattern | null]
+    > = [];
+    const borderMetrics: ResolvedBorderMetrics = {
+        topW: 0,
+        rightW: 0,
+        bottomW: 0,
+        leftW: 0,
+        topStyle: "",
+        rightStyle: "",
+        bottomStyle: "",
+        leftStyle: "",
+    };
 
     const POP_CLIP_SENTINEL = 0 as const;
     const POP_OPACITY_SENTINEL = 1 as const;
@@ -1897,6 +2078,15 @@ export function captureDomToCanvas(
         const entry = stack.pop()!;
         if (entry === POP_CLIP_SENTINEL) {
             ctx.restore();
+            const restoredText = clipTextStateStack.pop();
+            if (restoredText) {
+                activeGlobalAlpha = restoredText[0];
+                activeTextFont = restoredText[1];
+                activeTextLetterSpacing = restoredText[2];
+                activeTextAlign = restoredText[3];
+                activeTextBaseline = restoredText[4];
+                activeTextFill = restoredText[5];
+            }
             clipMaxY = clipRestoreBounds.pop()!;
             clipMaxX = clipRestoreBounds.pop()!;
             clipMinY = clipRestoreBounds.pop()!;
@@ -1908,8 +2098,8 @@ export function captureDomToCanvas(
             continue;
         }
         const element = entry;
+        const tagName = element.tagName;
         if (element !== source) {
-            const tagName = element.tagName;
             if (
                 tagName === "SCRIPT" ||
                 tagName === "STYLE" ||
@@ -1933,6 +2123,7 @@ export function captureDomToCanvas(
         if (element !== source && (style.visibility === "hidden" || !(opacity > 0.01))) continue;
 
         let elementRect = element === source ? sourceRect : undefined;
+        let elementCornerRadii: CornerRadii | undefined;
 
         if (element !== source) {
             const bgColor = style.backgroundColor;
@@ -1959,15 +2150,41 @@ export function captureDomToCanvas(
 
             const parsedShadows =
                 boxShadowRaw && boxShadowRaw !== "none" ? parseCssBoxShadows(boxShadowRaw) : EMPTY_BOX_SHADOWS;
+            const topStyle = style.borderTopStyle;
+            const rightStyle = style.borderRightStyle;
+            const bottomStyle = style.borderBottomStyle;
+            const leftStyle = style.borderLeftStyle;
             const btW = style.borderTopWidth;
             const brW = style.borderRightWidth;
             const bbW = style.borderBottomWidth;
             const blW = style.borderLeftWidth;
-            const hasBorder =
-                (btW !== "0px" && btW !== "" && btW !== "0" && style.borderTopStyle !== "none" && style.borderTopStyle !== "hidden" && (Number.parseFloat(btW) || 0) > 0) ||
-                (brW !== "0px" && brW !== "" && brW !== "0" && style.borderRightStyle !== "none" && style.borderRightStyle !== "hidden" && (Number.parseFloat(brW) || 0) > 0) ||
-                (bbW !== "0px" && bbW !== "" && bbW !== "0" && style.borderBottomStyle !== "none" && style.borderBottomStyle !== "hidden" && (Number.parseFloat(bbW) || 0) > 0) ||
-                (blW !== "0px" && blW !== "" && blW !== "0" && style.borderLeftStyle !== "none" && style.borderLeftStyle !== "hidden" && (Number.parseFloat(blW) || 0) > 0);
+            const topW =
+                btW !== "0px" && btW !== "" && btW !== "0" && topStyle !== "none" && topStyle !== "hidden"
+                    ? Number.parseFloat(btW) || 0
+                    : 0;
+            const rightW =
+                brW !== "0px" && brW !== "" && brW !== "0" && rightStyle !== "none" && rightStyle !== "hidden"
+                    ? Number.parseFloat(brW) || 0
+                    : 0;
+            const bottomW =
+                bbW !== "0px" && bbW !== "" && bbW !== "0" && bottomStyle !== "none" && bottomStyle !== "hidden"
+                    ? Number.parseFloat(bbW) || 0
+                    : 0;
+            const leftW =
+                blW !== "0px" && blW !== "" && blW !== "0" && leftStyle !== "none" && leftStyle !== "hidden"
+                    ? Number.parseFloat(blW) || 0
+                    : 0;
+            const hasBorder = topW > 0 || rightW > 0 || bottomW > 0 || leftW > 0;
+            if (hasBorder) {
+                borderMetrics.topW = topW;
+                borderMetrics.rightW = rightW;
+                borderMetrics.bottomW = bottomW;
+                borderMetrics.leftW = leftW;
+                borderMetrics.topStyle = topStyle;
+                borderMetrics.rightStyle = rightStyle;
+                borderMetrics.bottomStyle = bottomStyle;
+                borderMetrics.leftStyle = leftStyle;
+            }
 
             if (hasSolidBg || hasGradientBg || parsedShadows.length > 0 || hasBorder) {
                 const bgRect = elementRect ??= element.getBoundingClientRect();
@@ -1975,9 +2192,14 @@ export function captureDomToCanvas(
                 const top = bgRect.top - sourceRect.top;
                 const blurPx = parseCssBlurPx(style.filter);
                 let shadowMargin = blurPx * 2;
+                let hasOuterShadow = false;
+                let hasInsetShadow = false;
                 for (let index = 0; index < parsedShadows.length; index++) {
-                    const shadowItem = parsedShadows[index];
-                    if (!shadowItem.inset) {
+                    const shadowItem = parsedShadows[index]!;
+                    if (shadowItem.inset) {
+                        hasInsetShadow = true;
+                    } else {
+                        hasOuterShadow = true;
                         shadowMargin = Math.max(
                             shadowMargin,
                             shadowItem.blur * 2 + shadowItem.spread + Math.max(Math.abs(shadowItem.offsetX), Math.abs(shadowItem.offsetY)),
@@ -1997,80 +2219,83 @@ export function captureDomToCanvas(
                         shadowMargin,
                     )
                 ) {
-                    const cornerRadii = parseElementCornerRadii(
+                    const cornerRadii = elementCornerRadii = parseElementCornerRadii(
                         style,
                         bgRect.width,
                         bgRect.height,
                     );
-                    ctx.save();
-                    ctx.globalAlpha = opacity;
-                    if (blurPx > 0 && "filter" in ctx) {
-                        ctx.filter = `blur(${blurPx}px)`;
-                    }
-                    if (parsedShadows.length > 0) {
-                        drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, false);
-                    }
-                    if (hasSolidBg) {
-                        ctx.fillStyle = toCanvasCssColor(bgColor);
+                    if (
+                        hasSolidBg &&
+                        !hasGradientBg &&
+                        parsedShadows.length === 0 &&
+                        !hasBorder &&
+                        blurPx === 0
+                    ) {
+                        if (activeGlobalAlpha !== opacity) {
+                            ctx.globalAlpha = opacity;
+                            activeGlobalAlpha = opacity;
+                        }
+                        const solidFill = toCanvasCssColor(bgColor);
+                        if (activeTextFill !== solidFill) {
+                            ctx.fillStyle = solidFill;
+                            activeTextFill = solidFill;
+                        }
                         fillRoundedOrRect(ctx, left, top, bgRect.width, bgRect.height, cornerRadii);
+                    } else {
+                        ctx.save();
+                        ctx.globalAlpha = opacity;
+                        if (blurPx > 0 && "filter" in ctx) {
+                            ctx.filter = `blur(${blurPx}px)`;
+                        }
+                        if (hasOuterShadow) {
+                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, false);
+                        }
+                        if (hasSolidBg) {
+                            ctx.fillStyle = toCanvasCssColor(bgColor);
+                            fillRoundedOrRect(ctx, left, top, bgRect.width, bgRect.height, cornerRadii);
+                        }
+                        if (hasGradientBg) {
+                            drawBackgroundImageLayers(
+                                ctx,
+                                bgImage,
+                                left,
+                                top,
+                                bgRect.width,
+                                bgRect.height,
+                                cornerRadii,
+                                style,
+                                onAsyncAssetReady,
+                            );
+                        }
+                        if (hasInsetShadow) {
+                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, true);
+                        }
+                        if (hasBorder) {
+                            drawElementBorder(ctx, style, left, top, bgRect.width, bgRect.height, cornerRadii, borderMetrics);
+                        }
+                        ctx.restore();
                     }
-                    if (hasGradientBg) {
-                        drawBackgroundImageLayers(
-                            ctx,
-                            bgImage,
-                            left,
-                            top,
-                            bgRect.width,
-                            bgRect.height,
-                            cornerRadii,
-                            style,
-                            onAsyncAssetReady,
-                        );
-                    }
-                    if (parsedShadows.length > 0) {
-                        drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, true);
-                    }
-                    if (hasBorder) {
-                        drawElementBorder(ctx, style, left, top, bgRect.width, bgRect.height, cornerRadii);
-                    }
-                    ctx.restore();
                 }
             }
         }
 
-        const overflow = style.overflow || "";
-        const overflowSeparator = overflow.indexOf(" ");
-        const clipsX = element !== source && isOverflowClipped(style.overflowX ||
-            (overflowSeparator < 0 ? overflow : overflow.slice(0, overflowSeparator)));
-        const clipsY = element !== source && isOverflowClipped(style.overflowY ||
-            (overflowSeparator < 0 ? overflow : overflow.slice(overflowSeparator + 1)));
-        const clipsOverflow = clipsX || clipsY;
-        let clippedNextMinX = clipMinX;
-        let clippedNextMinY = clipMinY;
-        let clippedNextMaxX = clipMaxX;
-        let clippedNextMaxY = clipMaxY;
-        if (clipsOverflow) {
-            const clipRect = elementRect ??= element.getBoundingClientRect();
-            const clipLeft = clipRect.left - sourceRect.left;
-            const clipTop = clipRect.top - sourceRect.top;
-            if (clipsX) {
-                clippedNextMinX = Math.max(clipMinX, clipLeft);
-                clippedNextMaxX = Math.min(clipMaxX, clipLeft + clipRect.width);
-            }
-            if (clipsY) {
-                clippedNextMinY = Math.max(clipMinY, clipTop);
-                clippedNextMaxY = Math.min(clipMaxY, clipTop + clipRect.height);
-            }
-            if (clippedNextMaxX <= clippedNextMinX || clippedNextMaxY <= clippedNextMinY) {
-                continue;
-            }
-        }
-
-        const isInlineSvg = typeof SVGSVGElement !== "undefined" && element instanceof SVGSVGElement;
-        const isCanvasEl = typeof HTMLCanvasElement !== "undefined" && element instanceof HTMLCanvasElement;
-        const isVideoEl = typeof HTMLVideoElement !== "undefined" && element instanceof HTMLVideoElement;
+        const isInlineSvg =
+            (tagName === "svg" || tagName === "SVG") &&
+            typeof SVGSVGElement !== "undefined" &&
+            element instanceof SVGSVGElement;
+        const isCanvasEl =
+            tagName === "CANVAS" &&
+            typeof HTMLCanvasElement !== "undefined" &&
+            element instanceof HTMLCanvasElement;
+        const isVideoEl =
+            tagName === "VIDEO" &&
+            typeof HTMLVideoElement !== "undefined" &&
+            element instanceof HTMLVideoElement;
         const readyImg =
-            element instanceof HTMLImageElement && element.complete && element.naturalWidth > 0
+            tagName === "IMG" &&
+            element instanceof HTMLImageElement &&
+            element.complete &&
+            element.naturalWidth > 0
                 ? element
                 : null;
         const readyVideo =
@@ -2082,6 +2307,42 @@ export function captureDomToCanvas(
                 ? element
                 : null;
         const readyMedia = readyImg ?? readyVideo;
+        const hasChildNodes = element.firstChild !== null;
+
+        let clipsX = false;
+        let clipsY = false;
+        let clipsOverflow = false;
+        let clippedNextMinX = clipMinX;
+        let clippedNextMinY = clipMinY;
+        let clippedNextMaxX = clipMaxX;
+        let clippedNextMaxY = clipMaxY;
+        if (element !== source && (hasChildNodes || readyMedia || isInlineSvg || isCanvasEl)) {
+            const overflow = style.overflow || "";
+            const overflowSeparator = overflow.indexOf(" ");
+            clipsX = isOverflowClipped(
+                style.overflowX || (overflowSeparator < 0 ? overflow : overflow.slice(0, overflowSeparator)),
+            );
+            clipsY = isOverflowClipped(
+                style.overflowY || (overflowSeparator < 0 ? overflow : overflow.slice(overflowSeparator + 1)),
+            );
+            clipsOverflow = clipsX || clipsY;
+            if (clipsOverflow) {
+                const clipRect = elementRect ??= element.getBoundingClientRect();
+                const clipLeft = clipRect.left - sourceRect.left;
+                const clipTop = clipRect.top - sourceRect.top;
+                if (clipsX) {
+                    clippedNextMinX = Math.max(clipMinX, clipLeft);
+                    clippedNextMaxX = Math.min(clipMaxX, clipLeft + clipRect.width);
+                }
+                if (clipsY) {
+                    clippedNextMinY = Math.max(clipMinY, clipTop);
+                    clippedNextMaxY = Math.min(clipMaxY, clipTop + clipRect.height);
+                }
+                if (clippedNextMaxX <= clippedNextMinX || clippedNextMaxY <= clippedNextMinY) {
+                    continue;
+                }
+            }
+        }
 
         if (readyMedia) {
             const natW = readyImg ? readyImg.naturalWidth : readyVideo!.videoWidth;
@@ -2181,6 +2442,7 @@ export function captureDomToCanvas(
                     svgRect.width,
                     svgRect.height,
                     onAsyncAssetReady,
+                    useObservedSvgDirty,
                 );
                 ctx.restore();
             }
@@ -2254,7 +2516,7 @@ export function captureDomToCanvas(
                         clipRect.top - sourceRect.top,
                         clipRect.width,
                         clipRect.height,
-                        parseElementCornerRadii(style, clipRect.width, clipRect.height),
+                        elementCornerRadii ?? parseElementCornerRadii(style, clipRect.width, clipRect.height),
                     );
                     if (!traced && typeof ctx.beginPath === "function" && typeof ctx.rect === "function") {
                         ctx.beginPath();
@@ -2264,6 +2526,14 @@ export function captureDomToCanvas(
                         );
                     }
                     ctx.clip();
+                    clipTextStateStack.push([
+                        activeGlobalAlpha,
+                        activeTextFont,
+                        activeTextLetterSpacing,
+                        activeTextAlign,
+                        activeTextBaseline,
+                        activeTextFill,
+                    ]);
                     clipRestoreBounds.push(clipMinX, clipMinY, clipMaxX, clipMaxY);
                     stack.push(POP_CLIP_SENTINEL);
                     clipMinX = clippedNextMinX;
@@ -2272,6 +2542,10 @@ export function captureDomToCanvas(
                     clipMaxY = clippedNextMaxY;
                 }
             }
+            let elementFont: string | undefined;
+            let elementLetterSpacing: string | undefined;
+            let elementTextTransform: string | undefined;
+            let elementWhiteSpace: string | undefined;
             for (let node = element.firstChild; node; node = node.nextSibling) {
                 if (node.nodeType !== Node.TEXT_NODE || !node.textContent) continue;
                 const rawText = node.textContent;
@@ -2293,36 +2567,81 @@ export function captureDomToCanvas(
                     clipMinX, clipMinY, clipMaxX, clipMaxY,
                 )) continue;
 
+                elementFont ??= `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+                elementLetterSpacing ??= style.letterSpacing;
+                elementTextTransform ??= style.textTransform;
+
                 let content = start === 0 && end === rawText.length ? rawText : rawText.slice(start, end);
-                if (style.textTransform === "uppercase") {
+                if (elementTextTransform === "uppercase") {
                     content = content.toUpperCase();
-                } else if (style.textTransform === "lowercase") {
+                } else if (elementTextTransform === "lowercase") {
                     content = content.toLowerCase();
-                } else if (style.textTransform === "capitalize") {
-                    content = content.replace(/\b\w/g, (ch) => ch.toUpperCase());
+                } else if (elementTextTransform === "capitalize") {
+                    content = content.replace(CAPITALIZE_WORD_PATTERN, (ch) => ch.toUpperCase());
                 }
 
-                ctx.save();
-                ctx.globalAlpha = opacity;
-                ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-                applyLetterSpacing(ctx, style.letterSpacing);
-                ctx.fillStyle = resolveTextFill(ctx, style, textRect, sourceRect);
-                ctx.textBaseline = "middle";
-                ctx.textAlign = "left";
+                if (activeGlobalAlpha !== opacity) {
+                    ctx.globalAlpha = opacity;
+                    activeGlobalAlpha = opacity;
+                }
+                if (elementFont !== activeTextFont) {
+                    ctx.font = elementFont;
+                    activeTextFont = elementFont;
+                }
+                if (elementLetterSpacing !== activeTextLetterSpacing) {
+                    applyLetterSpacing(ctx, elementLetterSpacing);
+                    activeTextLetterSpacing = elementLetterSpacing;
+                }
+                const nextTextFill = resolveTextFill(ctx, style, textRect, sourceRect);
+                if (typeof nextTextFill !== "string" || nextTextFill !== activeTextFill) {
+                    ctx.fillStyle = nextTextFill;
+                    activeTextFill = nextTextFill;
+                }
+                if (activeTextBaseline !== "middle") {
+                    ctx.textBaseline = "middle";
+                    activeTextBaseline = "middle";
+                }
+                if (activeTextAlign !== "left") {
+                    ctx.textAlign = "left";
+                    activeTextAlign = "left";
+                }
                 if (!rects || rects.length === 1) {
                     ctx.fillText(content, textLeft, textTop + textRect.height * 0.5);
                 } else {
                     if (textLayouts === undefined) textLayouts = prepareSceneTextLayouts(canvas, ctx);
-                    const lines = resolveWrappedTextLines(textLayouts, ctx, node, content, style.whiteSpace, rects);
+                    elementWhiteSpace ??= style.whiteSpace;
                     const allLinesVisible = textLeft >= clipMinX && textTop >= clipMinY &&
                         textLeft + textRect.width <= clipMaxX && textTop + textRect.height <= clipMaxY;
-                    for (let index = 0; index < lines.length; index++) {
+                    let maxVisibleLines = rects.length;
+                    if (!allLinesVisible && textTop + textRect.height > clipMaxY) {
+                        let lastVisibleIndex = rects.length - 1;
+                        while (lastVisibleIndex >= 0) {
+                            const lineRect = rects[lastVisibleIndex]!;
+                            const lineTop = lineRect.top - sourceRect.top;
+                            const margin = Math.max(lineRect.height, 16);
+                            if (lineTop <= clipMaxY + margin) break;
+                            lastVisibleIndex--;
+                        }
+                        maxVisibleLines = lastVisibleIndex + 1;
+                    }
+                    const lines = resolveWrappedTextLines(
+                        textLayouts,
+                        ctx,
+                        node,
+                        content,
+                        elementWhiteSpace,
+                        rects,
+                        activeTextFont,
+                        activeTextLetterSpacing,
+                        maxVisibleLines,
+                    );
+                    const drawLimit = Math.min(lines.length, maxVisibleLines);
+                    for (let index = 0; index < drawLimit; index++) {
                         const text = lines[index];
                         if (text === undefined) continue;
                         const line = rects[index]!;
                         const left = line.left - sourceRect.left;
                         const top = line.top - sourceRect.top;
-                        // Allow for glyphs that overhang the measured line box.
                         if (allLinesVisible || intersectsClipBounds(
                             left, top, line.width, line.height,
                             clipMinX, clipMinY, clipMaxX, clipMaxY, line.height,
@@ -2331,7 +2650,10 @@ export function captureDomToCanvas(
                         }
                     }
                 }
-                ctx.restore();
+            }
+            if (activeGlobalAlpha !== -1 && activeGlobalAlpha !== 1) {
+                ctx.globalAlpha = 1;
+                activeGlobalAlpha = 1;
             }
         }
 
@@ -2353,6 +2675,10 @@ export function captureDomToCanvas(
         }
     }
 
+    if (activeGlobalAlpha !== -1 && activeGlobalAlpha !== 1) {
+        ctx.globalAlpha = 1;
+    }
+
     return true;
 }
 
@@ -2366,7 +2692,6 @@ function isSvgFilterContainer(node: Node): boolean {
 type SceneCaptureListener = (canvas: HTMLCanvasElement, source: HTMLElement) => void;
 const sceneCanvasListeners = new WeakMap<HTMLCanvasElement, Set<SceneCaptureListener>>();
 
-// A capture reuses its canvas. Consumers of those pixels can listen without replacing the canvas.
 export function subscribeSceneCanvas(
     canvas: HTMLCanvasElement,
     listener: SceneCaptureListener,
@@ -2424,17 +2749,24 @@ export function createSceneCaptureController(
         const pixelRatio = typeof resolved === "number" ? resolved : resolved?.pixelRatio;
         const radius = typeof resolved === "number" ? undefined : resolved?.radius;
         const sharpness = typeof resolved === "number" ? undefined : resolved?.sharpness;
-        const captured =
-            sourceElement.isConnected && captureDomToCanvas(
-                sourceElement,
-                canvas,
-                range,
-                pixelRatio,
-                radius,
-                null,
-                scheduleObserverCapture,
-                sharpness,
-            );
+        let captured = false;
+        if (sourceElement.isConnected) {
+            try {
+                captured = captureDomToCanvas(
+                    sourceElement,
+                    canvas,
+                    range,
+                    pixelRatio,
+                    radius,
+                    null,
+                    scheduleObserverCapture,
+                    sharpness,
+                    true,
+                );
+            } finally {
+                range.collapse?.(true);
+            }
+        }
         if (captured) {
             lastCaptureAt = now();
             observerDelayMs = Math.min(maxObserverDelayMs, Math.max(
@@ -2517,23 +2849,122 @@ export function createSceneCaptureController(
         }
     };
 
+    const nonVisualMutationAttrs = new Set([
+        "aria-label",
+        "aria-hidden",
+        "aria-expanded",
+        "aria-selected",
+        "aria-checked",
+        "aria-current",
+        "aria-controls",
+        "aria-describedby",
+        "aria-labelledby",
+        "tabindex",
+        "title",
+        "role",
+        "autocomplete",
+        "spellcheck",
+    ]);
+
+    const isExcludedFromCapture = (
+        element: Element,
+        ignoreOwnGlassSurface: boolean,
+        isSliderRoot: boolean,
+        excludedBatch: Set<Element>,
+        includedBatch: Set<Element>,
+    ): boolean => {
+        if (!ignoreOwnGlassSurface && excludedBatch.has(element)) return true;
+        if (!ignoreOwnGlassSurface && includedBatch.has(element)) return false;
+
+        let cursor: Element | null = element;
+        const visited: Element[] = [];
+        while (cursor) {
+            if (!ignoreOwnGlassSurface || cursor !== element) {
+                if (excludedBatch.has(cursor)) {
+                    for (let i = 0; i < visited.length; i++) excludedBatch.add(visited[i]!);
+                    return true;
+                }
+                if (includedBatch.has(cursor)) {
+                    for (let i = 0; i < visited.length; i++) includedBatch.add(visited[i]!);
+                    return false;
+                }
+            }
+            if (cursor.id === "svg-defs") {
+                for (let i = 0; i < visited.length; i++) excludedBatch.add(visited[i]!);
+                return true;
+            }
+            if (
+                cursor !== sourceElement &&
+                (cursor.hasAttribute("data-lg-surface") || (!isSliderRoot && cursor.classList.contains("lg-slider")))
+            ) {
+                for (let i = 0; i < visited.length; i++) excludedBatch.add(visited[i]!);
+                excludedBatch.add(cursor);
+                return true;
+            }
+            visited.push(cursor);
+            if (cursor === sourceElement) break;
+            cursor = cursor.parentElement;
+        }
+        for (let i = 0; i < visited.length; i++) {
+            const nodeEl = visited[i]!;
+            if (!ignoreOwnGlassSurface || nodeEl !== element) includedBatch.add(nodeEl);
+        }
+        return false;
+    };
+
     let mutationObserver: MutationObserver | null = null;
     if (typeof MutationObserver === "function") {
         mutationObserver = new MutationObserver((records) => {
             const isSliderRoot = sourceElement.classList.contains("lg-slider");
-            const excludedSelector = isSliderRoot ? "[data-lg-surface]" : "[data-lg-surface], .lg-slider";
             let hasSceneMutation = false;
             let hasImmediateThemeMutation = false;
+            const excludedBatch = new Set<Element>();
+            const includedBatch = new Set<Element>();
             for (let index = 0; index < records.length; index++) {
                 const record = records[index]!;
+                const attrName = record.attributeName;
+                if (record.type === "attributes" && attrName !== null) {
+                    if (
+                        (attrName !== "data-lg-surface" && attrName.startsWith("data-lg-")) ||
+                        nonVisualMutationAttrs.has(attrName)
+                    ) {
+                        continue;
+                    }
+                }
                 const target = record.target;
-                // A newly marked glass surface needs to be removed from the existing snapshot.
-                const element = target.nodeType === 1 && record.attributeName !== "data-lg-surface"
+                if (typeof SVGElement !== "undefined") {
+                    const svgNode =
+                        target instanceof SVGElement
+                            ? target
+                            : target.parentElement instanceof SVGElement
+                              ? target.parentElement
+                              : null;
+                    if (svgNode) {
+                        const ownerSvg =
+                            svgNode instanceof SVGSVGElement ? svgNode : svgNode.ownerSVGElement;
+                        if (ownerSvg) dirtySvgs.add(ownerSvg);
+                    }
+                }
+                const isThemeAttribute =
+                    record.type === "attributes" &&
+                    (attrName === "data-theme" ||
+                        attrName === "data-color-scheme");
+                if (hasSceneMutation && !isThemeAttribute) {
+                    continue;
+                }
+                const element = target.nodeType === 1 && attrName !== "data-lg-surface"
                     ? target as Element
                     : target.parentElement;
-                const excluded = element?.closest(excludedSelector);
-                if (element?.closest("#svg-defs") ||
-                    (excluded && excluded !== sourceElement && sourceElement.contains(excluded))) {
+                if (
+                    element &&
+                    isExcludedFromCapture(
+                        element,
+                        attrName === "data-lg-surface",
+                        isSliderRoot,
+                        excludedBatch,
+                        includedBatch,
+                    )
+                ) {
                     continue;
                 }
                 if (
@@ -2546,7 +2977,7 @@ export function createSceneCaptureController(
                 }
                 if (
                     target === sourceElement &&
-                    (record.attributeName === "style" || record.attributeName === "class") &&
+                    (attrName === "style" || attrName === "class") &&
                     sourceElement.classList.contains("lg-switch") &&
                     (sourceElement.classList.contains("is-dragging") ||
                         sourceElement.classList.contains("is-animating") ||
@@ -2555,11 +2986,7 @@ export function createSceneCaptureController(
                     continue;
                 }
                 hasSceneMutation = true;
-                if (
-                    record.type === "attributes" &&
-                    (record.attributeName === "data-theme" ||
-                        record.attributeName === "data-color-scheme")
-                ) {
+                if (isThemeAttribute) {
                     hasImmediateThemeMutation = true;
                     break;
                 }
@@ -2779,12 +3206,23 @@ export function acquireSharedSceneCapture(
     let leaseDestroyed = false;
     const subscriptions = new Set<SharedCaptureSubscription>();
 
-    const syncSharedActiveState = () => {
+    const syncSharedActiveState = (allowDowngrade: boolean) => {
         const quality = activeCaptureQuality(currentEntry.leases);
         currentEntry.controller.setActive?.(quality !== undefined);
-        if (quality && ((quality.pixelRatio ?? 0) !== currentEntry.lastMaxPixelRatio ||
-            ((quality.radius ?? 0) > 0) !== currentEntry.lastHasRounded ||
-            (quality.sharpness ?? 0) !== currentEntry.lastMaxSharpness)) {
+        if (!quality) return;
+        const nextScale = quality.pixelRatio ?? 0;
+        const nextRounded = (quality.radius ?? 0) > 0;
+        const nextSharpness = quality.sharpness ?? 0;
+        const upgraded =
+            (nextRounded && !currentEntry.lastHasRounded) ||
+            nextSharpness > currentEntry.lastMaxSharpness ||
+            nextScale > currentEntry.lastMaxPixelRatio;
+        const downgraded =
+            !upgraded &&
+            (nextRounded !== currentEntry.lastHasRounded ||
+                nextSharpness !== currentEntry.lastMaxSharpness ||
+                nextScale !== currentEntry.lastMaxPixelRatio);
+        if (upgraded || (allowDowngrade && downgraded)) {
             currentEntry.controller.scheduleCapture();
         }
     };
@@ -2826,7 +3264,7 @@ export function acquireSharedSceneCapture(
                     currentEntry.activeSubscriptions.delete(subscription);
                 }
             }
-            syncSharedActiveState();
+            syncSharedActiveState(false);
             const canvas = currentEntry.latestCanvas;
             if (active && canvas) {
                 for (const subscription of subscriptions) {
@@ -2849,7 +3287,7 @@ export function acquireSharedSceneCapture(
                 sharedSceneCaptures.delete(sourceElement);
                 currentEntry.controller.destroy();
             } else {
-                syncSharedActiveState();
+                syncSharedActiveState(true);
             }
         },
     };

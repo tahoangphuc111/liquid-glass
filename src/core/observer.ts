@@ -13,25 +13,31 @@ interface NavigatorExtended extends Navigator {
     }>;
 }
 
+let cachedIsChromium: boolean | null = null;
+
 export function checkIsChromium(): boolean {
     if (typeof window !== "undefined") {
         const testFlag = (window as unknown as { __LG_FORCE_CHROMIUM__?: boolean }).__LG_FORCE_CHROMIUM__;
         if (testFlag === true) return true;
         if (testFlag === false) return false;
     }
+    if (cachedIsChromium !== null) return cachedIsChromium;
     if (typeof navigator === "undefined") return false;
 
     const nav = navigator as NavigatorExtended;
     if (Array.isArray(nav.userAgentData?.brands)) {
-        return nav.userAgentData.brands.some((item) => item.brand === "Chromium");
+        cachedIsChromium = nav.userAgentData.brands.some((item) => item.brand === "Chromium");
+        return cachedIsChromium;
     }
-    return /Chrome\//.test(navigator.userAgent);
+    cachedIsChromium = /Chrome\//.test(navigator.userAgent);
+    return cachedIsChromium;
 }
 
 let reducedMotionQuery: MediaQueryList | null = null;
 let mobileOrTouchQuery: MediaQueryList | null = null;
 let reducedTransparencyQuery: MediaQueryList | null = null;
 let highContrastQuery: MediaQueryList | null = null;
+let darkColorSchemeQuery: MediaQueryList | null = null;
 
 export function getMediaQueries() {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -40,18 +46,21 @@ export function getMediaQueries() {
             mobileOrTouchQuery: null,
             reducedTransparencyQuery: null,
             highContrastQuery: null,
+            darkColorSchemeQuery: null,
         };
     }
     reducedMotionQuery ??= window.matchMedia("(prefers-reduced-motion: reduce)");
     mobileOrTouchQuery ??= window.matchMedia("(max-width: 768px), (pointer: coarse)");
     reducedTransparencyQuery ??= window.matchMedia("(prefers-reduced-transparency: reduce)");
     highContrastQuery ??= window.matchMedia("(prefers-contrast: more)");
+    darkColorSchemeQuery ??= window.matchMedia("(prefers-color-scheme: dark)");
 
     return {
         reducedMotionQuery,
         mobileOrTouchQuery,
         reducedTransparencyQuery,
         highContrastQuery,
+        darkColorSchemeQuery,
     };
 }
 
@@ -220,10 +229,12 @@ export function detachGlobalListeners(): void {
 
 export function resetObserverForTesting(): void {
     detachGlobalListeners();
+    cachedIsChromium = null;
     reducedMotionQuery = null;
     mobileOrTouchQuery = null;
     reducedTransparencyQuery = null;
     highContrastQuery = null;
+    darkColorSchemeQuery = null;
     isBatteryLow = false;
     onDprResize = null;
     isDocumentIdle = false;
@@ -293,6 +304,37 @@ export function observeSharedElementResize(
                     sharedResizeObserverCtor = null;
                 }
             }
+        }
+    };
+}
+
+const sharedWindowScrollListeners = new Set<(event: Event) => void>();
+let sharedWindowScrollAttached = false;
+
+function handleSharedWindowScroll(event: Event): void {
+    if (sharedWindowScrollListeners.size === 1) {
+        for (const listener of sharedWindowScrollListeners) listener(event);
+        return;
+    }
+    for (const listener of Array.from(sharedWindowScrollListeners)) {
+        if (sharedWindowScrollListeners.has(listener)) listener(event);
+    }
+}
+
+export function subscribeSharedWindowScroll(listener: (event: Event) => void): () => void {
+    sharedWindowScrollListeners.add(listener);
+    if (!sharedWindowScrollAttached && typeof window !== "undefined") {
+        sharedWindowScrollAttached = true;
+        window.addEventListener("scroll", handleSharedWindowScroll, { capture: true, passive: true });
+    }
+    let active = true;
+    return () => {
+        if (!active) return;
+        active = false;
+        sharedWindowScrollListeners.delete(listener);
+        if (sharedWindowScrollListeners.size === 0 && sharedWindowScrollAttached && typeof window !== "undefined") {
+            sharedWindowScrollAttached = false;
+            window.removeEventListener("scroll", handleSharedWindowScroll, true);
         }
     };
 }

@@ -612,13 +612,11 @@ describe("360 droplet button drag and liquid coalescence", () => {
             boxes.push({ element, left, top, width, height, radius, bezel, order });
         };
 
-        // 4 ultra-close peers inside cell (1,1) around [128..192]
-        addBox(194, 130, 20, 20, 6, 12); // gap = 2px
-        addBox(195, 160, 20, 20, 6, 24); // gap = 3px (unequal bezel -> Derjaguin mean)
-        addBox(150, 196, 20, 20, 6, 12); // gap = 4px
-        addBox(130, 197, 20, 20, 6, 12); // gap = 5px
+        addBox(194, 130, 20, 20, 6, 12);
+        addBox(195, 160, 20, 20, 6, 24);
+        addBox(150, 196, 20, 20, 6, 12);
+        addBox(130, 197, 20, 20, 6, 12);
 
-        // 24 farther peers in adjacent cells (still within 42px range, e.g. 20..40px away in cells (0,0), (0,1), (2,2), etc.)
         for (let idx = 0; idx < 6; idx++) {
             addBox(82, 82 + idx * 14, 24, 12, 4, 12);
             addBox(82, 212 + idx * 4, 24, 12, 4, 12);
@@ -633,7 +631,6 @@ describe("360 droplet button drag and liquid coalescence", () => {
         expect(stats.prunedCells).toBeGreaterThan(0);
         expect(stats.expandedCells).toBeLessThan(stats.expandedCells + stats.prunedCells);
 
-        // Verify exact match with brute-force top-4
         const expectedCenters = [
             { x: 194 + 10 - 160, y: 130 + 10 - 160 },
             { x: 195 + 10 - 160, y: 160 + 10 - 160 },
@@ -645,10 +642,173 @@ describe("360 droplet button drag and liquid coalescence", () => {
             expect(peer.relCenterY).toBeCloseTo(expectedCenters[index]!.y, 6);
         });
 
-        // Verify Derjaguin harmonic mean curvature radius for unequal bezels (12 and 24 -> 16)
         const derjaguinEffective = (2 * 12 * 24) / (12 + 24);
         expect(snapshot.peers[1]!.mergeRadius).toBeCloseTo(Math.min(48, Math.max(28, derjaguinEffective * 2.85)), 5);
 
         for (const unreg of unregs) unreg();
+    });
+
+    it("memoizes unchanged snapshots in O(1) and invalidates when geometry changes", () => {
+        const selfEl = document.createElement("div");
+        const peerEl = document.createElement("div");
+        const unregSelf = registerCoalescenceParticipant({
+            element: selfEl,
+            readBounds: () => ({ left: 0, top: 0, width: 80, height: 40, radius: 14, bezel: 12 }),
+            notifyPeerUpdate: vi.fn(),
+        });
+        const unregPeer = registerCoalescenceParticipant({
+            element: peerEl,
+            readBounds: () => ({ left: 90, top: 0, width: 80, height: 40, radius: 14, bezel: 12 }),
+            notifyPeerUpdate: vi.fn(),
+        });
+
+        syncCoalescenceGeometry(selfEl, 0, 0, 80, 40, 14, 12, 0, false);
+        syncCoalescenceGeometry(peerEl, 90, 0, 80, 40, 14, 12, 0, false);
+
+        const firstSnapshot = collectCoalescenceSnapshot(selfEl);
+        const secondSnapshot = collectCoalescenceSnapshot(selfEl);
+        expect(secondSnapshot).toBe(firstSnapshot);
+        expect(firstSnapshot.peers).toHaveLength(1);
+
+        syncCoalescenceGeometry(peerEl, 96, 0, 80, 40, 14, 12, 0, false);
+        const movedSnapshot = collectCoalescenceSnapshot(selfEl);
+        expect(movedSnapshot).not.toBe(firstSnapshot);
+        expect(movedSnapshot.peers[0]!.relCenterX).toBeCloseTo(96 + 40 - 40, 5);
+
+        syncCoalescenceGeometry(peerEl, 240, 0, 80, 40, 14, 12, 0, false);
+        const outOfRangeFirst = collectCoalescenceSnapshot(selfEl);
+        const outOfRangeSecond = collectCoalescenceSnapshot(selfEl);
+        expect(outOfRangeFirst.peers).toHaveLength(0);
+        expect(outOfRangeSecond).toBe(outOfRangeFirst);
+
+        unregSelf();
+        unregPeer();
+    });
+
+    it("preserves distant isolated snapshots in O(1) when an unrelated participant moves and handles wide queries", () => {
+        const unregs: Array<() => void> = [];
+        const addNode = (left: number, top: number, width: number, height: number) => {
+            const el = document.createElement("div");
+            unregs.push(
+                registerCoalescenceParticipant({
+                    element: el,
+                    notifyPeerUpdate: vi.fn(),
+                    readBounds: () => ({ left, top, width, height, radius: 12, bezel: 10 }),
+                }),
+            );
+            syncCoalescenceGeometry(el, left, top, width, height, 12, 10, 0, false);
+            return el;
+        };
+
+        const mover = addNode(0, 0, 80, 40);
+        const distant = addNode(5000, 5000, 80, 40);
+        const wide = addNode(2000, 0, 2400, 48);
+        const nearWide = addNode(4420, 0, 60, 48);
+        for (let i = 0; i < 16; i += 1) {
+            addNode(10000 + i * 250, 10000, 60, 40);
+        }
+
+        const distantBefore = collectCoalescenceSnapshot(distant);
+        expect(distantBefore.peers).toHaveLength(0);
+
+        syncCoalescenceGeometry(mover, 24, 12, 80, 40, 12, 10, 15, true);
+        const distantAfter = collectCoalescenceSnapshot(distant);
+        expect(distantAfter).toBe(distantBefore);
+
+        const wideSnap = collectCoalescenceSnapshot(wide);
+        const stats = getLastCoalescenceSearchStatsForTesting();
+        expect(wideSnap.peers).toHaveLength(1);
+        expect(nearWide).toBeDefined();
+        expect(stats.evaluatedNodes).toBeLessThan(10);
+
+        for (const unreg of unregs) unreg();
+    });
+
+    it("culls distant oversized participants, skips O(N) fallbacks for large movers, and avoids DOM contains on siblings", () => {
+        const unregs: Array<() => void> = [];
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+        const addBox = (
+            left: number,
+            top: number,
+            width: number,
+            height: number,
+            parent: HTMLElement = container,
+        ) => {
+            const element = document.createElement("div");
+            parent.appendChild(element);
+            const notify = vi.fn();
+            const containsSpy = vi.spyOn(element, "contains");
+            unregs.push(
+                registerCoalescenceParticipant({
+                    element,
+                    notifyPeerUpdate: notify,
+                    readBounds: () => ({ left, top, width, height, radius: 14, bezel: 12 }),
+                }),
+            );
+            syncCoalescenceGeometry(element, left, top, width, height, 14, 12, 0, false);
+            return { element, notify, containsSpy };
+        };
+
+        const center = addBox(200, 200, 80, 48);
+        const siblingPeer = addBox(290, 200, 80, 48);
+        const nestedChild = addBox(210, 204, 40, 24, center.element);
+        const largeHero = addBox(1000, 1000, 1200, 900);
+        const heroNeighbor = addBox(2215, 1100, 60, 48);
+        for (let idx = 0; idx < 24; idx += 1) {
+            addBox(6000 + idx * 180, 6000, 64, 40);
+        }
+        for (let idx = 0; idx < 12; idx += 1) {
+            addBox(40000 + idx * 10000, 40000, 9000, 9000);
+        }
+
+        center.containsSpy.mockClear();
+        siblingPeer.containsSpy.mockClear();
+        const snap = collectCoalescenceSnapshot(center.element);
+        const stats = getLastCoalescenceSearchStatsForTesting();
+        expect(snap.peers).toHaveLength(1);
+        expect(stats.evaluatedNodes).toBeLessThan(6);
+        expect(siblingPeer.containsSpy).not.toHaveBeenCalled();
+        expect(nestedChild.element.parentNode).toBe(center.element);
+
+        heroNeighbor.notify.mockClear();
+        syncCoalescenceGeometry(largeHero.element, 1005, 1000, 1200, 900, 14, 12, 1, true);
+        expect(heroNeighbor.notify).toHaveBeenCalledOnce();
+        expect(center.notify).not.toHaveBeenCalled();
+
+        for (const unreg of unregs) unreg();
+    });
+
+    it("keeps double-buffered peer snapshots isolated across updates and skips contains() on childless nodes", () => {
+        const nodeA = document.createElement("div");
+        const nodeB = document.createElement("div");
+        const containsASpy = vi.spyOn(nodeA, "contains");
+        const containsBSpy = vi.spyOn(nodeB, "contains");
+        const unregA = registerCoalescenceParticipant({
+            element: nodeA,
+            notifyPeerUpdate: vi.fn(),
+            readBounds: () => ({ left: 0, top: 0, width: 60, height: 40, radius: 12, bezel: 10 }),
+        });
+        const unregB = registerCoalescenceParticipant({
+            element: nodeB,
+            notifyPeerUpdate: vi.fn(),
+            readBounds: () => ({ left: 68, top: 0, width: 60, height: 40, radius: 12, bezel: 10 }),
+        });
+        syncCoalescenceGeometry(nodeA, 0, 0, 60, 40, 12, 10, 0, false);
+        syncCoalescenceGeometry(nodeB, 68, 0, 60, 40, 12, 10, 0, false);
+
+        const snap0 = collectCoalescenceSnapshot(nodeA);
+        const snap0CenterX = snap0.peers[0]!.relCenterX;
+        expect(containsASpy).not.toHaveBeenCalled();
+        expect(containsBSpy).not.toHaveBeenCalled();
+
+        syncCoalescenceGeometry(nodeB, 76, 0, 60, 40, 12, 10, 2, true);
+        const snap1 = collectCoalescenceSnapshot(nodeA);
+        expect(snap1).not.toBe(snap0);
+        expect(snap0.peers[0]!.relCenterX).toBe(snap0CenterX);
+        expect(snap1.peers[0]!.relCenterX).not.toBe(snap0CenterX);
+
+        unregA();
+        unregB();
     });
 });

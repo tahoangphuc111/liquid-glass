@@ -29,11 +29,11 @@ export function resolveRefractionTravel(span: number, bezel: number): number {
 export function getOpticalLutPeak(lut: Uint8Array): number {
     if (lut.length < 4) return 0;
     let peak = 0;
-    let normal = (lut[0]! * 256 + lut[1]!) - 32767;
-    let refraction = (lut[2]! * 256 + lut[3]!) - 32767;
+    let normal = ((lut[0]! << 8) | lut[1]!) - 32767;
+    let refraction = ((lut[2]! << 8) | lut[3]!) - 32767;
     for (let i = 4; i < lut.length; i += 4) {
-        const nextNormal = (lut[i]! * 256 + lut[i + 1]!) - 32767;
-        const nextRefraction = (lut[i + 2]! * 256 + lut[i + 3]!) - 32767;
+        const nextNormal = ((lut[i]! << 8) | lut[i + 1]!) - 32767;
+        const nextRefraction = ((lut[i + 2]! << 8) | lut[i + 3]!) - 32767;
         const deltaNormal = nextNormal - normal;
         const deltaRefraction = nextRefraction - refraction;
         const quadratic = deltaNormal * deltaRefraction;

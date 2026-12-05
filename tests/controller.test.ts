@@ -183,6 +183,44 @@ describe("LiquidGlass controller and engine selection", () => {
         glass.destroy();
     });
 
+    it("shares SVG optics across CSS blur levels and isolates changes to a shared displacement scale", async () => {
+        vi.useFakeTimers();
+        setForcedChromium(true);
+        let nextId = 0;
+        vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:lg-blur-${++nextId}`);
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+        const elements = [2, 5].map(blur => {
+            const el = document.body.appendChild(document.createElement("div"));
+            Object.defineProperties(el, { offsetWidth: { value: 180 }, offsetHeight: { value: 60 } });
+            const glass = createLiquidGlass(el, { engine: "wasm-svg", radius: 18, blur, chromaticAberration: true });
+            return { el, glass, filter: () => el.style.getPropertyValue("--lg-filter") };
+        });
+        const [first, second] = elements;
+        try {
+            first.glass.update({ blur: 4 });
+            await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS + 70);
+            const id = first.filter().match(/url\(#[^)]+\)/)?.[0];
+            expect(id).toBeTruthy();
+            expect(first.filter()).toContain("blur(4px)");
+            expect(second.filter()).toContain(id!);
+            expect(second.filter()).toContain("blur(5px)");
+            expect(getLiquidGlassStats().liveFilters).toBe(1);
+
+            const raf = vi.spyOn(window, "requestAnimationFrame");
+            first.glass.update({ blur: 6, saturation: 0.5 });
+            expect(first.filter()).toContain(`${id} saturate(0.5)`);
+            expect(first.filter()).toContain("blur(6px)");
+            expect(raf).not.toHaveBeenCalled();
+            first.glass.update({ scaleRatio: 0 });
+            await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS + 70);
+            expect(first.filter()).not.toContain(id!);
+            expect(second.filter()).toContain(id!);
+            expect(getLiquidGlassStats().liveFilters).toBe(2);
+        } finally {
+            for (const { glass } of elements) glass.destroy();
+        }
+    });
+
     it("keeps the current SVG map when a resize reverses before the new map decodes", async () => {
         vi.useFakeTimers();
         setForcedChromium(true);
@@ -1015,8 +1053,11 @@ describe("LiquidGlass controller and engine selection", () => {
                 new MouseEvent("pointermove", { bubbles: true, clientX: 20 + step * 10, clientY: 24 }),
             );
         }
-        expect(rectSpy).toHaveBeenCalledTimes(1);
+        expect(rectSpy).not.toHaveBeenCalled();
         expect(styleSpy).not.toHaveBeenCalled();
+        expect(button.style.getPropertyValue("--lg-light-x")).toBe("");
+        expect(button.style.getPropertyValue("--lg-light-y")).toBe("");
+        expect(button.style.getPropertyValue("--lg-light-angle")).toBe("");
         inst.destroy();
 
         vi.useFakeTimers();
@@ -1233,5 +1274,40 @@ describe("LiquidGlass controller and engine selection", () => {
         URL.revokeObjectURL = origRevokeUrl;
         vi.unstubAllGlobals();
         setForcedChromium(undefined);
+    });
+
+    it("batches multiple interactive springs into one shared rAF tick and fast-parses data-lg attributes", () => {
+        const rafQueue: FrameRequestCallback[] = [];
+        const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
+
+        const frameA = vi.fn();
+        const frameB = vi.fn();
+        const springA = createInteractiveSpring(frameA, () => {});
+        const springB = createInteractiveSpring(frameB, () => {});
+        springA.press();
+        springB.press();
+        expect(rafSpy).toHaveBeenCalledTimes(1);
+        rafQueue.shift()!(16);
+        expect(frameA).toHaveBeenCalledTimes(1);
+        expect(frameB).toHaveBeenCalledTimes(1);
+        springA.destroy();
+        springB.destroy();
+
+        const emptyEl = document.createElement("div");
+        expect(parseElementGlassAttributes(emptyEl)).toBeNull();
+        emptyEl.setAttribute("data-lg-surface", "lip");
+        emptyEl.setAttribute("data-lg-blur", "4");
+        emptyEl.setAttribute("data-lg-chromatic-aberration", "true");
+        emptyEl.setAttribute("data-lg-pill", "true");
+        expect(parseElementGlassAttributes(emptyEl)).toEqual({
+            surface: "lip",
+            blur: 4,
+            chromaticAberration: true,
+            pill: true,
+        });
     });
 });

@@ -46,6 +46,7 @@ export {
     OPTICAL_LUT_SIZE,
     SCHOTT_BK7_SELLMEIER,
     SCHOTT_SF11_SELLMEIER,
+    buildDuffyOpticalLut,
     buildOpticalLut,
     evaluateOpticalProfile,
     evaluateChromaticDispersion,

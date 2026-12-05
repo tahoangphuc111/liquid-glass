@@ -6,6 +6,7 @@ import {
     createSceneCaptureController,
     resolveCaptureDimensions,
 } from "../src/core/sceneCapture.js";
+import { parseCssColorToRgba } from "../src/core/cssColor.js";
 
 function createMockCanvas2dContext() {
     const context = {
@@ -1464,6 +1465,143 @@ describe("sceneCapture upgrades and visibility gating", () => {
             expect(fillRectColors[0]).toBe("#f3f2f6");
         } finally {
             if (!hadDark) root.classList.remove("dark");
+        }
+    });
+
+    it("uses zero measureText calls on single-line text and bracketed secant interpolation on multi-line wrapping", () => {
+        const scene = document.createElement("div");
+        const single = document.createElement("p");
+        single.textContent = "Single line crisp heading";
+        const multi = document.createElement("p");
+        multi.textContent =
+            "Liquid glass refraction combines Snell optics with superellipse bezels, specular microfacet highlights, chromatic Cauchy dispersion, and multi-droplet coalescence.";
+        scene.append(single, multi);
+        document.body.appendChild(scene);
+        setRect(scene, 300, 200);
+        setRect(single, 240, 20, 0, 0);
+        setRect(multi, 180, 120, 0, 30);
+
+        const charWidth = (ch: string) =>
+            ch === " " ? 4 : "iljtI.,".includes(ch) ? 4.2 : "mwMW".includes(ch) ? 12.2 : 8;
+        const measureTextWidth = (text: string) => {
+            let total = 0;
+            for (let idx = 0; idx < text.length; idx += 1) total += charWidth(text[idx]!);
+            return { width: total };
+        };
+        const singleCtx = createMockCanvas2dContext();
+        const singleMeasureSpy = vi.fn(measureTextWidth);
+        singleCtx.measureText = singleMeasureSpy as unknown as typeof singleCtx.measureText;
+        const singleCanvas = document.createElement("canvas");
+        vi.spyOn(singleCanvas, "getContext").mockReturnValue(singleCtx as unknown as CanvasRenderingContext2D);
+
+        const singleRange = {
+            setStart: vi.fn(),
+            setEnd: vi.fn(),
+            getClientRects: () => [new DOMRect(0, 0, 240, 20)],
+        } as unknown as Range;
+        expect(captureDomToCanvas(single, singleCanvas, singleRange, 1, 0)).toBe(true);
+        expect(singleMeasureSpy).not.toHaveBeenCalled();
+        expect(singleCtx.fillText).toHaveBeenCalledWith("Single line crisp heading", 0, 10);
+
+        const multiCtx = createMockCanvas2dContext();
+        const drawnMultiLines: string[] = [];
+        multiCtx.fillText = vi.fn((text: string) => {
+            drawnMultiLines.push(text);
+        });
+        const multiMeasureSpy = vi.fn(measureTextWidth);
+        multiCtx.measureText = multiMeasureSpy as unknown as typeof multiCtx.measureText;
+        const multiCanvas = document.createElement("canvas");
+        vi.spyOn(multiCanvas, "getContext").mockReturnValue(multiCtx as unknown as CanvasRenderingContext2D);
+        const multiRange = {
+            setStart: vi.fn(),
+            setEnd: vi.fn(),
+            getClientRects: () => Array.from({ length: 8 }, (_, idx) => new DOMRect(0, idx * 20, 160, 20)),
+        } as unknown as Range;
+        expect(captureDomToCanvas(multi, multiCanvas, multiRange, 1, 0)).toBe(true);
+        expect(drawnMultiLines.join(" ")).toBe(multi.textContent);
+        expect(multiMeasureSpy.mock.calls.length).toBeLessThan(20);
+        for (let idx = 0; idx < drawnMultiLines.length - 1; idx += 1) {
+            expect(measureTextWidth(drawnMultiLines[idx]!).width).toBeLessThanOrEqual(164);
+        }
+    });
+
+    it("wraps long space-free CJK runs in linear work, honors 0.05px width epsilon, and truncates trailing clipped lines", () => {
+        const scene = document.createElement("div");
+        const cjkPara = document.createElement("p");
+        cjkPara.style.whiteSpace = "normal";
+        cjkPara.style.overflow = "hidden";
+        cjkPara.textContent = "液態玻璃折射光學渲染引擎效能測試".repeat(60);
+        scene.appendChild(cjkPara);
+        document.body.appendChild(scene);
+        setRect(scene, 200, 120);
+        setRect(cjkPara, 160, 100, 0, 0);
+
+        const ctx = Object.assign(createMockCanvas2dContext(), { letterSpacing: "0px" });
+        const maxMeasuredChars: number[] = [];
+        const drawnLines: string[] = [];
+        ctx.measureText = vi.fn((text: string) => {
+            maxMeasuredChars.push(text.length);
+            return { width: text.length * 16 };
+        }) as unknown as typeof ctx.measureText;
+        ctx.fillText = vi.fn((text: string) => {
+            drawnLines.push(text);
+        });
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+
+        const fullRects = Array.from({ length: 12 }, (_, idx) => new DOMRect(0, idx * 20, 160, 20));
+        let jitter = 0;
+        const range = {
+            setStart: vi.fn(),
+            setEnd: vi.fn(),
+            collapse: vi.fn(),
+            getClientRects: () =>
+                fullRects.map((rect, idx) => new DOMRect(rect.left, rect.top, idx === 0 ? rect.width + jitter : rect.width, rect.height)),
+        } as unknown as Range;
+
+        expect(captureDomToCanvas(scene, canvas, range, 1, 0)).toBe(true);
+        expect(drawnLines.length).toBeLessThan(fullRects.length);
+        expect(Math.max(...maxMeasuredChars)).toBeLessThan(64);
+
+        vi.mocked(ctx.measureText).mockClear();
+        jitter = 0.03;
+        expect(captureDomToCanvas(scene, canvas, range, 1, 0)).toBe(true);
+        expect(ctx.measureText).not.toHaveBeenCalled();
+
+        scene.remove();
+    });
+
+    it("ignores non-visual ARIA/tabindex mutations and guards prototype color keys and color-mix syntax", async () => {
+        expect(parseCssColorToRgba("constructor")).toBeNull();
+        expect(parseCssColorToRgba("toString")).toBeNull();
+        expect(parseCssColorToRgba("color-mix(in srgb, 25% red, 75% blue)")).toEqual(
+            parseCssColorToRgba("color-mix(in srgb, red 25%, blue 75%)"),
+        );
+
+        vi.useFakeTimers();
+        const context = createMockCanvas2dContext();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            context as unknown as CanvasRenderingContext2D,
+        );
+        const source = document.body.appendChild(document.createElement("section"));
+        const btn = source.appendChild(document.createElement("button"));
+        setRect(source, 200, 80);
+        setRect(btn, 80, 32);
+        const controller = createSceneCaptureController(source);
+        const paint = vi.fn();
+        controller.subscribe(paint);
+        try {
+            await vi.advanceTimersByTimeAsync(32);
+            expect(paint).toHaveBeenCalledTimes(1);
+
+            btn.setAttribute("aria-label", "Updated label");
+            btn.setAttribute("tabindex", "0");
+            await vi.advanceTimersByTimeAsync(200);
+            expect(paint).toHaveBeenCalledTimes(1);
+        } finally {
+            controller.destroy();
+            source.remove();
+            vi.useRealTimers();
         }
     });
 });

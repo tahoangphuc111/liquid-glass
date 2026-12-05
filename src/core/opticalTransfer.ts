@@ -1,13 +1,28 @@
 import { useSmallMemoryBudget } from "./renderBudget.js";
 import { resolveCornerStyle, resolveSurfaceId } from "./config.js";
-import type { GlassMediumCoefficients } from "./optics.js";
+import type { GlassMediumCoefficients, WebglBlurSamplingParams } from "./optics.js";
 import type { GlassFrameParams } from "./webglRenderer.js";
 
 function getMaxTransferCacheBytes(): number {
     return (useSmallMemoryBudget() ? 8 : 32) * 1024 * 1024;
 }
 const MAX_CACHE_PIXELS = 1_048_576;
-const BYTES_PER_PIXEL = 24;
+const BYTES_PER_PIXEL = 20;
+
+const HALF_PRIMARY_X = -0.199003;
+const HALF_PRIMARY_Y = 0.479950;
+const HALF_PRIMARY_Z = 0.854427;
+const HALF_SECONDARY_X = 0.214176;
+const HALF_SECONDARY_Y = -0.464049;
+const HALF_SECONDARY_Z = 0.859528;
+
+export interface SharedGlProgramState {
+    activeProgram: WebGLProgram | null;
+}
+
+interface KhrParallelShaderCompile {
+    readonly COMPLETION_STATUS_KHR: number;
+}
 
 let totalAllocatedBytes = 0;
 
@@ -18,42 +33,83 @@ export function canAllocateOpticalTransfer(width: number, height: number, maxTex
         totalAllocatedBytes - replacingBytes + pixelCount * BYTES_PER_PIXEL <= getMaxTransferCacheBytes();
 }
 
+export interface TransferLayout {
+    targetWidth: number;
+    targetHeight: number;
+    storageHeight: number;
+    sideWidth: number;
+    capHeight: number;
+    interiorMargin: number;
+    useInteriorBranch: boolean;
+}
+
+export function resolveTransferLayout(
+    frame: GlassFrameParams, targetWidth: number, targetHeight: number, interiorMargin: number,
+): TransferLayout {
+    const innerW = Math.max(0, frame.width - 2 * interiorMargin);
+    const innerH = Math.max(0, frame.height - 2 * interiorMargin);
+    const useInteriorBranch = innerW * innerH >= 0.45 * frame.width * frame.height;
+    const radius = Math.max(0, Math.min(frame.radius, frame.width / 2, frame.height / 2));
+    const inset = interiorMargin + Math.max(0, radius - interiorMargin) * (1 - Math.SQRT1_2);
+    const sideWidth = Math.ceil(inset * targetWidth / frame.width);
+    const capHeight = Math.ceil(inset * targetHeight / frame.height);
+    const middleTexels = (targetHeight - 2 * capHeight) * 2 * sideWidth;
+    const storageHeight = 2 * capHeight + Math.ceil(middleTexels / targetWidth);
+    const packed = useInteriorBranch && sideWidth * 2 < targetWidth && capHeight * 2 < targetHeight &&
+        storageHeight <= 0.75 * targetHeight;
+    return {
+        targetWidth, targetHeight, interiorMargin, useInteriorBranch,
+        storageHeight: packed ? storageHeight : targetHeight,
+        sideWidth: packed ? sideWidth : 0,
+        capHeight: packed ? capHeight : 0,
+    };
+}
+
 type SampleVariantKey =
     | "NO_SCENE"
     | "NO_SCENE_FULL"
     | "CLEAR"
-    | "CLEAR_CLAMP"
     | "CLEAR_FULL"
+    | "CLEAR_HOLLOW"
+    | "CLEAR_HOLLOW_FULL"
     | "CLEAR_CHROMA"
-    | "CLEAR_CHROMA_CLAMP"
     | "CLEAR_CHROMA_FULL"
+    | "CLEAR_CHROMA_HOLLOW"
+    | "CLEAR_CHROMA_HOLLOW_FULL"
     | "BLUR"
-    | "BLUR_CLAMP"
     | "BLUR_FULL"
     | "BLUR_CHROMA"
-    | "BLUR_CHROMA_CLAMP"
     | "BLUR_CHROMA_FULL";
 
 interface SampleProgramEntry {
     readonly program: WebGLProgram;
+    readonly uTransferLayoutLoc: WebGLUniformLocation | null;
     readonly uSizeLoc: WebGLUniformLocation | null;
     readonly uGeomLoc: WebGLUniformLocation | null;
     readonly uOpticalLoc: WebGLUniformLocation | null;
     readonly uTintLoc: WebGLUniformLocation | null;
     readonly uMediumLoc: WebGLUniformLocation | null;
     lastMedium: GlassMediumCoefficients | null;
+    lastLayout: TransferLayout | null;
     readonly uSaturationLoc: WebGLUniformLocation | null;
     lastSaturation: number;
     readonly uSharpnessLoc: WebGLUniformLocation | null;
     lastSharpness: number;
     readonly uHighlightLoc: WebGLUniformLocation | null;
     readonly uSceneRectLoc: WebGLUniformLocation | null;
+    readonly uUvPerCssPxLoc: WebGLUniformLocation | null;
+    readonly uBezelBlurUvLoc: WebGLUniformLocation | null;
     readonly uDprLoc: WebGLUniformLocation | null;
     readonly uPixelSizeLoc: WebGLUniformLocation | null;
     readonly uInteriorMarginLoc: WebGLUniformLocation | null;
+    readonly uHollowLoc: WebGLUniformLocation | null;
+    readonly uInteriorBlurScaleLoc: WebGLUniformLocation | null;
     readonly uBlurOffset1Loc: WebGLUniformLocation | null;
     readonly uBlurOffset2Loc: WebGLUniformLocation | null;
+    readonly uDirectBlurClampLoc: WebGLUniformLocation | null;
     readonly uLightTiltLoc: WebGLUniformLocation | null;
+    readonly uHalfPrimaryLoc: WebGLUniformLocation | null;
+    readonly uHalfSecondaryLoc: WebGLUniformLocation | null;
     readonly uSquircleLoc: WebGLUniformLocation | null;
     readonly uUseInteriorTexLoc: WebGLUniformLocation | null;
     lastWidth: number;
@@ -76,14 +132,21 @@ interface SampleProgramEntry {
     lastRelY: number;
     lastRelW: number;
     lastRelH: number;
+    lastUvPerCssX: number;
+    lastUvPerCssY: number;
+    lastBezelBlurUvX: number;
+    lastBezelBlurUvY: number;
     lastDpr: number;
     lastPixelSizeX: number;
     lastPixelSizeY: number;
     lastInteriorMargin: number;
+    lastHollow: number;
+    lastInteriorBlurScale: number;
     lastBlurOffset1X: number;
     lastBlurOffset1Y: number;
     lastBlurOffset2X: number;
     lastBlurOffset2Y: number;
+    lastDirectBlurClamp: number;
     lastLightTiltHorizontal: number;
     lastLightTiltVertical: number;
     lastSquircle: number;
@@ -92,6 +155,7 @@ interface SampleProgramEntry {
 
 interface BuildProgramEntry {
     readonly program: WebGLProgram;
+    readonly uTransferLayoutLoc: WebGLUniformLocation | null;
     readonly uSizeLoc: WebGLUniformLocation | null;
     readonly uGeomLoc: WebGLUniformLocation | null;
     readonly uOpticalLoc: WebGLUniformLocation | null;
@@ -108,16 +172,16 @@ const VARIANT_DEFINES: Record<SampleVariantKey, readonly string[]> = {
     NO_SCENE: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_NO_SCENE"],
     NO_SCENE_FULL: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_NO_SCENE", "LG_NO_INTERIOR_FASTPATH"],
     CLEAR: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR"],
-    CLEAR_CLAMP: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR", "LG_SAMPLE_CLAMP"],
     CLEAR_FULL: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR", "LG_NO_INTERIOR_FASTPATH"],
-    CLEAR_CHROMA: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR", "LG_SAMPLE_CHROMA"],
-    CLEAR_CHROMA_CLAMP: [
+    CLEAR_HOLLOW: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR", "LG_SAMPLE_HOLLOW"],
+    CLEAR_HOLLOW_FULL: [
         "LG_TRANSFER_SAMPLE",
         "LG_SPECIALIZED",
         "LG_SAMPLE_CLEAR",
-        "LG_SAMPLE_CHROMA",
-        "LG_SAMPLE_CLAMP",
+        "LG_SAMPLE_HOLLOW",
+        "LG_NO_INTERIOR_FASTPATH",
     ],
+    CLEAR_CHROMA: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_CLEAR", "LG_SAMPLE_CHROMA"],
     CLEAR_CHROMA_FULL: [
         "LG_TRANSFER_SAMPLE",
         "LG_SPECIALIZED",
@@ -125,17 +189,24 @@ const VARIANT_DEFINES: Record<SampleVariantKey, readonly string[]> = {
         "LG_SAMPLE_CHROMA",
         "LG_NO_INTERIOR_FASTPATH",
     ],
-    BLUR: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR"],
-    BLUR_CLAMP: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR", "LG_SAMPLE_CLAMP"],
-    BLUR_FULL: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR", "LG_NO_INTERIOR_FASTPATH"],
-    BLUR_CHROMA: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR", "LG_SAMPLE_CHROMA"],
-    BLUR_CHROMA_CLAMP: [
+    CLEAR_CHROMA_HOLLOW: [
         "LG_TRANSFER_SAMPLE",
         "LG_SPECIALIZED",
-        "LG_SAMPLE_BLUR",
+        "LG_SAMPLE_CLEAR",
         "LG_SAMPLE_CHROMA",
-        "LG_SAMPLE_CLAMP",
+        "LG_SAMPLE_HOLLOW",
     ],
+    CLEAR_CHROMA_HOLLOW_FULL: [
+        "LG_TRANSFER_SAMPLE",
+        "LG_SPECIALIZED",
+        "LG_SAMPLE_CLEAR",
+        "LG_SAMPLE_CHROMA",
+        "LG_SAMPLE_HOLLOW",
+        "LG_NO_INTERIOR_FASTPATH",
+    ],
+    BLUR: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR"],
+    BLUR_FULL: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR", "LG_NO_INTERIOR_FASTPATH"],
+    BLUR_CHROMA: ["LG_TRANSFER_SAMPLE", "LG_SPECIALIZED", "LG_SAMPLE_BLUR", "LG_SAMPLE_CHROMA"],
     BLUR_CHROMA_FULL: [
         "LG_TRANSFER_SAMPLE",
         "LG_SPECIALIZED",
@@ -165,60 +236,101 @@ export function buildWebgl2Sources(
     return { vertex: webgl2Vertex, fragment: webgl2Fragment };
 }
 
-function compileWebgl2Shader(
-    gl: WebGL2RenderingContext,
-    shaderType: number,
-    source: string,
-): WebGLShader | null {
-    const shader = gl.createShader(shaderType);
-    if (!shader) return null;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        gl.deleteShader(shader);
-        return null;
-    }
-    return shader;
+interface PendingProgramCompile {
+    readonly program: WebGLProgram;
+    readonly vertexShader: WebGLShader;
+    readonly fragmentShader: WebGLShader;
 }
 
-function createProgramWithDefines(
+function startProgramWithDefines(
     gl: WebGL2RenderingContext,
     vertexSource: string,
     fragmentSource: string,
     defines: readonly string[],
     isBuildPass: boolean,
-): WebGLProgram | null {
+): PendingProgramCompile | null {
     const program = gl.createProgram();
     if (!program) return null;
     const sources = buildWebgl2Sources(vertexSource, fragmentSource, defines, isBuildPass);
-    const vertexShader = compileWebgl2Shader(gl, gl.VERTEX_SHADER, sources.vertex);
-    if (!vertexShader) {
+    const vertexShader = gl.createShader(gl.VERTEX_SHADER);
+    const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
+    if (!vertexShader || !fragmentShader) {
+        if (vertexShader) gl.deleteShader(vertexShader);
+        if (fragmentShader) gl.deleteShader(fragmentShader);
         gl.deleteProgram(program);
         return null;
     }
-    const fragmentShader = compileWebgl2Shader(gl, gl.FRAGMENT_SHADER, sources.fragment);
-    if (!fragmentShader) {
-        gl.deleteShader(vertexShader);
-        gl.deleteProgram(program);
-        return null;
-    }
+    gl.shaderSource(vertexShader, sources.vertex);
+    gl.compileShader(vertexShader);
+    gl.shaderSource(fragmentShader, sources.fragment);
+    gl.compileShader(fragmentShader);
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
     if (typeof gl.bindAttribLocation === "function") {
         gl.bindAttribLocation(program, 0, "aPosition");
     }
     gl.linkProgram(program);
-    gl.deleteShader(vertexShader);
-    gl.deleteShader(fragmentShader);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    return { program, vertexShader, fragmentShader };
+}
+
+function finishProgramCompile(
+    gl: WebGL2RenderingContext,
+    pending: PendingProgramCompile,
+): WebGLProgram | null {
+    const { program, vertexShader, fragmentShader } = pending;
+    const linked = Boolean(gl.getProgramParameter(program, gl.LINK_STATUS));
+    if (!linked) {
+        gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS);
+        gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS);
+        gl.deleteShader(vertexShader);
+        gl.deleteShader(fragmentShader);
         gl.deleteProgram(program);
         return null;
     }
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
     return program;
 }
 
-function createSampleEntry(gl: WebGL2RenderingContext, program: WebGLProgram): SampleProgramEntry {
+function createBuildEntry(
+    gl: WebGL2RenderingContext,
+    buildProgram: WebGLProgram,
+    programState: SharedGlProgramState,
+): BuildProgramEntry {
+    gl.useProgram(buildProgram);
+    programState.activeProgram = buildProgram;
+    gl.uniform1i(gl.getUniformLocation(buildProgram, "uOpticalLut"), 1);
+    const buildBleedLoc = gl.getUniformLocation(buildProgram, "uCoalesceBleed");
+    if (buildBleedLoc) gl.uniform4f(buildBleedLoc, 0, 0, 0, 0);
+    const halfPrimaryLoc = gl.getUniformLocation(buildProgram, "uHalfPrimary");
+    if (halfPrimaryLoc) gl.uniform4f(halfPrimaryLoc, HALF_PRIMARY_X, HALF_PRIMARY_Y, HALF_PRIMARY_Z, 0);
+    const halfSecondaryLoc = gl.getUniformLocation(buildProgram, "uHalfSecondary");
+    if (halfSecondaryLoc) gl.uniform4f(halfSecondaryLoc, HALF_SECONDARY_X, HALF_SECONDARY_Y, HALF_SECONDARY_Z, 0);
+    gl.activeTexture(gl.TEXTURE0);
+
+    return {
+        program: buildProgram,
+        uTransferLayoutLoc: gl.getUniformLocation(buildProgram, "uTransferLayout"),
+        uSizeLoc: gl.getUniformLocation(buildProgram, "uSize"),
+        uGeomLoc: gl.getUniformLocation(buildProgram, "uGeom"),
+        uOpticalLoc: gl.getUniformLocation(buildProgram, "uOptical"),
+        uRefractionLoc: gl.getUniformLocation(buildProgram, "uRefraction"),
+        uDprLoc: gl.getUniformLocation(buildProgram, "uDpr"),
+        uPixelSizeLoc: gl.getUniformLocation(buildProgram, "uPixelSize"),
+        uInteriorMarginLoc: gl.getUniformLocation(buildProgram, "uInteriorMargin"),
+        uLutScaleLoc: gl.getUniformLocation(buildProgram, "uLutScale"),
+        uSquircleLoc: gl.getUniformLocation(buildProgram, "uSquircle"),
+        lastLutSize: -1,
+    };
+}
+
+function createSampleEntry(
+    gl: WebGL2RenderingContext,
+    program: WebGLProgram,
+    programState: SharedGlProgramState,
+): SampleProgramEntry {
     gl.useProgram(program);
+    programState.activeProgram = program;
     const uSceneTexLoc = gl.getUniformLocation(program, "uSceneTex");
     if (uSceneTexLoc) gl.uniform1i(uSceneTexLoc, 0);
     const uTransferGeometryLoc = gl.getUniformLocation(program, "uTransferGeometry");
@@ -229,27 +341,40 @@ function createSampleEntry(gl: WebGL2RenderingContext, program: WebGLProgram): S
     if (uInteriorTexLoc) gl.uniform1i(uInteriorTexLoc, 4);
     const uCoalesceBleedLoc = gl.getUniformLocation(program, "uCoalesceBleed");
     if (uCoalesceBleedLoc) gl.uniform4f(uCoalesceBleedLoc, 0, 0, 0, 0);
+    const uHalfPrimaryLoc = gl.getUniformLocation(program, "uHalfPrimary");
+    if (uHalfPrimaryLoc) gl.uniform4f(uHalfPrimaryLoc, HALF_PRIMARY_X, HALF_PRIMARY_Y, HALF_PRIMARY_Z, 0);
+    const uHalfSecondaryLoc = gl.getUniformLocation(program, "uHalfSecondary");
+    if (uHalfSecondaryLoc) gl.uniform4f(uHalfSecondaryLoc, HALF_SECONDARY_X, HALF_SECONDARY_Y, HALF_SECONDARY_Z, 0);
 
     return {
         program,
+        uTransferLayoutLoc: gl.getUniformLocation(program, "uTransferLayout"),
         uSizeLoc: gl.getUniformLocation(program, "uSize"),
         uGeomLoc: gl.getUniformLocation(program, "uGeom"),
         uOpticalLoc: gl.getUniformLocation(program, "uOptical"),
         uTintLoc: gl.getUniformLocation(program, "uTint"),
         uMediumLoc: gl.getUniformLocation(program, "uMedium"),
         lastMedium: null,
+        lastLayout: null,
         uSaturationLoc: gl.getUniformLocation(program, "uSaturation"),
         lastSaturation: -2,
         uSharpnessLoc: gl.getUniformLocation(program, "uSharpness"),
         lastSharpness: -1,
         uHighlightLoc: gl.getUniformLocation(program, "uHighlight"),
         uSceneRectLoc: gl.getUniformLocation(program, "uSceneRect"),
+        uUvPerCssPxLoc: gl.getUniformLocation(program, "uUvPerCssPx"),
+        uBezelBlurUvLoc: gl.getUniformLocation(program, "uBezelBlurUv"),
         uDprLoc: gl.getUniformLocation(program, "uDpr"),
         uPixelSizeLoc: gl.getUniformLocation(program, "uPixelSize"),
         uInteriorMarginLoc: gl.getUniformLocation(program, "uInteriorMargin"),
+        uHollowLoc: gl.getUniformLocation(program, "uHollow"),
+        uInteriorBlurScaleLoc: gl.getUniformLocation(program, "uInteriorBlurScale"),
         uBlurOffset1Loc: gl.getUniformLocation(program, "uBlurOffset1"),
         uBlurOffset2Loc: gl.getUniformLocation(program, "uBlurOffset2"),
+        uDirectBlurClampLoc: gl.getUniformLocation(program, "uDirectBlurClamp"),
         uLightTiltLoc: gl.getUniformLocation(program, "uLightTilt"),
+        uHalfPrimaryLoc,
+        uHalfSecondaryLoc,
         uSquircleLoc: gl.getUniformLocation(program, "uSquircle"),
         uUseInteriorTexLoc: gl.getUniformLocation(program, "uUseInteriorTex"),
         lastWidth: -1,
@@ -272,14 +397,21 @@ function createSampleEntry(gl: WebGL2RenderingContext, program: WebGLProgram): S
         lastRelY: -1,
         lastRelW: -1,
         lastRelH: -1,
+        lastUvPerCssX: -1,
+        lastUvPerCssY: -1,
+        lastBezelBlurUvX: Number.NaN,
+        lastBezelBlurUvY: Number.NaN,
         lastDpr: -1,
         lastPixelSizeX: -1,
         lastPixelSizeY: -1,
         lastInteriorMargin: -1,
+        lastHollow: -1,
+        lastInteriorBlurScale: -1,
         lastBlurOffset1X: Number.NaN,
         lastBlurOffset1Y: Number.NaN,
         lastBlurOffset2X: Number.NaN,
         lastBlurOffset2Y: Number.NaN,
+        lastDirectBlurClamp: -1,
         lastLightTiltHorizontal: Number.NaN,
         lastLightTiltVertical: Number.NaN,
         lastSquircle: -1,
@@ -291,17 +423,17 @@ function selectSampleVariantKey(
     useScene: boolean,
     blurRadiusPx: number,
     hasChroma: boolean,
-    clampNeeded: boolean,
     useInteriorBranch: boolean,
+    hasHollowCore: boolean,
 ): SampleVariantKey {
     if (!useScene) {
         return useInteriorBranch ? "NO_SCENE" : "NO_SCENE_FULL";
     }
     const baseMode = blurRadiusPx > 0 ? "BLUR" : "CLEAR";
     const chromaTag = hasChroma ? "_CHROMA" : "";
-    const clampTag = clampNeeded ? "_CLAMP" : "";
+    const hollowTag = blurRadiusPx <= 0 && hasHollowCore ? "_HOLLOW" : "";
     const pathTag = useInteriorBranch ? "" : "_FULL";
-    return `${baseMode}${chromaTag}${clampTag}${pathTag}` as SampleVariantKey;
+    return `${baseMode}${chromaTag}${hollowTag}${pathTag}` as SampleVariantKey;
 }
 
 export class OpticalTransferCache {
@@ -309,12 +441,18 @@ export class OpticalTransferCache {
     private readonly vertexSource: string;
     private readonly fragmentSource: string;
     private readonly maxTextureSize: number;
-    private readonly buildEntry: BuildProgramEntry;
+    private readonly parallelExt: KhrParallelShaderCompile | null;
+    private readonly programState: SharedGlProgramState;
+    private buildEntry: BuildProgramEntry | null;
+    private pendingBuild: PendingProgramCompile | null;
     private readonly sampleEntries = new Map<SampleVariantKey, SampleProgramEntry>();
+    private readonly pendingSampleCompiles = new Map<SampleVariantKey, PendingProgramCompile>();
     private readonly failedVariants = new Set<SampleVariantKey>();
     private framebuffer: WebGLFramebuffer | null;
     private geometryTexture: WebGLTexture | null = null;
     private lightingTexture: WebGLTexture | null = null;
+    private texturesBoundToUnits = false;
+    private fboFormatValidated = false;
     private geomKeyValid = false;
     private lastGeomTargetW = 0;
     private lastGeomTargetH = 0;
@@ -339,14 +477,20 @@ export class OpticalTransferCache {
         vertexSource: string,
         fragmentSource: string,
         maxTextureSize: number,
-        buildEntry: BuildProgramEntry,
+        parallelExt: KhrParallelShaderCompile | null,
+        programState: SharedGlProgramState,
+        buildEntry: BuildProgramEntry | null,
+        pendingBuild: PendingProgramCompile | null,
         framebuffer: WebGLFramebuffer,
     ) {
         this.gl = gl;
         this.vertexSource = vertexSource;
         this.fragmentSource = fragmentSource;
         this.maxTextureSize = maxTextureSize;
+        this.parallelExt = parallelExt;
+        this.programState = programState;
         this.buildEntry = buildEntry;
+        this.pendingBuild = pendingBuild;
         this.framebuffer = framebuffer;
     }
 
@@ -354,6 +498,7 @@ export class OpticalTransferCache {
         rawGl: WebGLRenderingContext,
         vertexSource: string,
         fragmentSource: string,
+        programState: SharedGlProgramState = { activeProgram: null },
     ): OpticalTransferCache | null {
         const gl = rawGl as WebGL2RenderingContext;
         if (typeof gl.drawBuffers !== "function") {
@@ -363,40 +508,36 @@ export class OpticalTransferCache {
             return null;
         }
 
-        const buildProgram = createProgramWithDefines(
+        const parallelExt = gl.getExtension("KHR_parallel_shader_compile") as KhrParallelShaderCompile | null;
+        const pendingBuild = startProgramWithDefines(
             gl,
             vertexSource,
             fragmentSource,
             ["LG_TRANSFER_BUILD", "LG_SPECIALIZED"],
             true,
         );
-        if (!buildProgram) return null;
+        if (!pendingBuild) return null;
+
+        let buildEntry: BuildProgramEntry | null = null;
+        let remainingPending: PendingProgramCompile | null = pendingBuild;
+        if (!parallelExt) {
+            const buildProgram = finishProgramCompile(gl, pendingBuild);
+            if (!buildProgram) return null;
+            buildEntry = createBuildEntry(gl, buildProgram, programState);
+            remainingPending = null;
+        }
 
         const framebuffer = gl.createFramebuffer();
         if (!framebuffer) {
-            gl.deleteProgram(buildProgram);
+            if (buildEntry) {
+                gl.deleteProgram(buildEntry.program);
+            } else if (remainingPending) {
+                gl.deleteShader(remainingPending.vertexShader);
+                gl.deleteShader(remainingPending.fragmentShader);
+                gl.deleteProgram(remainingPending.program);
+            }
             return null;
         }
-
-        gl.useProgram(buildProgram);
-        gl.uniform1i(gl.getUniformLocation(buildProgram, "uOpticalLut"), 1);
-        const buildBleedLoc = gl.getUniformLocation(buildProgram, "uCoalesceBleed");
-        if (buildBleedLoc) gl.uniform4f(buildBleedLoc, 0, 0, 0, 0);
-        gl.activeTexture(gl.TEXTURE0);
-
-        const buildEntry: BuildProgramEntry = {
-            program: buildProgram,
-            uSizeLoc: gl.getUniformLocation(buildProgram, "uSize"),
-            uGeomLoc: gl.getUniformLocation(buildProgram, "uGeom"),
-            uOpticalLoc: gl.getUniformLocation(buildProgram, "uOptical"),
-            uRefractionLoc: gl.getUniformLocation(buildProgram, "uRefraction"),
-            uDprLoc: gl.getUniformLocation(buildProgram, "uDpr"),
-            uPixelSizeLoc: gl.getUniformLocation(buildProgram, "uPixelSize"),
-            uInteriorMarginLoc: gl.getUniformLocation(buildProgram, "uInteriorMargin"),
-            uLutScaleLoc: gl.getUniformLocation(buildProgram, "uLutScale"),
-            uSquircleLoc: gl.getUniformLocation(buildProgram, "uSquircle"),
-            lastLutSize: -1,
-        };
 
         const maxTextureSize = Math.max(256, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096);
 
@@ -405,9 +546,30 @@ export class OpticalTransferCache {
             vertexSource,
             fragmentSource,
             maxTextureSize,
+            parallelExt,
+            programState,
             buildEntry,
+            remainingPending,
             framebuffer,
         );
+    }
+
+    private pollBuildEntry(): BuildProgramEntry | null {
+        if (this.buildEntry) return this.buildEntry;
+        const pending = this.pendingBuild;
+        if (!pending) return null;
+        const { gl, parallelExt } = this;
+        if (parallelExt && !gl.getProgramParameter(pending.program, parallelExt.COMPLETION_STATUS_KHR)) {
+            return null;
+        }
+        this.pendingBuild = null;
+        const program = finishProgramCompile(gl, pending);
+        if (!program) {
+            this.dispose();
+            return null;
+        }
+        this.buildEntry = createBuildEntry(gl, program, this.programState);
+        return this.buildEntry;
     }
 
     private getOrCompileSampleEntry(variantKey: SampleVariantKey): SampleProgramEntry | null {
@@ -415,20 +577,39 @@ export class OpticalTransferCache {
         if (existing) return existing;
         if (this.failedVariants.has(variantKey)) return null;
 
-        const { gl } = this;
-        const program = createProgramWithDefines(
-            gl,
-            this.vertexSource,
-            this.fragmentSource,
-            VARIANT_DEFINES[variantKey],
-            false,
-        );
+        const { gl, parallelExt } = this;
+        let pending = this.pendingSampleCompiles.get(variantKey);
+        if (!pending) {
+            const started = startProgramWithDefines(
+                gl,
+                this.vertexSource,
+                this.fragmentSource,
+                VARIANT_DEFINES[variantKey],
+                false,
+            );
+            if (!started) {
+                this.failedVariants.add(variantKey);
+                return null;
+            }
+            if (parallelExt) {
+                this.pendingSampleCompiles.set(variantKey, started);
+                if (!gl.getProgramParameter(started.program, parallelExt.COMPLETION_STATUS_KHR)) {
+                    return null;
+                }
+            }
+            pending = started;
+        } else if (parallelExt && !gl.getProgramParameter(pending.program, parallelExt.COMPLETION_STATUS_KHR)) {
+            return null;
+        }
+
+        this.pendingSampleCompiles.delete(variantKey);
+        const program = finishProgramCompile(gl, pending);
         if (!program) {
             this.failedVariants.add(variantKey);
             return null;
         }
 
-        const entry = createSampleEntry(gl, program);
+        const entry = createSampleEntry(gl, program, this.programState);
         this.sampleEntries.set(variantKey, entry);
         return entry;
     }
@@ -456,6 +637,7 @@ export class OpticalTransferCache {
         this.width = 0;
         this.height = 0;
         this.geomKeyValid = false;
+        this.texturesBoundToUnits = false;
     }
 
     private ensureStorage(targetWidth: number, targetHeight: number): boolean {
@@ -476,12 +658,7 @@ export class OpticalTransferCache {
         const requiredBytes = targetWidth * targetHeight * BYTES_PER_PIXEL;
 
         const { gl } = this;
-        const hasGetError = typeof gl.getError === "function";
-        if (hasGetError) {
-            for (let drain = 0; drain < 8 && gl.getError() !== gl.NO_ERROR; drain += 1) {
-                void 0;
-            }
-        }
+        const createdTextures = !this.geometryTexture || !this.lightingTexture;
         if (!this.geometryTexture) {
             this.geometryTexture = gl.createTexture();
         }
@@ -494,38 +671,47 @@ export class OpticalTransferCache {
         }
 
         const rgba32fFormat = gl.RGBA32F ?? gl.RGBA;
-        const rgba16fFormat = gl.RGBA16F ?? gl.RGBA;
+        const rgba8Format = (gl as unknown as { RGBA8?: number }).RGBA8 ?? gl.RGBA;
         const floatType = gl.FLOAT ?? 0x1406;
-        const halfFloatType = gl.HALF_FLOAT ?? 0x140b;
+        const unsignedByteType = gl.UNSIGNED_BYTE ?? 0x1401;
 
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, this.geometryTexture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        if (createdTextures) {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
         gl.texImage2D(gl.TEXTURE_2D, 0, rgba32fFormat, targetWidth, targetHeight, 0, gl.RGBA, floatType, null);
 
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, this.lightingTexture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texImage2D(gl.TEXTURE_2D, 0, rgba16fFormat, targetWidth, targetHeight, 0, gl.RGBA, halfFloatType, null);
+        if (createdTextures) {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, rgba8Format, targetWidth, targetHeight, 0, gl.RGBA, unsignedByteType, null);
+        this.texturesBoundToUnits = true;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.geometryTexture, 0);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.lightingTexture, 0);
-        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-        const glError = typeof gl.getError === "function" ? gl.getError() : gl.NO_ERROR;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.activeTexture(gl.TEXTURE0);
+        if (!this.fboFormatValidated) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.geometryTexture, 0);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.lightingTexture, 0);
+            gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+            const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.activeTexture(gl.TEXTURE0);
 
-        if (status !== gl.FRAMEBUFFER_COMPLETE || glError !== gl.NO_ERROR) {
-            this.dispose();
-            return false;
+            if (status !== gl.FRAMEBUFFER_COMPLETE) {
+                this.dispose();
+                return false;
+            }
+            this.fboFormatValidated = true;
+        } else {
+            gl.activeTexture(gl.TEXTURE0);
         }
 
         totalAllocatedBytes += requiredBytes - this.allocatedBytes;
@@ -542,8 +728,7 @@ export class OpticalTransferCache {
         scaleRatio: number,
         direction: number,
         edgeFade: number,
-        targetWidth: number,
-        targetHeight: number,
+        layout: TransferLayout,
         dpr: number,
         opticalTexture: WebGLTexture,
         opticalLutSize: number,
@@ -553,16 +738,21 @@ export class OpticalTransferCache {
         saturation: number,
         sharpness: number,
         medium: GlassMediumCoefficients | null,
-        useInteriorTex = false,
+        interiorTexMode: 0 | 1 | 2 = 0,
+        blurSampling: WebglBlurSamplingParams | null = null,
+        effectiveHollow = false,
+        hollowBlurPx = 0,
+        interiorBlurScale = 1,
+        interiorClampNeeded = false,
+        bezelBlurUvX = 0,
+        bezelBlurUvY = 0,
     ): boolean {
         if (this.disposed) return false;
         if (useScene && !frame.sceneRect) return false;
 
-        const interiorMargin = Math.max(Math.max(1.0, bezel), 14.0, 0.707107 / dpr + 0.5);
-        const innerW = Math.max(0, frame.width - 2 * interiorMargin);
-        const innerH = Math.max(0, frame.height - 2 * interiorMargin);
-        const useInteriorBranch = (innerW * innerH) / Math.max(1, frame.width * frame.height) >= 0.45;
+        const { targetWidth, targetHeight, storageHeight, interiorMargin, useInteriorBranch } = layout;
         const hasChroma = chromaStrength >= 1e-4;
+        const hasHollowCore = effectiveHollow && hollowBlurPx > 0;
 
         let blurOffset1X = 0;
         let blurOffset1Y = 0;
@@ -570,33 +760,27 @@ export class OpticalTransferCache {
         let blurOffset2Y = 0;
         let clampNeeded = false;
 
-        // The border sampler already clamps its taps. Only the interior fast path
-        // needs a different program when its taps extend beyond the scene.
-        if (useInteriorBranch && useScene && frame.sceneRect) {
-            const { relX, relY, relW, relH } = frame.sceneRect;
-            const blurUvX = blurRadiusPx > 0 ? (relW / Math.max(1.0, frame.width)) * blurRadiusPx : 0;
-            const blurUvY = blurRadiusPx > 0 ? (relH / Math.max(1.0, frame.height)) * blurRadiusPx : 0;
-            blurOffset1X = blurUvX * 0.86;
-            blurOffset1Y = blurUvY * 0.34;
-            blurOffset2X = -blurUvX * 0.34;
-            blurOffset2Y = blurUvY * 0.86;
-            const padX = Math.max(Math.abs(blurOffset1X), Math.abs(blurOffset2X));
-            const padY = Math.max(Math.abs(blurOffset1Y), Math.abs(blurOffset2Y));
-            clampNeeded =
-                relX - padX < 0.002 ||
-                relX + relW + padX > 0.998 ||
-                relY - padY < 0.002 ||
-                relY + relH + padY > 0.998;
+        if (useScene && frame.sceneRect) {
+            if (blurSampling) {
+                blurOffset1X = blurSampling.blurOffset1X;
+                blurOffset1Y = blurSampling.blurOffset1Y;
+                blurOffset2X = blurSampling.blurOffset2X;
+                blurOffset2Y = blurSampling.blurOffset2Y;
+                clampNeeded = useInteriorBranch ? interiorClampNeeded : false;
+            }
         }
 
-        if (!this.ensureStorage(targetWidth, targetHeight)) return false;
+        if (!this.ensureStorage(targetWidth, storageHeight)) return false;
+
+        const buildEntry = this.pollBuildEntry();
+        if (!buildEntry) return false;
 
         const variantKey = selectSampleVariantKey(
             useScene,
             blurRadiusPx,
             hasChroma,
-            clampNeeded,
             useInteriorBranch,
+            hasHollowCore,
         );
         const sampleEntry = this.getOrCompileSampleEntry(variantKey);
         if (!sampleEntry) return false;
@@ -622,10 +806,13 @@ export class OpticalTransferCache {
             interiorMargin !== this.lastGeomInteriorMargin;
 
         if (geomChanged && this.framebuffer) {
-            const buildEntry = this.buildEntry;
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-            gl.viewport(0, 0, targetWidth, targetHeight);
-            gl.useProgram(buildEntry.program);
+            gl.viewport(0, 0, targetWidth, storageHeight);
+            if (this.programState.activeProgram !== buildEntry.program) {
+                gl.useProgram(buildEntry.program);
+                this.programState.activeProgram = buildEntry.program;
+            }
+            gl.uniform4f(buildEntry.uTransferLayoutLoc, targetWidth, targetHeight, layout.sideWidth, layout.capHeight);
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, opticalTexture);
             if (buildEntry.lastLutSize !== opticalLutSize) {
@@ -655,6 +842,7 @@ export class OpticalTransferCache {
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.activeTexture(gl.TEXTURE0);
+            if (storageHeight !== targetHeight) gl.viewport(0, 0, targetWidth, targetHeight);
             this.geomKeyValid = true;
             this.lastGeomTargetW = targetWidth;
             this.lastGeomTargetH = targetHeight;
@@ -671,12 +859,22 @@ export class OpticalTransferCache {
             this.lastGeomInteriorMargin = interiorMargin;
         }
 
-        gl.useProgram(sampleEntry.program);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, this.geometryTexture);
-        gl.activeTexture(gl.TEXTURE3);
-        gl.bindTexture(gl.TEXTURE_2D, this.lightingTexture);
-        gl.activeTexture(gl.TEXTURE0);
+        if (this.programState.activeProgram !== sampleEntry.program) {
+            gl.useProgram(sampleEntry.program);
+            this.programState.activeProgram = sampleEntry.program;
+        }
+        if (sampleEntry.lastLayout !== layout) {
+            gl.uniform4f(sampleEntry.uTransferLayoutLoc, targetWidth, targetHeight, layout.sideWidth, layout.capHeight);
+            sampleEntry.lastLayout = layout;
+        }
+        if (!this.texturesBoundToUnits) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, this.geometryTexture);
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, this.lightingTexture);
+            gl.activeTexture(gl.TEXTURE0);
+            this.texturesBoundToUnits = true;
+        }
 
         if (sampleEntry.uSizeLoc && (frame.width !== sampleEntry.lastWidth || frame.height !== sampleEntry.lastHeight)) {
             gl.uniform2f(sampleEntry.uSizeLoc, frame.width, frame.height);
@@ -698,6 +896,15 @@ export class OpticalTransferCache {
         if (sampleEntry.uInteriorMarginLoc && interiorMargin !== sampleEntry.lastInteriorMargin) {
             sampleEntry.lastInteriorMargin = interiorMargin;
             gl.uniform1f(sampleEntry.uInteriorMarginLoc, interiorMargin);
+        }
+        const hollowFlag = effectiveHollow ? 1 : 0;
+        if (sampleEntry.uHollowLoc && hollowFlag !== sampleEntry.lastHollow) {
+            sampleEntry.lastHollow = hollowFlag;
+            gl.uniform1f(sampleEntry.uHollowLoc, hollowFlag);
+        }
+        if (sampleEntry.uInteriorBlurScaleLoc && interiorBlurScale !== sampleEntry.lastInteriorBlurScale) {
+            sampleEntry.lastInteriorBlurScale = interiorBlurScale;
+            gl.uniform1f(sampleEntry.uInteriorBlurScaleLoc, interiorBlurScale);
         }
         if (
             frame.width !== sampleEntry.lastWidth ||
@@ -801,6 +1008,24 @@ export class OpticalTransferCache {
                 sampleEntry.lastRelH = relH;
                 gl.uniform4f(sampleEntry.uSceneRectLoc, relX, relY, relW, relH);
             }
+            const uvPerCssX = relW / Math.max(1, frame.width);
+            const uvPerCssY = relH / Math.max(1, frame.height);
+            if (
+                sampleEntry.uUvPerCssPxLoc &&
+                (uvPerCssX !== sampleEntry.lastUvPerCssX || uvPerCssY !== sampleEntry.lastUvPerCssY)
+            ) {
+                sampleEntry.lastUvPerCssX = uvPerCssX;
+                sampleEntry.lastUvPerCssY = uvPerCssY;
+                gl.uniform2f(sampleEntry.uUvPerCssPxLoc, uvPerCssX, uvPerCssY);
+            }
+            if (
+                sampleEntry.uBezelBlurUvLoc &&
+                (bezelBlurUvX !== sampleEntry.lastBezelBlurUvX || bezelBlurUvY !== sampleEntry.lastBezelBlurUvY)
+            ) {
+                sampleEntry.lastBezelBlurUvX = bezelBlurUvX;
+                sampleEntry.lastBezelBlurUvY = bezelBlurUvY;
+                gl.uniform2f(sampleEntry.uBezelBlurUvLoc, bezelBlurUvX, bezelBlurUvY);
+            }
             if (
                 sampleEntry.uBlurOffset1Loc &&
                 (blurOffset1X !== sampleEntry.lastBlurOffset1X || blurOffset1Y !== sampleEntry.lastBlurOffset1Y)
@@ -817,18 +1042,37 @@ export class OpticalTransferCache {
                 sampleEntry.lastBlurOffset2Y = blurOffset2Y;
                 gl.uniform2f(sampleEntry.uBlurOffset2Loc, blurOffset2X, blurOffset2Y);
             }
+            const directClampFlag = clampNeeded ? 1 : 0;
+            if (sampleEntry.uDirectBlurClampLoc && directClampFlag !== sampleEntry.lastDirectBlurClamp) {
+                sampleEntry.lastDirectBlurClamp = directClampFlag;
+                gl.uniform1f(sampleEntry.uDirectBlurClampLoc, directClampFlag);
+            }
         }
 
         const lightTiltHorizontal = frame.lightTilt?.horizontal ?? 0;
         const lightTiltVertical = frame.lightTilt?.vertical ?? 0;
         if (
-            sampleEntry.uLightTiltLoc &&
-            (lightTiltHorizontal !== sampleEntry.lastLightTiltHorizontal ||
-                lightTiltVertical !== sampleEntry.lastLightTiltVertical)
+            lightTiltHorizontal !== sampleEntry.lastLightTiltHorizontal ||
+            lightTiltVertical !== sampleEntry.lastLightTiltVertical
         ) {
             sampleEntry.lastLightTiltHorizontal = lightTiltHorizontal;
             sampleEntry.lastLightTiltVertical = lightTiltVertical;
-            gl.uniform2f(sampleEntry.uLightTiltLoc, lightTiltHorizontal, lightTiltVertical);
+            if (sampleEntry.uLightTiltLoc) {
+                gl.uniform2f(sampleEntry.uLightTiltLoc, lightTiltHorizontal, lightTiltVertical);
+            }
+            const tiltMag = Math.min(1, Math.hypot(lightTiltHorizontal, lightTiltVertical));
+            if (sampleEntry.uHalfPrimaryLoc) {
+                const px = HALF_PRIMARY_X + lightTiltHorizontal * 0.30;
+                const py = HALF_PRIMARY_Y + lightTiltVertical * 0.30;
+                const invP = 1 / Math.hypot(px, py, HALF_PRIMARY_Z);
+                gl.uniform4f(sampleEntry.uHalfPrimaryLoc, px * invP, py * invP, HALF_PRIMARY_Z * invP, tiltMag);
+            }
+            if (sampleEntry.uHalfSecondaryLoc) {
+                const sx = HALF_SECONDARY_X - lightTiltHorizontal * 0.24;
+                const sy = HALF_SECONDARY_Y - lightTiltVertical * 0.24;
+                const invS = 1 / Math.hypot(sx, sy, HALF_SECONDARY_Z);
+                gl.uniform4f(sampleEntry.uHalfSecondaryLoc, sx * invS, sy * invS, HALF_SECONDARY_Z * invS, 0);
+            }
         }
 
         if (sampleEntry.uSquircleLoc && squircleFlag !== sampleEntry.lastSquircle) {
@@ -836,10 +1080,9 @@ export class OpticalTransferCache {
             gl.uniform1f(sampleEntry.uSquircleLoc, squircleFlag);
         }
 
-        const useInteriorFlag = useInteriorTex ? 1 : 0;
-        if (sampleEntry.uUseInteriorTexLoc && useInteriorFlag !== sampleEntry.lastUseInteriorTex) {
-            sampleEntry.lastUseInteriorTex = useInteriorFlag;
-            gl.uniform1f(sampleEntry.uUseInteriorTexLoc, useInteriorFlag);
+        if (sampleEntry.uUseInteriorTexLoc && interiorTexMode !== sampleEntry.lastUseInteriorTex) {
+            sampleEntry.lastUseInteriorTex = interiorTexMode;
+            gl.uniform1f(sampleEntry.uUseInteriorTexLoc, interiorTexMode);
         }
 
         gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -862,7 +1105,22 @@ export class OpticalTransferCache {
             this.framebuffer = null;
         }
         this.releaseStorage();
-        this.gl.deleteProgram(this.buildEntry.program);
+        if (this.buildEntry) {
+            this.gl.deleteProgram(this.buildEntry.program);
+            this.buildEntry = null;
+        }
+        if (this.pendingBuild) {
+            this.gl.deleteShader(this.pendingBuild.vertexShader);
+            this.gl.deleteShader(this.pendingBuild.fragmentShader);
+            this.gl.deleteProgram(this.pendingBuild.program);
+            this.pendingBuild = null;
+        }
+        for (const pending of this.pendingSampleCompiles.values()) {
+            this.gl.deleteShader(pending.vertexShader);
+            this.gl.deleteShader(pending.fragmentShader);
+            this.gl.deleteProgram(pending.program);
+        }
+        this.pendingSampleCompiles.clear();
         for (const entry of this.sampleEntries.values()) {
             this.gl.deleteProgram(entry.program);
         }

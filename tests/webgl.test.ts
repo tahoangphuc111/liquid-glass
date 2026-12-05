@@ -5,7 +5,13 @@ import {
     createSceneCaptureController,
     resolveCaptureDimensions,
 } from "../src/core/sceneCapture.js";
-import { evaluateOpticalProfile } from "../src/core/optics.js";
+import {
+    buildSeparableGaussianKernel,
+    evaluateOpticalProfile,
+    evaluateSvgRawDisplacement,
+    resolveSvgPeakDisplacement,
+    resolveWebglBlurSamplingParams,
+} from "../src/core/optics.js";
 import { getOpticalLutPeak } from "../src/core/refractionBounds.js";
 import { DEFAULT_CLEAR_SHARPNESS, resolveEffectiveChromaticAberration } from "../src/core/config.js";
 import { GlassWebglRenderer, resolveWebglPixelRatio } from "../src/core/webglRenderer.js";
@@ -38,6 +44,7 @@ function createMockWebglContext(options?: {
         TEXTURE3: 0x84c3,
         TEXTURE_2D: 0x0de1,
         RGBA: 0x1908,
+        RGBA8: 0x8058,
         UNSIGNED_BYTE: 0x1401,
         UNPACK_FLIP_Y_WEBGL: 0x9240,
         TEXTURE_WRAP_S: 0x2802,
@@ -159,7 +166,7 @@ describe("optical transfer caching", () => {
         expect(reduced).toBeLessThan(2);
         renderer.render(params);
         renderer.render(params);
-        expect(gl.framebufferTexture2D).toHaveBeenCalledTimes(2);
+        expect(gl.framebufferTexture2D).toHaveBeenCalledTimes(4);
         expect(uniform("uOptical", 2)).toBe(reduced);
         renderer.render({ ...params, height: 96 });
         expect(uniform("uGeom", 3)).toBe(14);
@@ -230,11 +237,27 @@ describe("optical transfer caching", () => {
         }
     });
 
+    it("allocates only the rim for a large panel and restores the full viewport for sampling", () => {
+        const { gl, renderer } = setup();
+        const panel = { ...frame, width: 600, height: 500, pixelRatio: 1 };
+        try {
+            for (let i = 0; i < 3; i++) renderer.render(panel);
+            const targets = vi.mocked(gl.texImage2D).mock.calls.filter(call =>
+                call[2] === gl.RGBA32F || call[2] === gl.RGBA8 || call[2] === gl.RGBA16F);
+            expect(targets.map(call => call.slice(3, 5))).toEqual([[600, 57], [600, 57]]);
+            expect(vi.mocked(gl.viewport).mock.calls.slice(-2)).toEqual([[0, 0, 600, 57], [0, 0, 600, 500]]);
+            renderer.render({ ...panel, lightTilt: { horizontal: 0.5, vertical: 0.1 } });
+            expect(gl.framebufferTexture2D).toHaveBeenCalledTimes(2);
+        } finally {
+            renderer.dispose();
+        }
+    });
+
     it("defers compiling cache shaders until storage fits the shared device budget", () => {
         vi.stubGlobal("navigator", { deviceMemory: 4 });
         const first = setup();
         const second = setup();
-        const params = { ...frame, width: 600, height: 500, pixelRatio: 1 };
+        const params = { ...frame, width: 600, height: 500, bezel: 160, pixelRatio: 1 };
         try {
             for (let index = 0; index < 3; index++) first.renderer.render(params);
             expect(first.gl.createFramebuffer).toHaveBeenCalledOnce();
@@ -258,12 +281,14 @@ describe("optical transfer caching", () => {
         renderer.setSceneCanvas(document.createElement("canvas"));
         const params = { ...frame, height: 24, radius: 12, blur,
             sceneRect: { relX: 0.2, relY: 0.2, relW: 0.4, relH: 0.2 } };
+        const expectedPrograms = blur > 0 ? 4 : 3;
+        const expectedDraws = blur > 0 ? 8 : 5;
         try {
             for (let index = 0; index < 3; index++) renderer.render(params);
-            expect(gl.createProgram).toHaveBeenCalledTimes(3);
+            expect(gl.createProgram).toHaveBeenCalledTimes(expectedPrograms);
             renderer.render({ ...params, sceneRect: { ...params.sceneRect, relX: -0.02 } });
-            expect(gl.createProgram).toHaveBeenCalledTimes(3);
-            expect(gl.drawArrays).toHaveBeenCalledTimes(5);
+            expect(gl.createProgram).toHaveBeenCalledTimes(expectedPrograms);
+            expect(gl.drawArrays).toHaveBeenCalledTimes(expectedDraws);
         } finally {
             renderer.dispose();
         }
@@ -1028,6 +1053,8 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
         }
 
         expect(shaderSources.some((src) => src.includes("sampleSpectralBlur5Tap"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("sampleBlurredCauchySpectrum"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("float greenDelta = crispG.g - filteredG.g;"))).toBe(true);
         expect(shaderSources.some((src) => src.includes("smoothstep(0.08, 0.82, meniscusTilt)"))).toBe(true);
         expect(shaderSources.some((src) => src.includes("sampleY") && src.includes("sampleC"))).toBe(true);
         expect(shaderSources.every((src) => !src.includes("float coreGain"))).toBe(true);
@@ -1085,18 +1112,291 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
         expect(lastSharpness()).toBe(DEFAULT_CLEAR_SHARPNESS);
         expect(canvas.width).toBe(990);
 
-        // Explicit sharpness: 0 disables both auto-sharpness and supersampling boost.
         renderer.render({ ...baseFrame, blur: 0, sharpness: 0 });
         expect(lastSharpness()).toBe(0);
         expect(canvas.width).toBe(600);
 
-        // Explicit sharpness: 1 renders at 4x supersampling even when blur > 0.
         renderer.render({ ...baseFrame, blur: 4, sharpness: 1 });
         expect(lastSharpness()).toBe(1);
         expect(canvas.width).toBe(1200);
 
         expect(shaderSources.some((src) => src.includes("applySceneSharpening"))).toBe(true);
         expect(shaderSources.some((src) => src.includes("sampleSharpInterior"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("evalSpecularLobe"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("specAlpha"))).toBe(true);
+        renderer.dispose();
+    });
+
+    it("matches SVG cancellation-free surface displacement and peak scaling across all five surface profiles", () => {
+        const surfaces = ["convex_squircle", "convex_circle", "linear", "lip", "concave"] as const;
+        for (const surface of surfaces) {
+            const nearRim = evaluateSvgRawDisplacement(0.02, surface, 14, 48, 1.5);
+            const innerTaper = evaluateSvgRawDisplacement(0.995, surface, 14, 48, 1.5);
+            const peak = resolveSvgPeakDisplacement(surface, 14, 48, 1.5);
+            expect(peak).toBeGreaterThan(0);
+            expect(Math.abs(innerTaper)).toBeLessThan(Math.abs(nearRim) * 0.05 + 1e-4);
+            if (surface === "concave") {
+                expect(nearRim).toBeLessThan(0);
+            } else {
+                expect(nearRim).toBeGreaterThan(0);
+            }
+        }
+
+        expect(evaluateSvgRawDisplacement(0.15, "lip", 14, 48, 1.5)).toBeGreaterThan(0);
+        expect(evaluateSvgRawDisplacement(0.88, "lip", 14, 48, 1.5)).toBeLessThan(0);
+
+        const thinPeak = resolveSvgPeakDisplacement("convex_squircle", 6, 8, 1.5);
+        const thickPeak = resolveSvgPeakDisplacement("convex_squircle", 6, 88, 1.5);
+        expect(thickPeak).toBeGreaterThan(thinPeak * 5);
+    });
+
+    it("compiles 13-tap Gaussian blur, Rec.709 color, SVG corner rim wrapping, and continuous blur variance", () => {
+        const shaderSources: string[] = [];
+        const { gl } = createMockWebglContext({ transferCache: true });
+        const origShaderSource = gl.shaderSource.bind(gl);
+        gl.shaderSource = vi.fn((shader: WebGLShader, source: string) => {
+            shaderSources.push(source);
+            return origShaderSource(shader, source);
+        });
+
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 400;
+        sceneCanvas.height = 300;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        renderer.render({
+            width: 240,
+            height: 120,
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 8,
+            surface: "convex_squircle",
+            tintColor: [1, 1, 1],
+            tintOpacity: 0.12,
+            highlight: 0.7,
+            sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.4 },
+        });
+
+        expect(shaderSources.some((src) => src.includes("sampleGaussian13Tap"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("evalSvgSurfaceDisplacementTerms"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("cssShoulderWeight"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("vec3(0.2126, 0.7152, 0.0722)"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("uPairOffsets") && src.includes("uPairWeights"))).toBe(true);
+
+        const kernelSmall = buildSeparableGaussianKernel(0.75);
+        expect(kernelSmall.tapCount).toBe(3);
+        expect(kernelSmall.centerWeight + 2 * kernelSmall.weight1).toBeCloseTo(1, 8);
+        const kernelLarge = buildSeparableGaussianKernel(2.8);
+        expect(kernelLarge.tapCount).toBe(9);
+        expect(
+            kernelLarge.centerWeight +
+                2 * (kernelLarge.weight1 + kernelLarge.weight2 + kernelLarge.weight3 + kernelLarge.weight4),
+        ).toBeCloseTo(1, 8);
+
+        const preBlurVar61 = 0.41 + 2.38 ** 2;
+        const preBlurVar14 = 1.8 + 10.92 ** 2;
+        const samples = [
+            resolveWebglBlurSamplingParams(6.0, 0, 200, 100, 0.1, 0.1, 0.5, 0.5, 400, 200),
+            resolveWebglBlurSamplingParams(6.1, preBlurVar61, 200, 100, 0.1, 0.1, 0.5, 0.5, 400, 200),
+            resolveWebglBlurSamplingParams(14.0, preBlurVar14, 200, 100, 0.1, 0.1, 0.5, 0.5, 400, 200),
+        ];
+        expect(samples[0]!.shaderSigmaPx).toBeCloseTo(6.0, 5);
+        expect(Math.hypot(Math.sqrt(preBlurVar61), samples[1]!.shaderSigmaPx)).toBeCloseTo(6.1, 5);
+        expect(Math.hypot(Math.sqrt(preBlurVar14), samples[2]!.shaderSigmaPx)).toBeCloseTo(14.0, 5);
+
+        const nearTopEdge = resolveWebglBlurSamplingParams(8.0, 0, 200, 100, 0.3, 0.05, 0.3, 0.3, 400, 200);
+        expect(nearTopEdge.clampNeeded).toBe(true);
+
+        const tallSceneSample = resolveWebglBlurSamplingParams(10.0, 4.0, 200, 100, 0.1, 0.1, 0.2, 0.05, 400, 400);
+        expect(tallSceneSample.shaderSigmaPx).toBeCloseTo(Math.sqrt(50), 5);
+
+        const uvPerCssX = 0.5 / 200;
+        const uvPerCssY = 0.5 / 100;
+        const dotBasisCssPx =
+            (samples[0]!.blurOffset1X / uvPerCssX) * (samples[0]!.blurOffset2X / uvPerCssX) +
+            (samples[0]!.blurOffset1Y / uvPerCssY) * (samples[0]!.blurOffset2Y / uvPerCssY);
+        expect(dotBasisCssPx).toBeCloseTo(0, 8);
+
+        renderer.dispose();
+    });
+
+    it("protects Nyquist fidelity via adaptive separable Gaussian pyramid without coarse interior FBO downsampling", () => {
+        const { gl, uniform1fCalls, viewportCalls } = createMockWebglContext({ transferCache: true });
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 800;
+        sceneCanvas.height = 600;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        const crispCard = {
+            width: 400,
+            height: 300,
+            radius: 24,
+            bezel: 14,
+            thickness: 48,
+            scaleRatio: 2.35,
+            ior: 2.15,
+            blur: 1,
+            surface: "convex_squircle" as const,
+            tintColor: [1, 1, 1] as [number, number, number],
+            tintOpacity: 0.12,
+            highlight: 0.72,
+            pixelRatio: 3,
+            sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.5 },
+        };
+
+        const hasUniform = (name: string, predicate: (value: number) => boolean) =>
+            uniform1fCalls.some(
+                (entry) => (entry.loc as { name?: string } | null)?.name === name && predicate(entry.val),
+            );
+
+        renderer.render(crispCard);
+        expect(viewportCalls).toContainEqual([0, 0, 800, 600]);
+        expect(hasUniform("uUseInteriorTex", (value) => value === 1)).toBe(false);
+
+        renderer.render({ ...crispCard, blur: 4 });
+        expect(viewportCalls).toContainEqual([0, 0, 200, 150]);
+        expect(hasUniform("uUseInteriorTex", (value) => value === 1)).toBe(false);
+        renderer.dispose();
+    });
+
+    it("compiles hollow interior variant and reuses optical transfer textures across hollow/thickness changes", () => {
+        const shaderSources: string[] = [];
+        const { gl, uniform1fCalls } = createMockWebglContext({ transferCache: true });
+        const origShaderSource = gl.shaderSource.bind(gl);
+        gl.shaderSource = vi.fn((shader: WebGLShader, source: string) => {
+            shaderSources.push(source);
+            return origShaderSource(shader, source);
+        });
+
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 400;
+        sceneCanvas.height = 300;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        const hollowCard = {
+            width: 240,
+            height: 140,
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 0,
+            sharpness: 0,
+            pixelRatio: 2,
+            hollow: true,
+            hollowBlur: 6,
+            surface: "convex_squircle" as const,
+            tintColor: [1, 1, 1] as [number, number, number],
+            tintOpacity: 0.12,
+            highlight: 0.7,
+            sceneRect: { relX: 0.2, relY: 0.2, relW: 0.5, relH: 0.5 },
+        };
+
+        for (let iteration = 0; iteration < 3; iteration += 1) {
+            renderer.render(hollowCard);
+        }
+        expect(shaderSources.some((src) => src.includes("#define LG_SAMPLE_HOLLOW"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("uHollow > 0.5 ? 0.0 : uSharpness"))).toBe(true);
+        expect(shaderSources.some((src) => src.includes("evalStudioShade"))).toBe(true);
+        expect(
+            uniform1fCalls.some(
+                (entry) => (entry.loc as { name?: string } | null)?.name === "uHollow" && entry.val === 1,
+            ),
+        ).toBe(true);
+        expect(
+            uniform1fCalls.some(
+                (entry) => (entry.loc as { name?: string } | null)?.name === "uUseInteriorTex" && entry.val === 2,
+            ),
+        ).toBe(true);
+        const gl2 = gl as unknown as WebGL2RenderingContext;
+        const floatTargetAllocationsBefore = vi.mocked(gl.texImage2D).mock.calls.filter(
+            (call) => call[2] === gl2.RGBA32F || call[2] === gl2.RGBA16F,
+        ).length;
+
+        renderer.render({ ...hollowCard, thickness: 84, blur: 2, hollowBlur: 6 });
+        const floatTargetAllocationsAfter = vi.mocked(gl.texImage2D).mock.calls.filter(
+            (call) => call[2] === gl2.RGBA32F || call[2] === gl2.RGBA16F,
+        ).length;
+        expect(floatTargetAllocationsAfter).toBe(floatTargetAllocationsBefore);
+        const uniform2fCalls = vi.mocked(gl.uniform2f).mock.calls;
+        const lastBezelBlur = uniform2fCalls
+            .filter(([loc]) => (loc as { name?: string } | null)?.name === "uBezelBlurUv")
+            .at(-1);
+        expect(lastBezelBlur).toBeDefined();
+        expect(lastBezelBlur![1]).toBe(0);
+        expect(lastBezelBlur![2]).toBe(0);
+        const lastHollowOffset = uniform2fCalls
+            .filter(([loc]) => (loc as { name?: string } | null)?.name === "uBlurOffset1")
+            .at(-1);
+        expect(lastHollowOffset).toBeDefined();
+        expect(Math.hypot(lastHollowOffset![1]!, lastHollowOffset![2]!)).toBeGreaterThan(0);
+        renderer.dispose();
+    });
+
+    it("compiles branchless 2-row Duffy LUT optics, Degree-7 13-tap & variance-exact 5-tap Gaussian cubature, and permutation-invariant multi-body coalescence", () => {
+        const shaderSources: string[] = [];
+        const { gl } = createMockWebglContext({ transferCache: true });
+        const origShaderSource = gl.shaderSource.bind(gl);
+        gl.shaderSource = vi.fn((shader: WebGLShader, source: string) => {
+            shaderSources.push(source);
+            return origShaderSource(shader, source);
+        });
+
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 400;
+        sceneCanvas.height = 300;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        renderer.render({
+            width: 240,
+            height: 120,
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 8,
+            surface: "convex_squircle",
+            tintColor: [1, 1, 1],
+            tintOpacity: 0.12,
+            highlight: 0.7,
+            sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.4 },
+        });
+
+        const joinedShaders = shaderSources.join("\n");
+        expect(joinedShaders).toContain("sampleOpticalLut16Row");
+        expect(joinedShaders).toContain("WEBGL_LUT_UNIT_TAN_SCALE");
+        expect(joinedShaders).toContain("0.14814815");
+        expect(joinedShaders).toContain("0.17777778");
+        expect(joinedShaders).toContain("0.02777778");
+        expect(joinedShaders).toContain("0.00740741");
+        expect(joinedShaders).toContain("0.33333333");
+        expect(joinedShaders).toContain("0.16666667");
+        expect(joinedShaders).toContain("lsePeerWeightSum");
+        expect(joinedShaders).toContain("multiBodyBlend");
+
+        const lutUpload = (vi.mocked(gl.texImage2D).mock.calls as unknown[][]).find(
+            (call) => call.length === 9 && call[3] === 1024 && call[4] === 2,
+        );
+        expect(lutUpload).toBeDefined();
         renderer.dispose();
     });
 });

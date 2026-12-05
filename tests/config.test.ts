@@ -121,6 +121,9 @@ describe("LiquidGlass configuration and helpers", () => {
     it("parses hex and rgb() strings to normalized RGB", () => {
         expect(parseCssColorToRgb("rgb(255, 0, 128)")).toEqual([1, 0, 128 / 255]);
         expect(parseCssColorToRgb("rgba(10, 20, 30, 0.4)")).toEqual([10 / 255, 20 / 255, 30 / 255]);
+        expect(parseCssColorToRgb("rgb(100%, 50%, 0%)")).toEqual([1, 0.5, 0]);
+        expect(parseCssColorToRgb("rgba(0%, 100%, 50%, 0.5)")).toEqual([0, 1, 0.5]);
+        expect(parseCssColorToRgb("#ff8000")).toEqual([1, 128 / 255, 0]);
         expect(parseCssColorToRgb("#336699")).toEqual([0x33 / 255, 0x66 / 255, 0x99 / 255]);
         expect(parseCssColorToRgb("#fff")).toEqual([1, 1, 1]);
         expect(parseCssColorToRgb("transparent")).toEqual([1, 1, 1]);
@@ -194,7 +197,6 @@ describe("LiquidGlass configuration and helpers", () => {
         );
         expect(resolveEffectiveChromaticAberration(false, 28, 2.417)).toBe(0);
 
-        // Smoothly monotonic from 0 to 1 without dead saturation zones even at low Abbe numbers.
         const lowAbbeCurve = [0, 0.25, 0.5, 0.75, 1].map((strength) =>
             resolveEffectiveChromaticAberration(strength, 20, 2.15),
         );
@@ -208,7 +210,6 @@ describe("LiquidGlass configuration and helpers", () => {
         expect(standardChannels.blueScale).toBeCloseTo(50 * (1 + 0.2 * CHROMATIC_BLUE_SHIFT_RATIO), 8);
         expect(standardChannels.blueMultiplier).toBeCloseTo(1 + 0.2 * CHROMATIC_BLUE_SHIFT_RATIO, 8);
 
-        // Red channel never inverts sign even at maximum material dispersion.
         const extremeChannels = resolveChromaticChannelScales(50, MAX_CHROMATIC_IOR_SPREAD);
         expect(extremeChannels.redScale).toBe(0);
         expect(extremeChannels.blueScale).toBeCloseTo(50 * (1 + MAX_CHROMATIC_IOR_SPREAD * CHROMATIC_BLUE_SHIFT_RATIO), 8);

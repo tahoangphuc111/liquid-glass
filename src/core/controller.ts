@@ -3,7 +3,7 @@ import {
     formatCssFallbackFilter,
     formatGlassCoreFilter,
     parseCssCornerRadiusPx,
-    resolveGlassConfig,
+    resolveGlassConfigFromEffective,
     resolveGlassSharpness,
     resolveGlassTheme,
     resolvePresetOptions,
@@ -29,6 +29,7 @@ import {
     observeSharedElementResize,
     resolveGlassEngine,
     subscribeBatteryChanges,
+    subscribeSharedWindowScroll,
 } from "./observer.js";
 import { acquireSharedSceneCapture, subscribeSceneCanvas } from "./sceneCapture.js";
 import { createInteractiveSpring, predictMomentumOffset, type SpringController } from "./spring.js";
@@ -121,15 +122,39 @@ const pointerTiltListeners = new Set<(horizontal: number, vertical: number) => v
 const gyroTiltListeners = new Set<(horizontal: number, vertical: number) => void>();
 let pointerTiltBound = false;
 let gyroTiltBound = false;
+let pendingPointerTiltH = 0;
+let pendingPointerTiltV = 0;
+let pointerTiltRafId: number | null = null;
+let pendingGyroTiltH = 0;
+let pendingGyroTiltV = 0;
+let gyroTiltRafId: number | null = null;
+
+function flushAmbientPointerTilt(): void {
+    pointerTiltRafId = null;
+    for (const listener of pointerTiltListeners) {
+        listener(pendingPointerTiltH, pendingPointerTiltV);
+    }
+}
+
+function flushAmbientGyroTilt(): void {
+    gyroTiltRafId = null;
+    for (const listener of gyroTiltListeners) {
+        listener(pendingGyroTiltH, pendingGyroTiltV);
+    }
+}
 
 function handleGlobalPointerTilt(event: PointerEvent): void {
     if (typeof window === "undefined") return;
     const viewportW = Math.max(1, window.innerWidth || 1);
     const viewportH = Math.max(1, window.innerHeight || 1);
-    const horizontal = Math.max(-1, Math.min(1, (event.clientX / viewportW) * 2 - 1));
-    const vertical = Math.max(-1, Math.min(1, -((event.clientY / viewportH) * 2 - 1)));
-    for (const listener of pointerTiltListeners) {
-        listener(horizontal, vertical);
+    pendingPointerTiltH = Math.max(-1, Math.min(1, (event.clientX / viewportW) * 2 - 1));
+    pendingPointerTiltV = Math.max(-1, Math.min(1, -((event.clientY / viewportH) * 2 - 1)));
+    if (typeof requestAnimationFrame !== "function") {
+        flushAmbientPointerTilt();
+        return;
+    }
+    if (pointerTiltRafId === null) {
+        pointerTiltRafId = requestAnimationFrame(flushAmbientPointerTilt);
     }
 }
 
@@ -166,10 +191,14 @@ function handleGlobalDeviceOrientation(event: DeviceOrientationEvent): void {
         tiltX = gamma;
         tiltY = -(rawBeta - 45);
     }
-    const horizontal = Math.max(-1, Math.min(1, tiltX / 45));
-    const vertical = Math.max(-1, Math.min(1, tiltY / 45));
-    for (const listener of gyroTiltListeners) {
-        listener(horizontal, vertical);
+    pendingGyroTiltH = Math.max(-1, Math.min(1, tiltX / 45));
+    pendingGyroTiltV = Math.max(-1, Math.min(1, tiltY / 45));
+    if (typeof requestAnimationFrame !== "function") {
+        flushAmbientGyroTilt();
+        return;
+    }
+    if (gyroTiltRafId === null) {
+        gyroTiltRafId = requestAnimationFrame(flushAmbientGyroTilt);
     }
 }
 
@@ -209,6 +238,10 @@ function subscribeAmbientLightTilt(
             pointerTiltListeners.delete(listener);
             if (pointerTiltListeners.size === 0 && pointerTiltBound) {
                 pointerTiltBound = false;
+                if (pointerTiltRafId !== null && typeof cancelAnimationFrame === "function") {
+                    cancelAnimationFrame(pointerTiltRafId);
+                    pointerTiltRafId = null;
+                }
                 window.removeEventListener("pointermove", handleGlobalPointerTilt);
             }
         };
@@ -223,6 +256,10 @@ function subscribeAmbientLightTilt(
         gyroTiltListeners.delete(listener);
         if (gyroTiltListeners.size === 0 && gyroTiltBound) {
             gyroTiltBound = false;
+            if (gyroTiltRafId !== null && typeof cancelAnimationFrame === "function") {
+                cancelAnimationFrame(gyroTiltRafId);
+                gyroTiltRafId = null;
+            }
             window.removeEventListener("deviceorientation", handleGlobalDeviceOrientation);
         }
     };
@@ -263,6 +300,7 @@ function formatTintCssValue(
 }
 
 interface ViewportSubscriber {
+    isAffectedByScrollTarget(target: Node): boolean;
     prepareViewportFrame(viewportChanged: boolean): void;
     commitViewportFrame(): void;
     onDocumentVisibilityChange(): void;
@@ -271,6 +309,7 @@ interface ViewportSubscriber {
 const viewportSubscribers = new Set<ViewportSubscriber>();
 let sharedViewportListenersAttached = false;
 let sharedViewportRafId: number | null = null;
+let unsubSharedViewportScroll: (() => void) | null = null;
 const viewportSourceRects = new Map<HTMLElement, DOMRect>();
 let queuedViewportSubscribers = new Set<ViewportSubscriber>();
 let spareViewportSubscribers = new Set<ViewportSubscriber>();
@@ -306,6 +345,28 @@ function flushViewportFrame(): void {
     }
 }
 
+function onSharedViewportScroll(event: Event): void {
+    const target = event.target;
+    if (
+        target !== null &&
+        (typeof document === "undefined" || target !== document) &&
+        (typeof window === "undefined" || target !== window) &&
+        typeof Node !== "undefined" &&
+        target instanceof Node
+    ) {
+        let relevant = false;
+        for (const sub of viewportSubscribers) {
+            if (sub.isAffectedByScrollTarget(target)) {
+                relevant = true;
+                break;
+            }
+        }
+        if (!relevant) return;
+    }
+    viewportChanged = true;
+    scheduleViewportFrame();
+}
+
 function onSharedViewportEvent(): void {
     viewportChanged = true;
     scheduleViewportFrame();
@@ -321,7 +382,7 @@ function registerViewportSubscriber(subscriber: ViewportSubscriber): () => void 
     viewportSubscribers.add(subscriber);
     if (!sharedViewportListenersAttached && typeof window !== "undefined") {
         sharedViewportListenersAttached = true;
-        window.addEventListener("scroll", onSharedViewportEvent, { capture: true, passive: true });
+        unsubSharedViewportScroll = subscribeSharedWindowScroll(onSharedViewportScroll);
         window.addEventListener("resize", onSharedViewportEvent, { passive: true });
         if (typeof document !== "undefined") {
             document.addEventListener("visibilitychange", onSharedDocumentVisibilityChange, {
@@ -343,8 +404,9 @@ function registerViewportSubscriber(subscriber: ViewportSubscriber): () => void 
                 cancelAnimationFrame(sharedViewportRafId);
                 sharedViewportRafId = null;
             }
+            unsubSharedViewportScroll?.();
+            unsubSharedViewportScroll = null;
             if (typeof window !== "undefined") {
-                window.removeEventListener("scroll", onSharedViewportEvent, true);
                 window.removeEventListener("resize", onSharedViewportEvent);
             }
             if (typeof document !== "undefined") {
@@ -377,6 +439,24 @@ function computeCornerRadiusPx(
     return { radius: Math.min(Math.max(fallback, 0), halfMin), rawRadiusStr: rawRadius };
 }
 
+const CORE_FILTER_BLUR_PATTERN = /blur\(\s*([\d.]+)px\s*\)/i;
+let lastCoreFilterRaw: string | undefined;
+let lastCoreFilterBlurPx = 6;
+
+function parseCoreFilterBlurPx(coreFilter?: string): number {
+    if (!coreFilter) return 6;
+    if (coreFilter === lastCoreFilterRaw) return lastCoreFilterBlurPx;
+    const match = CORE_FILTER_BLUR_PATTERN.exec(coreFilter);
+    let resolved = 6;
+    if (match) {
+        const parsed = Number.parseFloat(match[1]!);
+        if (Number.isFinite(parsed) && parsed >= 0) resolved = parsed;
+    }
+    lastCoreFilterRaw = coreFilter;
+    lastCoreFilterBlurPx = resolved;
+    return resolved;
+}
+
 function sameWebglFrame(frame: GlassFrameParams, previous: GlassFrameParams): boolean {
     if (
         frame.width !== previous.width || frame.height !== previous.height ||
@@ -388,7 +468,8 @@ function sameWebglFrame(frame: GlassFrameParams, previous: GlassFrameParams): bo
         frame.refractionEdgeFade !== previous.refractionEdgeFade ||
         frame.maxRefractionPx !== previous.maxRefractionPx ||
         frame.maxScaleMultiplier !== previous.maxScaleMultiplier ||
-        frame.blur !== previous.blur || frame.sharpness !== previous.sharpness || frame.saturation !== previous.saturation || frame.surface !== previous.surface ||
+        frame.blur !== previous.blur || frame.hollow !== previous.hollow || frame.hollowBlur !== previous.hollowBlur ||
+        frame.sharpness !== previous.sharpness || frame.saturation !== previous.saturation || frame.surface !== previous.surface ||
         frame.tintColor !== previous.tintColor || frame.tintOpacity !== previous.tintOpacity ||
         frame.highlight !== previous.highlight || frame.darkRimScale !== previous.darkRimScale ||
         frame.pixelRatio !== previous.pixelRatio || frame.chromaticAberration !== previous.chromaticAberration ||
@@ -405,14 +486,32 @@ function sameWebglFrame(frame: GlassFrameParams, previous: GlassFrameParams): bo
     const previousPeers = previous.coalescePeers;
     if (peers === previousPeers) return true;
     if (!peers || !previousPeers || peers.length !== previousPeers.length) return false;
-    return peers.every((peer, index) => {
+    for (let index = 0; index < peers.length; index += 1) {
+        const peer = peers[index]!;
         const old = previousPeers[index]!;
-        return peer.relCenterX === old.relCenterX && peer.relCenterY === old.relCenterY &&
-            peer.halfWidth === old.halfWidth && peer.halfHeight === old.halfHeight &&
-            peer.radius === old.radius && peer.mergeRadius === old.mergeRadius &&
-            peer.wavePhase === old.wavePhase && peer.priorityWinsTie === old.priorityWinsTie;
-    });
+        if (
+            peer.relCenterX !== old.relCenterX ||
+            peer.relCenterY !== old.relCenterY ||
+            peer.halfWidth !== old.halfWidth ||
+            peer.halfHeight !== old.halfHeight ||
+            peer.radius !== old.radius ||
+            peer.mergeRadius !== old.mergeRadius ||
+            peer.wavePhase !== old.wavePhase ||
+            peer.priorityWinsTie !== old.priorityWinsTie
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
+
+const UNIFORM_ONLY_OPTION_KEYS = new Set([
+    "tintColor",
+    "tintOpacity",
+    "highlight",
+    "lightTilt",
+    "saturation",
+]);
 
 export function createLiquidGlass(
     element: HTMLElement,
@@ -427,17 +526,17 @@ export function createLiquidGlassController(
 ): LiquidGlassInstance & { refreshMotion(sceneChanged?: boolean): void } {
     let options: LiquidGlassOptions = { ...initialOptions };
     let effectiveOptions: LiquidGlassOptions = resolvePresetOptions(options);
-    let config = resolveGlassConfig(options);
+    let config = resolveGlassConfigFromEffective(effectiveOptions);
     let webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
     let activeEngine: GlassEngine = "css";
     let hasInitializedEngine = false;
     let destroyed = false;
 
     let cachedRadiusStr: string | null = null;
+    const isSwitchGlider = element.classList.contains("lg-switch-glider");
     let webglCanvas: HTMLCanvasElement | null = null;
     let webglRenderer: GlassWebglRenderer | null = null;
     let webglContextLost = false;
-    let unobserveResize: (() => void) | null = null;
     let unregisterViewport: (() => void) | null = null;
     let localSceneCapture: SceneCaptureController | null = null;
     let unsubscribeCapture: (() => void) | null = null;
@@ -503,6 +602,7 @@ export function createLiquidGlassController(
     let useDragResolution = false;
     let lastSpringDragX = 0;
     let lastSpringDragY = 0;
+    let isPointerPressed = false;
     let isPointerDragging = false;
     let activeDragPointerId: number | null = null;
     let activeFreeDragBounds: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
@@ -521,7 +621,16 @@ export function createLiquidGlassController(
     let activeDragMode: "elastic" | "free" | null = null;
     let lastConfiguredDragMode: "elastic" | "free" | null = null;
     let unregisterCoalescence: (() => void) | null = null;
-    let unobserveCoalescenceResize: (() => void) | null = null;
+    let unobserveSharedElementResize: (() => void) | null = null;
+    let cachedDragBaseBounds: {
+        baseLeft: number;
+        baseTop: number;
+        width: number;
+        height: number;
+        radius: number;
+        bezel: number;
+    } | null = null;
+    let cachedDragSceneRect: DOMRect | null = null;
 
     const hadSurfaceClass = element.classList.contains("lg-surface");
     element.setAttribute("data-lg-surface", "");
@@ -914,7 +1023,6 @@ export function createLiquidGlassController(
             cachedTintColorRgb = parseCssColorToRgb(effectiveOptions.tintColor);
         }
         const isDarkTheme = resolvedTheme === "dark";
-        const isSwitchGlider = element.classList.contains("lg-switch-glider");
         const tintColor: [number, number, number] =
             effectiveOptions.tintColor === undefined && isDarkTheme
                 ? (isSwitchGlider ? DEFAULT_DARK_GLIDER_TINT_RGB : DEFAULT_DARK_TINT_RGB)
@@ -949,6 +1057,14 @@ export function createLiquidGlassController(
         frame.refractionEdgeFade = config.refractionEdgeFade;
         frame.maxRefractionPx = config.maxRefractionPx;
         frame.maxScaleMultiplier = config.maxScaleMultiplier;
+        const hasCore = Boolean(
+            config.hollow &&
+                !config.axis &&
+                width > bezel * 2 + 8 &&
+                height > bezel * 2 + 8,
+        );
+        frame.hollow = hasCore;
+        frame.hollowBlur = hasCore ? parseCoreFilterBlurPx(config.coreFilter) : 0;
         frame.ior = config.ior;
         frame.blur = config.blur;
         frame.sharpness = config.sharpness;
@@ -1060,8 +1176,9 @@ export function createLiquidGlassController(
 
     const prepareViewportFrame = (movedViewport: boolean) => {
         if (movedViewport) {
-            cachedHoverRect = null;
             activeFreeDragBounds = null;
+            cachedDragBaseBounds = null;
+            cachedDragSceneRect = null;
         }
         hasPreparedViewportSnapshot = false;
         if (
@@ -1114,7 +1231,16 @@ export function createLiquidGlassController(
         }
     };
 
+    const isAffectedByScrollTarget = (target: Node): boolean => {
+        if (target === element) return true;
+        if (typeof Element === "undefined" || !(target instanceof Element)) return true;
+        if (target.contains(element)) return true;
+        const source = sceneEl ?? options.sceneElement;
+        return Boolean(source && (target === source || target.contains(source)));
+    };
+
     const viewportSubscriber: ViewportSubscriber = {
+        isAffectedByScrollTarget,
         prepareViewportFrame,
         commitViewportFrame,
         onDocumentVisibilityChange,
@@ -1156,8 +1282,6 @@ export function createLiquidGlassController(
             isViewportVisible = true;
         }
         pendingVisibleRender = false;
-        unobserveResize?.();
-        unobserveResize = null;
         unsubscribeCapture?.();
         unsubscribeCapture = null;
         localSceneCapture?.destroy();
@@ -1189,6 +1313,9 @@ export function createLiquidGlassController(
             releaseWebglSlot(webglPoolEntry, true);
         }
         unregisterManagedElement(element);
+        if (lastRadiusCss) {
+            element.style.setProperty("--lg-radius", lastRadiusCss);
+        }
         element.classList.add("lg-on");
         element.style.removeProperty("--lg-bg");
         const cssFilter = effectiveOptions.coreFilter !== undefined
@@ -1225,6 +1352,9 @@ export function createLiquidGlassController(
 
     const mountWebgl = () => {
         unregisterManagedElement(element);
+        if (lastRadiusCss) {
+            element.style.setProperty("--lg-radius", lastRadiusCss);
+        }
         if (!unobserveVisibility) {
             unobserveVisibility = observeElementVisibility(element, handleVisibilityChange);
         }
@@ -1306,12 +1436,7 @@ export function createLiquidGlassController(
             capturedSceneCanvas = null;
         }
 
-        if (!unobserveResize) {
-            unobserveResize = observeSharedElementResize(element, () => {
-                cachedRadiusStr = null;
-                scheduleWebglRender();
-            });
-        }
+        syncElementResizeObserver();
 
         if (!unregisterViewport) {
             unregisterViewport = registerViewportSubscriber(viewportSubscriber);
@@ -1359,11 +1484,6 @@ export function createLiquidGlassController(
     const DEFAULT_MAX_FREE_DRAG_PX = 24;
     const FREE_DRAG_RUBBER_RESISTANCE_PX = 14;
     const FREE_DRAG_MAX_MOMENTUM_PX = 20;
-    let cachedHoverRect: DOMRect | null = null;
-
-    const invalidateHoverRect = () => {
-        cachedHoverRect = null;
-    };
 
     const isButtonElement = (): boolean =>
         element.tagName === "BUTTON" ||
@@ -1528,6 +1648,7 @@ export function createLiquidGlassController(
 
     const dragWindow = element.ownerDocument.defaultView;
     const stopDragWindowListeners = () => {
+        element.removeEventListener("pointermove", onInteractivePointerMove);
         dragWindow?.removeEventListener("pointermove", onDragWindowMove);
         dragWindow?.removeEventListener("pointerup", onInteractivePointerUp);
         dragWindow?.removeEventListener("pointercancel", onInteractivePointerCancel);
@@ -1537,6 +1658,7 @@ export function createLiquidGlassController(
     const onInteractivePointerDown = (event: PointerEvent) => {
         if (event.pointerType === "mouse" && event.button !== 0) return;
         if (isPointerDragging || activeDragPointerId !== null) return;
+        isPointerPressed = true;
         hasDraggedBeyondThreshold = false;
         springController?.press(event.pointerType === "touch" || event.pointerType === "pen");
         const dragMode = resolveDragMode();
@@ -1545,6 +1667,22 @@ export function createLiquidGlassController(
             activeDragMode = dragMode;
             activeDragPointerId = event.pointerId;
             activeFreeDragBounds = dragMode === "free" ? resolveFreeDragBounds() : null;
+            if (effectiveOptions.coalesce !== false || activeEngine === "webgl") {
+                const initialBounds = readCoalescenceBounds();
+                if (initialBounds) {
+                    cachedDragBaseBounds = {
+                        baseLeft: initialBounds.left - lastSpringDragX,
+                        baseTop: initialBounds.top - lastSpringDragY,
+                        width: initialBounds.width,
+                        height: initialBounds.height,
+                        radius: initialBounds.radius,
+                        bezel: initialBounds.bezel,
+                    };
+                }
+                const source = sceneEl ?? options.sceneElement;
+                cachedDragSceneRect =
+                    source && source.isConnected ? source.getBoundingClientRect() : null;
+            }
             dragStartClientX = event.clientX;
             dragStartClientY = event.clientY;
             dragOriginOffsetX = lastSpringDragX;
@@ -1554,6 +1692,7 @@ export function createLiquidGlassController(
             lastDragTimestamp = event.timeStamp || (typeof performance !== "undefined" ? performance.now() : Date.now());
             dragVelocityX = 0;
             dragVelocityY = 0;
+            element.addEventListener("pointermove", onInteractivePointerMove, { passive: true });
             let hasCapture = false;
             try {
                 element.setPointerCapture?.(event.pointerId);
@@ -1570,60 +1709,51 @@ export function createLiquidGlassController(
     };
 
     const onInteractivePointerMove = (event: PointerEvent) => {
-        if (!springController) return;
-        if (isPointerDragging && event.pointerId !== activeDragPointerId) return;
-        if (isPointerDragging && activeDragMode !== null) {
-            const dragMode = activeDragMode;
-            const rawDeltaX = event.clientX - dragStartClientX;
-            const rawDeltaY = event.clientY - dragStartClientY;
-            const dragDistance = Math.hypot(rawDeltaX, rawDeltaY);
-            if (!hasDraggedBeyondThreshold && dragDistance > 4) {
-                hasDraggedBeyondThreshold = true;
-                element.setAttribute("data-lg-dragging", "1");
-            }
+        if (!springController || !isPointerDragging || activeDragMode === null) return;
+        if (event.pointerId !== activeDragPointerId) return;
+        const dragMode = activeDragMode;
+        const rawDeltaX = event.clientX - dragStartClientX;
+        const rawDeltaY = event.clientY - dragStartClientY;
+        const dragDistance = Math.hypot(rawDeltaX, rawDeltaY);
+        if (!hasDraggedBeyondThreshold && dragDistance > 4) {
+            hasDraggedBeyondThreshold = true;
+            element.setAttribute("data-lg-dragging", "1");
+        }
 
-            const now = event.timeStamp || (typeof performance !== "undefined" ? performance.now() : Date.now());
-            const elapsedSec = Math.max(0.002, Math.min(0.12, (now - lastDragTimestamp) * 0.001));
-            const instVelX = Math.max(-1600, Math.min(1600, (event.clientX - lastDragClientX) / elapsedSec));
-            const instVelY = Math.max(-1600, Math.min(1600, (event.clientY - lastDragClientY) / elapsedSec));
-            const alpha = 1 - Math.exp(-elapsedSec / 0.032);
-            dragVelocityX = dragVelocityX + (instVelX - dragVelocityX) * alpha;
-            dragVelocityY = dragVelocityY + (instVelY - dragVelocityY) * alpha;
-            lastDragClientX = event.clientX;
-            lastDragClientY = event.clientY;
-            lastDragTimestamp = now;
+        const now = event.timeStamp || (typeof performance !== "undefined" ? performance.now() : Date.now());
+        const elapsedSec = Math.max(0.002, Math.min(0.12, (now - lastDragTimestamp) * 0.001));
+        const instVelX = Math.max(-1600, Math.min(1600, (event.clientX - lastDragClientX) / elapsedSec));
+        const instVelY = Math.max(-1600, Math.min(1600, (event.clientY - lastDragClientY) / elapsedSec));
+        const alpha = 1 - Math.exp(-elapsedSec / 0.032);
+        dragVelocityX = dragVelocityX + (instVelX - dragVelocityX) * alpha;
+        dragVelocityY = dragVelocityY + (instVelY - dragVelocityY) * alpha;
+        lastDragClientX = event.clientX;
+        lastDragClientY = event.clientY;
+        lastDragTimestamp = now;
 
-            if (dragMode === "free") {
-                const bounds = activeFreeDragBounds ?? (activeFreeDragBounds = resolveFreeDragBounds());
-                const targetX = applyRubberBand(dragOriginOffsetX + rawDeltaX, bounds.minX, bounds.maxX);
-                const targetY = applyRubberBand(dragOriginOffsetY + rawDeltaY, bounds.minY, bounds.maxY);
-                freeDragRestX = targetX;
-                freeDragRestY = targetY;
-                springController.setDrag(targetX, targetY, false);
-                springController.setTilt(Math.tanh(dragVelocityX / 600), -Math.tanh(dragVelocityY / 600));
-                effectiveOptions.onDragChange?.(targetX, targetY, true);
-                return;
-            }
-
-            let targetX = 0;
-            let targetY = 0;
-            if (dragDistance > 0.001) {
-                const clampedDistance = MAX_BUTTON_DRAG_PX * (dragDistance / (dragDistance + 72));
-                targetX = (rawDeltaX / dragDistance) * clampedDistance;
-                targetY = (rawDeltaY / dragDistance) * clampedDistance;
-            }
-
+        if (dragMode === "free") {
+            const bounds = activeFreeDragBounds ?? (activeFreeDragBounds = resolveFreeDragBounds());
+            const targetX = applyRubberBand(dragOriginOffsetX + rawDeltaX, bounds.minX, bounds.maxX);
+            const targetY = applyRubberBand(dragOriginOffsetY + rawDeltaY, bounds.minY, bounds.maxY);
+            freeDragRestX = targetX;
+            freeDragRestY = targetY;
             springController.setDrag(targetX, targetY, false);
-            springController.setTilt(Math.tanh(rawDeltaX / 36), -Math.tanh(rawDeltaY / 36));
+            springController.setTilt(Math.tanh(dragVelocityX / 600), -Math.tanh(dragVelocityY / 600));
             effectiveOptions.onDragChange?.(targetX, targetY, true);
             return;
         }
 
-        const rect = cachedHoverRect ?? (cachedHoverRect = element.getBoundingClientRect());
-        if (rect.width < 2 || rect.height < 2) return;
-        const horizontal = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-        const vertical = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
-        springController.setTilt(horizontal, vertical);
+        let targetX = 0;
+        let targetY = 0;
+        if (dragDistance > 0.001) {
+            const clampedDistance = MAX_BUTTON_DRAG_PX * (dragDistance / (dragDistance + 72));
+            targetX = (rawDeltaX / dragDistance) * clampedDistance;
+            targetY = (rawDeltaY / dragDistance) * clampedDistance;
+        }
+
+        springController.setDrag(targetX, targetY, false);
+        springController.setTilt(Math.tanh(rawDeltaX / 36), -Math.tanh(rawDeltaY / 36));
+        effectiveOptions.onDragChange?.(targetX, targetY, true);
     };
 
     const onDragWindowMove = (event: PointerEvent) => {
@@ -1695,14 +1825,21 @@ export function createLiquidGlassController(
     };
 
     const onInteractivePointerUp = (event: PointerEvent) => {
+        if (!isPointerPressed && !isPointerDragging) return;
         if (activeDragPointerId !== null && event.pointerId !== activeDragPointerId) {
             return;
         }
+        isPointerPressed = false;
+        const wasDragging = isPointerDragging;
         finishDragInteraction(event, false);
+        if (wasDragging) {
+            springController?.setTilt(0, 0);
+        }
         springController?.release(true);
     };
 
     const onInteractivePointerCancel = (event: Event) => {
+        if (!isPointerPressed && !isPointerDragging) return;
         if (isPointerDragging && event.type === "pointerleave") return;
         if (!isPointerDragging && event.type === "lostpointercapture") return;
         const pointerEvent = event as PointerEvent;
@@ -1714,6 +1851,7 @@ export function createLiquidGlassController(
         ) {
             return;
         }
+        isPointerPressed = false;
         finishDragInteraction(event, true);
         springController?.setTilt(0, 0);
         springController?.release(false);
@@ -1742,7 +1880,6 @@ export function createLiquidGlassController(
     const detachInteractive = () => {
         if (interactiveListenersAttached) {
             interactiveListenersAttached = false;
-            element.removeEventListener("pointerenter", invalidateHoverRect);
             element.removeEventListener("pointerdown", onInteractivePointerDown);
             element.removeEventListener("pointermove", onInteractivePointerMove);
             element.removeEventListener("pointerup", onInteractivePointerUp);
@@ -1763,12 +1900,12 @@ export function createLiquidGlassController(
         }
         springController?.destroy();
         springController = null;
+        isPointerPressed = false;
         isPointerDragging = false;
         activeDragMode = null;
         lastConfiguredDragMode = null;
         freeDragRestX = 0;
         freeDragRestY = 0;
-        cachedHoverRect = null;
         activeDragPointerId = null;
         hasDraggedBeyondThreshold = false;
         lastSpringDragX = 0;
@@ -1950,11 +2087,46 @@ export function createLiquidGlassController(
                     lastSpringDragX = frame.dragX;
                     lastSpringDragY = frame.dragY;
                     dragMotionSpeed = Math.hypot(frame.velocityX, frame.velocityY);
-                    // Keep the drawing buffer stable through spring reversals and settling.
                     const enteredDragResolution = !useDragResolution && dragMotionSpeed > 0.3;
                     useDragResolution ||= enteredDragResolution;
                     if (dragMoved) {
-                        syncCoalescenceState(dragMotionSpeed, true);
+                        let movedBounds = cachedDragBaseBounds
+                            ? {
+                                  left: cachedDragBaseBounds.baseLeft + frame.dragX,
+                                  top: cachedDragBaseBounds.baseTop + frame.dragY,
+                                  width: cachedDragBaseBounds.width,
+                                  height: cachedDragBaseBounds.height,
+                                  radius: cachedDragBaseBounds.radius,
+                                  bezel: cachedDragBaseBounds.bezel,
+                              }
+                            : null;
+                        if (!movedBounds && (effectiveOptions.coalesce !== false || activeEngine === "webgl")) {
+                            const measured = readCoalescenceBounds();
+                            if (measured) {
+                                cachedDragBaseBounds = {
+                                    baseLeft: measured.left - frame.dragX,
+                                    baseTop: measured.top - frame.dragY,
+                                    width: measured.width,
+                                    height: measured.height,
+                                    radius: measured.radius,
+                                    bezel: measured.bezel,
+                                };
+                                movedBounds = measured;
+                            }
+                        }
+                        if (movedBounds && effectiveOptions.coalesce !== false) {
+                            syncCoalescenceGeometry(
+                                element,
+                                movedBounds.left,
+                                movedBounds.top,
+                                movedBounds.width,
+                                movedBounds.height,
+                                movedBounds.radius,
+                                movedBounds.bezel,
+                                dragMotionSpeed,
+                                true,
+                            );
+                        }
                     }
                     if (
                         activeEngine === "webgl" &&
@@ -1964,7 +2136,57 @@ export function createLiquidGlassController(
                             Math.abs(lightTiltHorizontal - prevTiltH) > 0.004 ||
                             Math.abs(lightTiltVertical - prevTiltV) > 0.004)
                     ) {
-                        scheduleWebglRender();
+                        if (dragMoved && cachedDragBaseBounds && webglRenderer && !webglContextLost && isViewportVisible) {
+                            const movedBounds = {
+                                left: cachedDragBaseBounds.baseLeft + frame.dragX,
+                                top: cachedDragBaseBounds.baseTop + frame.dragY,
+                                width: cachedDragBaseBounds.width,
+                                height: cachedDragBaseBounds.height,
+                                radius: cachedDragBaseBounds.radius,
+                                bezel: cachedDragBaseBounds.bezel,
+                            };
+                            const activeSceneCanvas = externalSceneCanvas ?? capturedSceneCanvas;
+                            const hasSceneTex =
+                                !!activeSceneCanvas && activeSceneCanvas.width > 0 && activeSceneCanvas.height > 0;
+                            const sceneRect = hasSceneTex
+                                ? (() => {
+                                      const source = sceneEl ?? options.sceneElement;
+                                      if (!source) {
+                                          const slot = sceneRectSlots[nextFrameSlot]!;
+                                          slot.relX = 0;
+                                          slot.relY = 0;
+                                          slot.relW = 1;
+                                          slot.relH = 1;
+                                          return slot;
+                                      }
+                                      if (!source.isConnected) return undefined;
+                                      const srcRect =
+                                          cachedDragSceneRect ??
+                                          viewportSourceRects.get(source) ??
+                                          (cachedDragSceneRect = source.getBoundingClientRect());
+                                      if (srcRect.width < 2 || srcRect.height < 2) return undefined;
+                                      const slot = sceneRectSlots[nextFrameSlot]!;
+                                      slot.relX = (movedBounds.left - srcRect.left) / srcRect.width;
+                                      slot.relY = (movedBounds.top - srcRect.top) / srcRect.height;
+                                      slot.relW = movedBounds.width / srcRect.width;
+                                      slot.relH = movedBounds.height / srcRect.height;
+                                      return slot;
+                                  })()
+                                : undefined;
+                            preparedSnapshotSlot.bounds.left = movedBounds.left;
+                            preparedSnapshotSlot.bounds.top = movedBounds.top;
+                            preparedSnapshotSlot.bounds.width = movedBounds.width;
+                            preparedSnapshotSlot.bounds.height = movedBounds.height;
+                            preparedSnapshotSlot.bounds.radius = movedBounds.radius;
+                            preparedSnapshotSlot.bounds.bezel = movedBounds.bezel;
+                            preparedSnapshotSlot.activeSceneCanvas = activeSceneCanvas;
+                            preparedSnapshotSlot.sceneRect = sceneRect;
+                            hasPreparedViewportSnapshot = true;
+                            queuedViewportSubscribers.delete(viewportSubscriber);
+                            commitViewportFrame();
+                        } else {
+                            scheduleWebglRender();
+                        }
                     }
                 },
                 () => {
@@ -1981,6 +2203,8 @@ export function createLiquidGlassController(
                     syncEffectiveLightTilt();
                     dragMotionSpeed = 0;
                     useDragResolution = false;
+                    cachedDragBaseBounds = null;
+                    cachedDragSceneRect = null;
                     lastSpringDragX = freeDragRestX;
                     lastSpringDragY = freeDragRestY;
                     clearSpringCssVars(true);
@@ -2007,9 +2231,7 @@ export function createLiquidGlassController(
 
         if (!interactiveListenersAttached) {
             interactiveListenersAttached = true;
-            element.addEventListener("pointerenter", invalidateHoverRect, { passive: true });
             element.addEventListener("pointerdown", onInteractivePointerDown, { passive: true });
-            element.addEventListener("pointermove", onInteractivePointerMove, { passive: true });
             element.addEventListener("pointerup", onInteractivePointerUp, { passive: true });
             element.addEventListener("pointercancel", onInteractivePointerCancel, { passive: true });
             element.addEventListener("pointerleave", onInteractivePointerCancel, { passive: true });
@@ -2051,8 +2273,10 @@ export function createLiquidGlassController(
     const applyEngine = () => {
         if (destroyed) return;
         activeFreeDragBounds = null;
+        cachedDragBaseBounds = null;
+        cachedDragSceneRect = null;
         effectiveOptions = resolvePresetOptions(options);
-        config = resolveGlassConfig(options);
+        config = resolveGlassConfigFromEffective(effectiveOptions);
         webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
         syncPillAttribute();
         syncInteractive();
@@ -2086,10 +2310,32 @@ export function createLiquidGlassController(
         }
     };
 
+    const syncElementResizeObserver = () => {
+        const needsResizeObserver =
+            effectiveOptions.coalesce !== false || (activeEngine === "webgl" && !webglContextLost);
+        if (!needsResizeObserver) {
+            unobserveSharedElementResize?.();
+            unobserveSharedElementResize = null;
+            return;
+        }
+        if (unobserveSharedElementResize) return;
+        unobserveSharedElementResize = observeSharedElementResize(element, () => {
+            cachedRadiusStr = null;
+            cachedDragBaseBounds = null;
+            cachedDragSceneRect = null;
+            if (activeEngine === "webgl" && !webglContextLost) {
+                scheduleWebglRender();
+                return;
+            }
+            if (effectiveOptions.coalesce !== false) {
+                syncCoalescenceState(0, true);
+                applyCoalescenceVisuals();
+            }
+        });
+    };
+
     const syncCoalescenceRegistration = () => {
         if (effectiveOptions.coalesce === false) {
-            unobserveCoalescenceResize?.();
-            unobserveCoalescenceResize = null;
             unregisterCoalescence?.();
             unregisterCoalescence = null;
             lastCoalescingState = false;
@@ -2098,27 +2344,24 @@ export function createLiquidGlassController(
             element.removeAttribute("data-lg-coalescing");
             element.style.removeProperty("--lg-bleed");
             element.style.removeProperty("--lg-interference");
+            syncElementResizeObserver();
             return;
         }
-        if (unregisterCoalescence) return;
-        unregisterCoalescence = registerCoalescenceParticipant({
-            element,
-            readBounds: readCoalescenceBounds,
-            notifyPeerUpdate: () => {
-                if (destroyed) return;
-                if (activeEngine === "webgl") {
-                    scheduleWebglRender();
-                } else {
-                    applyCoalescenceVisuals();
-                }
-            },
-        });
-        unobserveCoalescenceResize = observeSharedElementResize(element, () => {
-            if (activeEngine === "webgl" && !webglContextLost) return;
-            cachedRadiusStr = null;
-            syncCoalescenceState(0, true);
-            applyCoalescenceVisuals();
-        });
+        if (!unregisterCoalescence) {
+            unregisterCoalescence = registerCoalescenceParticipant({
+                element,
+                readBounds: readCoalescenceBounds,
+                notifyPeerUpdate: () => {
+                    if (destroyed) return;
+                    if (activeEngine === "webgl") {
+                        scheduleWebglRender();
+                    } else {
+                        applyCoalescenceVisuals();
+                    }
+                },
+            });
+        }
+        syncElementResizeObserver();
     };
 
     if (typeof window !== "undefined" && !listenersAttached) {
@@ -2145,7 +2388,47 @@ export function createLiquidGlassController(
             return activeEngine;
         },
         update(newOptions) {
-            if (destroyed || Object.keys(newOptions).length === 0) return;
+            if (destroyed) return;
+            const changedKeys = Object.keys(newOptions);
+            if (changedKeys.length === 0) return;
+            let uniformOnlyPatch = hasInitializedEngine && activeEngine === "webgl";
+            if (uniformOnlyPatch) {
+                for (let index = 0; index < changedKeys.length; index += 1) {
+                    if (!UNIFORM_ONLY_OPTION_KEYS.has(changedKeys[index]!)) {
+                        uniformOnlyPatch = false;
+                        break;
+                    }
+                }
+            }
+            if (uniformOnlyPatch) {
+                options = { ...options, ...newOptions };
+                effectiveOptions = resolvePresetOptions(options);
+                config = resolveGlassConfigFromEffective(effectiveOptions);
+                webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
+                if ("highlight" in newOptions) {
+                    const nextRimOpacity =
+                        effectiveOptions.highlight !== undefined
+                            ? String(Math.min(1, Math.max(0, effectiveOptions.highlight)))
+                            : null;
+                    if (lastRimOpacityCss !== nextRimOpacity) {
+                        lastRimOpacityCss = nextRimOpacity;
+                        if (nextRimOpacity === null) {
+                            element.style.removeProperty("--lg-rim-opacity");
+                        } else {
+                            element.style.setProperty("--lg-rim-opacity", nextRimOpacity);
+                        }
+                    }
+                }
+                if ("lightTilt" in newOptions) {
+                    const staticTilt = extractStaticLightTilt(effectiveOptions.lightTilt);
+                    baseLightTiltHorizontal = staticTilt.horizontal;
+                    baseLightTiltVertical = staticTilt.vertical;
+                    syncEffectiveLightTilt();
+                    syncAmbientLightTiltSubscription();
+                }
+                scheduleWebglRender();
+                return;
+            }
             const prevPixelRatio = effectiveOptions.pixelRatio;
             const prevRadius = config.radius;
             const prevPill = config.pill;
@@ -2344,8 +2627,8 @@ export function createLiquidGlassController(
             }
             detachInteractive();
             clearLightTiltCssVars();
-            unobserveCoalescenceResize?.();
-            unobserveCoalescenceResize = null;
+            unobserveSharedElementResize?.();
+            unobserveSharedElementResize = null;
             unregisterCoalescence?.();
             unregisterCoalescence = null;
             teardownWebgl();

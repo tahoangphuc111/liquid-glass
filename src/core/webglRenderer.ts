@@ -12,10 +12,22 @@ import {
     resolveSharpnessPixelRatio,
     resolveSurfaceId,
 } from "./config.js";
-import { buildOpticalLut, OPTICAL_LUT_SIZE, resolveGlassMedium, type GlassMediumCoefficients } from "./optics.js";
-import { getOpticalLutPeak, getRefractionDirectionId, getRefractionSpan, resolveRefractionBezel, resolveRefractionEdgeFade, resolveRefractionTravel } from "./refractionBounds.js";
-import { buildWebgl2Sources, canAllocateOpticalTransfer, OpticalTransferCache } from "./opticalTransfer.js";
+import {
+    buildSeparableGaussianKernel,
+    buildWebglOpticalLut,
+    OPTICAL_LUT_SIZE,
+    resolveGlassMedium,
+    resolveSvgPeakDisplacement,
+    resolveWebglBlurSamplingParams,
+    WEBGL_OPTICAL_LUT_HEIGHT_SCALE,
+    WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE,
+    type GlassMediumCoefficients,
+    type WebglBlurSamplingParams,
+} from "./optics.js";
+import { getRefractionDirectionId, getRefractionSpan, resolveRefractionBezel, resolveRefractionEdgeFade, resolveRefractionTravel } from "./refractionBounds.js";
+import { buildWebgl2Sources, canAllocateOpticalTransfer, OpticalTransferCache, resolveTransferLayout, type SharedGlProgramState, type TransferLayout } from "./opticalTransfer.js";
 import { parseCssColorToRgb } from "./cssColor.js";
+import { qualityTier } from "./telemetry.js";
 
 export { parseCssColorToRgb };
 
@@ -34,6 +46,8 @@ export interface GlassFrameParams {
     scaleRatio: number;
     ior: number;
     blur: number;
+    hollow?: boolean;
+    hollowBlur?: number;
     sharpness?: number;
     saturation?: number;
     surface: GlassSurface;
@@ -62,28 +76,18 @@ const VERTEX_SHADER_SOURCE = `
 attribute vec2 aPosition;
 varying vec2 vUv;
 uniform vec4 uCoalesceBleed;
-#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
+#if !defined(LG_TRANSFER_BUILD) && !defined(LG_SAMPLE_NO_SCENE)
 varying vec2 vSceneUv;
-varying vec2 vUv1P;
-varying vec2 vUv1M;
-varying vec2 vUv2P;
-varying vec2 vUv2M;
 uniform vec4 uSceneRect;
-uniform vec2 uBlurOffset1;
-uniform vec2 uBlurOffset2;
 #endif
 void main() {
     vec2 canvasUv = aPosition * 0.5 + 0.5;
     vUv = canvasUv * (1.0 + uCoalesceBleed.xy) + uCoalesceBleed.zw;
-#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
+#if !defined(LG_TRANSFER_BUILD) && !defined(LG_SAMPLE_NO_SCENE)
     vSceneUv = vec2(
         uSceneRect.x + vUv.x * uSceneRect.z,
         1.0 - (uSceneRect.y + (1.0 - vUv.y) * uSceneRect.w)
     );
-    vUv1P = vSceneUv + uBlurOffset1;
-    vUv1M = vSceneUv - uBlurOffset1;
-    vUv2P = vSceneUv + uBlurOffset2;
-    vUv2M = vSceneUv - uBlurOffset2;
 #endif
     gl_Position = vec4(aPosition, 0.0, 1.0);
 }
@@ -92,12 +96,12 @@ void main() {
 const FRAGMENT_SHADER_SOURCE = `precision highp float;
 
 varying vec2 vUv;
-#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
+#if !defined(LG_TRANSFER_BUILD) && !defined(LG_SAMPLE_NO_SCENE)
 varying vec2 vSceneUv;
-varying vec2 vUv1P;
-varying vec2 vUv1M;
-varying vec2 vUv2P;
-varying vec2 vUv2M;
+#endif
+#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || defined(LG_SAMPLE_HOLLOW) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
+uniform vec2 uBlurOffset1;
+uniform vec2 uBlurOffset2;
 #endif
 
 uniform vec2 uSize;
@@ -110,6 +114,8 @@ uniform float uSaturation;
 uniform float uSharpness;
 uniform vec4 uHighlight;
 uniform vec4 uSceneRect;
+uniform vec2 uUvPerCssPx;
+uniform vec2 uBezelBlurUv;
 uniform sampler2D uSceneTex;
 uniform float uHasSceneTex;
 uniform float uDpr;
@@ -117,15 +123,22 @@ uniform vec2 uPixelSize;
 uniform sampler2D uOpticalLut;
 uniform vec2 uLutScale;
 uniform float uInteriorMargin;
+uniform float uHollow;
+uniform float uInteriorBlurScale;
 uniform float uDirectBlurClamp;
 uniform sampler2D uInteriorTex;
 uniform float uUseInteriorTex;
 uniform vec2 uLightTilt;
+uniform vec4 uHalfPrimary;
+uniform vec4 uHalfSecondary;
 uniform float uSquircle;
 uniform float uPeerCount;
 uniform vec4 uPeerBounds[4];
 uniform vec4 uPeerProps[4];
 
+#if defined(LG_TRANSFER_BUILD) || defined(LG_TRANSFER_SAMPLE)
+uniform vec4 uTransferLayout;
+#endif
 #ifdef LG_TRANSFER_BUILD
 layout(location = 0) out vec4 transferGeometry;
 layout(location = 1) out vec4 transferLighting;
@@ -139,6 +152,8 @@ const vec3 HALF_PRIMARY = vec3(-0.199003, 0.479950, 0.854427);
 const vec3 HALF_SECONDARY = vec3(0.214176, -0.464049, 0.859528);
 
 const vec2 DECODE_LUT16 = vec2(65280.0 / 32767.0, 255.0 / 32767.0);
+const float WEBGL_LUT_UNIT_TAN_SCALE = ${WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE.toFixed(1)};
+const float WEBGL_LUT_HEIGHT_SCALE = ${WEBGL_OPTICAL_LUT_HEIGHT_SCALE.toFixed(1)};
 
 vec3 evalSquircleGeom(vec2 qPlus, float radius) {
     bool xMajor = qPlus.x >= qPlus.y;
@@ -170,12 +185,9 @@ float evalSquircleSd(vec2 qPlus, float radius) {
 }
 
 float edgeCoverage(float sd, vec2 gradient) {
-    // Project the pixel box onto the local gradient of the signed distance.
     vec2 projected = abs(gradient) * uPixelSize;
     float rawMajor = max(max(projected.x, projected.y), 1e-5);
     float rawMinor = min(projected.x, projected.y);
-    // Widen the AA filter footprint on curved arcs (circles, pills, rounded corners)
-    // so shallow curves do not show 1px box-filter stair-stepping.
     float curveBlend = smoothstep(0.0, 0.35, rawMinor / rawMajor);
     float filterScale = mix(1.0, 1.48, curveBlend);
     float major = rawMajor * filterScale;
@@ -186,7 +198,6 @@ float edgeCoverage(float sd, vec2 gradient) {
     if (absSd <= plateau) {
         coverage = 0.5 - sd / major;
     } else {
-        // Beyond the central strip, the area on the smaller side is a triangle.
         float tail = max(0.0, (major + minor) * 0.5 - absSd);
         float triangleArea = tail * tail / (2.0 * major * max(minor, 1e-5));
         coverage = sd > 0.0 ? triangleArea : 1.0 - triangleArea;
@@ -196,15 +207,34 @@ float edgeCoverage(float sd, vec2 gradient) {
     return mix(clampedCov, softCov, 0.35 * curveBlend);
 }
 
-vec2 sampleOpticalLut16(float depthT) {
-    float fIdx = clamp(depthT, 0.0, 1.0) * uLutScale.x;
-    float i0 = floor(fIdx);
-    float frac = fIdx - i0;
-    float u0 = (i0 + 0.5) * uLutScale.y;
-    vec4 t0 = texture2D(uOpticalLut, vec2(u0, 0.5));
-    vec4 t1 = texture2D(uOpticalLut, vec2(u0 + uLutScale.y, 0.5));
+vec2 sampleOpticalLut16Row(float u0, float frac, float rowV) {
+    vec4 t0 = texture2D(uOpticalLut, vec2(u0, rowV));
+    vec4 t1 = texture2D(uOpticalLut, vec2(u0 + uLutScale.y, rowV));
     vec4 t = mix(t0, t1, frac);
     return vec2(dot(t.rg, DECODE_LUT16), dot(t.ba, DECODE_LUT16)) - 1.0;
+}
+
+vec2 sampleOpticalLut16(float depthT) {
+    float fIdx = sqrt(clamp(depthT, 0.0, 1.0)) * uLutScale.x;
+    float i0 = min(floor(fIdx), uLutScale.x - 1.0);
+    float frac = fIdx - i0;
+    float u0 = (i0 + 0.5) * uLutScale.y;
+    return sampleOpticalLut16Row(u0, frac, 0.25);
+}
+
+vec4 evalSvgSurfaceDisplacementTerms(float depthInBezel) {
+    float fIdx = sqrt(clamp(depthInBezel, 0.0, 1.0)) * uLutScale.x;
+    float i0 = min(floor(fIdx), uLutScale.x - 1.0);
+    float frac = fIdx - i0;
+    float u0 = (i0 + 0.5) * uLutScale.y;
+    vec2 row0 = sampleOpticalLut16Row(u0, frac, 0.25);
+    vec2 row1 = sampleOpticalLut16Row(u0, frac, 0.75);
+    return vec4(
+        row0.y * WEBGL_LUT_UNIT_TAN_SCALE,
+        row1.x * WEBGL_LUT_HEIGHT_SCALE,
+        row0.x,
+        row1.y
+    );
 }
 
 vec2 sminPoly(float aDist, float bDist, float kSmooth) {
@@ -220,10 +250,19 @@ float evalAmbientSheen(vec2 uv) {
     float smoothDeltaX = sqrt((uv.x - shiftedCenter.x) * (uv.x - shiftedCenter.x) + 0.015);
     float archTerm = clamp(uv.y * 0.90 + 0.08 + shiftedCenter.y - smoothDeltaX * 0.36, 0.0, 1.0);
     float archTermSq = archTerm * archTerm;
-    float topArchSheen = archTermSq * archTerm * (0.82 + 0.18 * archTerm) * 0.068;
+    float topArchSheen = archTermSq * archTerm * (0.82 + 0.18 * archTerm) * 0.19;
+    float topBandT = clamp(1.0 - ((1.0 - uv.y + shiftedCenter.y * 0.45) * 3.125), 0.0, 1.0);
+    float topStudioBand = topBandT > 0.0 ? pow(topBandT, 1.65) * 0.13 : 0.0;
+    float topCatchT = clamp(1.0 - ((1.0 - uv.y + shiftedCenter.y * 0.35) * 9.090909), 0.0, 1.0);
+    float topInsetCatchlight = topCatchT > 0.0 ? pow(topCatchT, 2.4) * 0.06 : 0.0;
     float bounceTerm = clamp((0.45 - uv.y - shiftedCenter.y * 0.5) * 2.222222, 0.0, 1.0);
-    float bottomBounce = bounceTerm * bounceTerm * (0.83 + 0.17 * bounceTerm) * 0.030;
-    return topArchSheen + bottomBounce;
+    float bottomBounce = bounceTerm * bounceTerm * (0.83 + 0.17 * bounceTerm) * 0.105;
+    return topArchSheen + topStudioBand + topInsetCatchlight + bottomBounce;
+}
+
+float evalStudioShade(vec2 uv) {
+    float tiltedY = clamp(uv.y + (uv.x - 0.5) * uLightTilt.x * 0.22 + uLightTilt.y * 0.08, 0.0, 1.0);
+    return 0.025 * smoothstep(0.58, 0.24, tiltedY) * smoothstep(0.02, 0.24, tiltedY);
 }
 
 float compressHighlight(float rawHighlight) {
@@ -234,42 +273,127 @@ float compressHighlight(float rawHighlight) {
 #ifndef LG_TRANSFER_BUILD
 vec4 sampleSceneTex(vec2 uv) {
 #ifdef LG_WEBGL2
-    vec2 gradX = vec2((uSceneRect.z / max(1.0, uSize.x)) * uPixelSize.x, 0.0);
-    vec2 gradY = vec2(0.0, (uSceneRect.w / max(1.0, uSize.y)) * uPixelSize.y);
+    vec2 gradX = vec2(uUvPerCssPx.x * uPixelSize.x, 0.0);
+    vec2 gradY = vec2(0.0, uUvPerCssPx.y * uPixelSize.y);
     return textureGrad(uSceneTex, uv, gradX, gradY);
 #else
     return texture2D(uSceneTex, uv);
 #endif
 }
-#endif
 
-#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
-vec3 sampleInteriorBlur5Tap(bool clampUv) {
+vec4 sampleSceneTexFootprint(vec2 uv, vec2 footprintUv) {
+#ifdef LG_WEBGL2
+    vec2 baseGrad = uUvPerCssPx * uPixelSize;
+    vec2 grad = max(baseGrad, footprintUv);
+    return textureGrad(uSceneTex, uv, vec2(grad.x, 0.0), vec2(0.0, grad.y));
+#else
+    return texture2D(uSceneTex, uv);
+#endif
+}
+
+vec3 sampleGaussian13Tap(vec2 baseUv, vec2 basis1, vec2 basis2, vec2 mipFootprint, bool clampUv) {
+    vec2 ring1A = basis1 * 1.22474487;
+    vec2 ring1B = basis2 * 1.22474487;
+    vec2 diagPlus = (basis1 + basis2) * 1.73205081;
+    vec2 diagMinus = (basis1 - basis2) * 1.73205081;
+    vec2 ring3A = basis1 * 3.0;
+    vec2 ring3B = basis2 * 3.0;
+    vec2 centerUv = clampUv ? clamp(baseUv, 0.002, 0.998) : baseUv;
+    vec3 center = sampleSceneTexFootprint(centerUv, mipFootprint * 0.42).rgb;
+    vec2 ring1P = baseUv + ring1A;
+    vec2 ring1M = baseUv - ring1A;
+    vec2 ring1VP = baseUv + ring1B;
+    vec2 ring1VM = baseUv - ring1B;
+    vec2 diagP1 = baseUv + diagPlus;
+    vec2 diagM1 = baseUv - diagPlus;
+    vec2 diagP2 = baseUv + diagMinus;
+    vec2 diagM2 = baseUv - diagMinus;
+    vec2 outerP1 = baseUv + ring3A;
+    vec2 outerM1 = baseUv - ring3A;
+    vec2 outerP2 = baseUv + ring3B;
+    vec2 outerM2 = baseUv - ring3B;
     if (clampUv) {
-        vec3 centerG = sampleSceneTex(clamp(vSceneUv, 0.002, 0.998)).rgb;
-        vec3 outerSum =
-            sampleSceneTex(clamp(vUv1P, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(vUv1M, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(vUv2P, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(vUv2M, 0.002, 0.998)).rgb;
-        return centerG * 0.24 + outerSum * 0.19;
+        ring1P = clamp(ring1P, 0.002, 0.998);
+        ring1M = clamp(ring1M, 0.002, 0.998);
+        ring1VP = clamp(ring1VP, 0.002, 0.998);
+        ring1VM = clamp(ring1VM, 0.002, 0.998);
+        diagP1 = clamp(diagP1, 0.002, 0.998);
+        diagM1 = clamp(diagM1, 0.002, 0.998);
+        diagP2 = clamp(diagP2, 0.002, 0.998);
+        diagM2 = clamp(diagM2, 0.002, 0.998);
+        outerP1 = clamp(outerP1, 0.002, 0.998);
+        outerM1 = clamp(outerM1, 0.002, 0.998);
+        outerP2 = clamp(outerP2, 0.002, 0.998);
+        outerM2 = clamp(outerM2, 0.002, 0.998);
     }
-    vec3 centerG = sampleSceneTex(vSceneUv).rgb;
-    vec3 outerSum =
-        sampleSceneTex(vUv1P).rgb +
-        sampleSceneTex(vUv1M).rgb +
-        sampleSceneTex(vUv2P).rgb +
-        sampleSceneTex(vUv2M).rgb;
-    return centerG * 0.24 + outerSum * 0.19;
+    vec3 ring1Sum =
+        sampleSceneTexFootprint(ring1P, mipFootprint).rgb +
+        sampleSceneTexFootprint(ring1M, mipFootprint).rgb +
+        sampleSceneTexFootprint(ring1VP, mipFootprint).rgb +
+        sampleSceneTexFootprint(ring1VM, mipFootprint).rgb;
+    vec3 ring2Sum =
+        sampleSceneTexFootprint(diagP1, mipFootprint * 1.15).rgb +
+        sampleSceneTexFootprint(diagM1, mipFootprint * 1.15).rgb +
+        sampleSceneTexFootprint(diagP2, mipFootprint * 1.15).rgb +
+        sampleSceneTexFootprint(diagM2, mipFootprint * 1.15).rgb;
+    vec3 ring3Sum =
+        sampleSceneTexFootprint(outerP1, mipFootprint * 1.35).rgb +
+        sampleSceneTexFootprint(outerM1, mipFootprint * 1.35).rgb +
+        sampleSceneTexFootprint(outerP2, mipFootprint * 1.35).rgb +
+        sampleSceneTexFootprint(outerM2, mipFootprint * 1.35).rgb;
+    return center * 0.14814815 + ring1Sum * 0.17777778 + ring2Sum * 0.02777778 + ring3Sum * 0.00740741;
 }
 #endif
 
-#if defined(LG_SPECIALIZED) && defined(LG_SAMPLE_BLUR) && !defined(LG_TRANSFER_BUILD)
+#if defined(LG_SAMPLE_BLUR) || defined(LG_INTERIOR_PASS) || defined(LG_SAMPLE_HOLLOW) || (!defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE))
+vec3 sampleInteriorBlur5Tap(bool clampUv) {
+    vec2 step1 = uBlurOffset1 * 1.73205081;
+    vec2 step2 = uBlurOffset2 * 1.73205081;
+    vec2 blurFootprint = max(abs(uBlurOffset1), abs(uBlurOffset2)) * 0.58;
+    vec2 tap1P = vSceneUv + step1;
+    vec2 tap1M = vSceneUv - step1;
+    vec2 tap2P = vSceneUv + step2;
+    vec2 tap2M = vSceneUv - step2;
+    if (clampUv) {
+        vec3 centerG = sampleSceneTexFootprint(clamp(vSceneUv, 0.002, 0.998), blurFootprint * 0.38).rgb;
+        vec3 outerSum =
+            sampleSceneTexFootprint(clamp(tap1P, 0.002, 0.998), blurFootprint).rgb +
+            sampleSceneTexFootprint(clamp(tap1M, 0.002, 0.998), blurFootprint).rgb +
+            sampleSceneTexFootprint(clamp(tap2P, 0.002, 0.998), blurFootprint).rgb +
+            sampleSceneTexFootprint(clamp(tap2M, 0.002, 0.998), blurFootprint).rgb;
+        return centerG * 0.33333333 + outerSum * 0.16666667;
+    }
+    vec3 centerG = sampleSceneTexFootprint(vSceneUv, blurFootprint * 0.38).rgb;
+    vec3 outerSum =
+        sampleSceneTexFootprint(tap1P, blurFootprint).rgb +
+        sampleSceneTexFootprint(tap1M, blurFootprint).rgb +
+        sampleSceneTexFootprint(tap2P, blurFootprint).rgb +
+        sampleSceneTexFootprint(tap2M, blurFootprint).rgb;
+    return centerG * 0.33333333 + outerSum * 0.16666667;
+}
+
+vec3 sampleInteriorBlurScaled(float blurScale, bool clampUv) {
+    vec2 basis1 = uBlurOffset1 * blurScale;
+    vec2 basis2 = uBlurOffset2 * blurScale;
+    if (dot(basis1, basis1) + dot(basis2, basis2) <= 1e-12) {
+        return sampleSceneTex(clampUv ? clamp(vSceneUv, 0.002, 0.998) : vSceneUv).rgb;
+    }
+    vec2 sigmaUv = sqrt(basis1 * basis1 + basis2 * basis2);
+    vec2 sigmaCss = sigmaUv / max(uUvPerCssPx, vec2(1e-6));
+    if (max(sigmaCss.x, sigmaCss.y) <= 0.85 && abs(blurScale - 1.0) < 0.01) {
+        return sampleInteriorBlur5Tap(clampUv);
+    }
+    vec2 blurFootprint = max(abs(basis1), abs(basis2)) * 0.58;
+    return sampleGaussian13Tap(vSceneUv, basis1, basis2, blurFootprint, clampUv);
+}
+#endif
+
+#if defined(LG_SPECIALIZED) && (defined(LG_SAMPLE_BLUR) || defined(LG_SAMPLE_HOLLOW)) && !defined(LG_TRANSFER_BUILD)
 vec3 sampleInteriorBlur() {
-#ifdef LG_SAMPLE_CLAMP
-    return sampleInteriorBlur5Tap(true);
+#if defined(LG_NO_INTERIOR_FASTPATH)
+    return sampleInteriorBlurScaled(uInteriorBlurScale, true);
 #else
-    return sampleInteriorBlur5Tap(false);
+    return sampleInteriorBlurScaled(uInteriorBlurScale, uDirectBlurClamp > 0.5);
 #endif
 }
 #endif
@@ -305,6 +429,39 @@ vec3 sampleSpectralCenter(
     return mix(centerG, mix(dualDispersed, quadDispersed, quadBlend), chromaMix);
 }
 
+vec3 sampleBlurredCauchySpectrum(
+    vec2 rayUv,
+    vec2 chromaR,
+    vec2 chromaB,
+    vec2 tap1,
+    vec2 tap2,
+    vec3 baseColor,
+    float dispersionPxSq
+) {
+    vec2 uvY = clamp(rayUv - chromaR * 0.35, 0.002, 0.998);
+    vec2 uvC = clamp(rayUv + chromaB * 0.44, 0.002, 0.998);
+#ifdef LG_WEBGL2
+    vec2 baseGradX = vec2((uSceneRect.z / max(1.0, uSize.x)) * uPixelSize.x, 0.0);
+    vec2 baseGradY = vec2(0.0, (uSceneRect.w / max(1.0, uSize.y)) * uPixelSize.y);
+    float spanX = max(abs(tap1.x), abs(tap2.x));
+    float spanY = max(abs(tap1.y), abs(tap2.y));
+    vec2 specGradX = vec2(max(spanX * 1.45, baseGradX.x), 0.0);
+    vec2 specGradY = vec2(0.0, max(spanY * 1.45, baseGradY.y));
+    vec2 sampleY = textureGrad(uSceneTex, uvY, specGradX, specGradY).rg;
+    vec2 sampleC = textureGrad(uSceneTex, uvC, specGradX, specGradY).gb;
+#else
+    vec2 sampleY = sampleSceneTex(uvY).rg;
+    vec2 sampleC = sampleSceneTex(uvC).gb;
+#endif
+    vec3 quadDispersed = vec3(
+        baseColor.r * 0.62 + sampleY.x * 0.38,
+        sampleY.y * 0.22 + baseColor.g * 0.56 + sampleC.x * 0.22,
+        sampleC.y * 0.38 + baseColor.b * 0.62
+    );
+    float quadBlend = smoothstep(2.25, 6.25, dispersionPxSq);
+    return mix(baseColor, quadDispersed, quadBlend);
+}
+
 vec2 sampleSpectralBlur5Tap(
     vec2 rayUv,
     vec2 chromaR,
@@ -328,16 +485,21 @@ vec2 sampleSpectralBlur5Tap(
         float blueBlur = textureGrad(uSceneTex, clamp(uvB, 0.002, 0.998), blurGradX, blurGradY).b;
         return vec2(redBlur, blueBlur);
     }
-    vec2 dipoleStep = (tap1 + tap2) * 0.36;
-    vec2 dipoleGradX = vec2(max(spanX * 1.05, baseGradX.x), 0.0);
-    vec2 dipoleGradY = vec2(0.0, max(spanY * 1.05, baseGradY.y));
-    float redBlur = 0.5 * (
-        textureGrad(uSceneTex, clamp(uvR + dipoleStep, 0.002, 0.998), dipoleGradX, dipoleGradY).r +
-        textureGrad(uSceneTex, clamp(uvR - dipoleStep, 0.002, 0.998), dipoleGradX, dipoleGradY).r
+    vec2 dipoleStepA = tap1 * 0.72;
+    vec2 dipoleStepB = tap2 * 0.72;
+    vec2 dipoleGradX = vec2(max(spanX * 0.95, baseGradX.x), 0.0);
+    vec2 dipoleGradY = vec2(0.0, max(spanY * 0.95, baseGradY.y));
+    float redBlur = 0.25 * (
+        textureGrad(uSceneTex, clamp(uvR + dipoleStepA, 0.002, 0.998), dipoleGradX, dipoleGradY).r +
+        textureGrad(uSceneTex, clamp(uvR - dipoleStepA, 0.002, 0.998), dipoleGradX, dipoleGradY).r +
+        textureGrad(uSceneTex, clamp(uvR + dipoleStepB, 0.002, 0.998), dipoleGradX, dipoleGradY).r +
+        textureGrad(uSceneTex, clamp(uvR - dipoleStepB, 0.002, 0.998), dipoleGradX, dipoleGradY).r
     );
-    float blueBlur = 0.5 * (
-        textureGrad(uSceneTex, clamp(uvB + dipoleStep, 0.002, 0.998), dipoleGradX, dipoleGradY).b +
-        textureGrad(uSceneTex, clamp(uvB - dipoleStep, 0.002, 0.998), dipoleGradX, dipoleGradY).b
+    float blueBlur = 0.25 * (
+        textureGrad(uSceneTex, clamp(uvB + dipoleStepA, 0.002, 0.998), dipoleGradX, dipoleGradY).b +
+        textureGrad(uSceneTex, clamp(uvB - dipoleStepA, 0.002, 0.998), dipoleGradX, dipoleGradY).b +
+        textureGrad(uSceneTex, clamp(uvB + dipoleStepB, 0.002, 0.998), dipoleGradX, dipoleGradY).b +
+        textureGrad(uSceneTex, clamp(uvB - dipoleStepB, 0.002, 0.998), dipoleGradX, dipoleGradY).b
     );
     return vec2(redBlur, blueBlur);
 #else
@@ -388,7 +550,6 @@ vec3 sampleBorderScene(
     float sharpness
 ) {
     vec2 uvG = clamp(rayUv, 0.002, 0.998);
-    vec3 centerG = sampleSceneTex(uvG).rgb;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
     vec2 chromaR = vec2(0.0);
     vec2 chromaB = vec2(0.0);
@@ -399,124 +560,103 @@ vec3 sampleBorderScene(
 #endif
     float blurExtent = max(blurUv.x, blurUv.y);
     if (blurExtent <= 0.00001) {
-        vec2 invSharpStep = vec2(1.0) / max(sharpStep, vec2(1e-6));
-        float dispStrength = length(dispUv * invSharpStep) * 0.65;
-        float rgssWeight = smoothstep(0.25, 3.8, dispStrength);
+        vec3 centerG = sampleSceneTex(uvG).rgb;
         vec3 filteredG = centerG;
-        if (rgssWeight > 0.01) {
-            vec2 rgssRadius = sharpStep * (0.55 * rgssWeight);
-            vec2 rgssA = vec2(0.35, 0.85) * rgssRadius;
-            vec2 rgssB = vec2(-0.85, 0.35) * rgssRadius;
-            vec3 rgssSample = (
-                sampleSceneTex(clamp(uvG + rgssA, 0.002, 0.998)).rgb +
-                sampleSceneTex(clamp(uvG - rgssA, 0.002, 0.998)).rgb +
-                sampleSceneTex(clamp(uvG + rgssB, 0.002, 0.998)).rgb +
-                sampleSceneTex(clamp(uvG - rgssB, 0.002, 0.998)).rgb
-            ) * 0.25;
-            filteredG = mix(centerG, rgssSample, rgssWeight * 0.85);
+        float rgssWeight = 0.0;
+        if (uHighlight.w <= 0.0001) {
+            vec2 invSharpStep = vec2(1.0) / max(sharpStep, vec2(1e-6));
+            float dispStrength = length(dispUv * invSharpStep) * 0.65;
+            rgssWeight = smoothstep(0.25, 3.8, dispStrength);
+            if (rgssWeight > 0.01) {
+                vec2 rgssRadius = sharpStep * (0.55 * rgssWeight);
+                vec2 rgssA = vec2(0.35, 0.85) * rgssRadius;
+                vec2 rgssB = vec2(-0.85, 0.35) * rgssRadius;
+                vec3 rgssSample = (
+                    sampleSceneTex(clamp(uvG + rgssA, 0.002, 0.998)).rgb +
+                    sampleSceneTex(clamp(uvG - rgssA, 0.002, 0.998)).rgb +
+                    sampleSceneTex(clamp(uvG + rgssB, 0.002, 0.998)).rgb +
+                    sampleSceneTex(clamp(uvG - rgssB, 0.002, 0.998)).rgb
+                ) * 0.25;
+                filteredG = mix(centerG, rgssSample, rgssWeight * 0.85);
+            }
         }
-        vec3 crispG = applySceneSharpening(uvG, filteredG, sharpStep, sharpness);
+        float effectiveSharpness = (uHighlight.w > 0.0001 ? sharpness * 0.55 : sharpness) * (1.0 - rgssWeight * 0.85);
+        vec3 crispG = effectiveSharpness > 0.005
+            ? applySceneSharpening(uvG, filteredG, sharpStep, effectiveSharpness)
+            : filteredG;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
         if (chromaMix <= 0.0) return crispG;
         vec3 spectral = sampleSpectralCenter(rayUv, chromaR, chromaB, filteredG, chromaMix, dispersionPxSq);
-        return clamp(crispG + (spectral - filteredG), 0.0, 1.0);
+        float greenDelta = crispG.g - filteredG.g;
+        return clamp(mix(crispG + (spectral - filteredG), spectral + vec3(0.0, greenDelta, 0.0), chromaMix), 0.0, 1.0);
 #else
         return crispG;
 #endif
     }
 
-    vec2 offset1 = blurUv * vec2(0.86, 0.34);
-    vec2 offset2 = blurUv * vec2(-0.34, 0.86);
-    if (blurExtent < 0.0045) {
-        vec2 tap1 = offset1 * 0.64;
-        vec2 tap2 = offset2 * 0.64;
+    vec2 sigmaCss = blurUv / max(uUvPerCssPx, vec2(1e-6));
+    vec2 basis1 = vec2(blurUv.x * 0.9299, blurUv.y * 0.3676);
+    vec2 basis2 = vec2(-blurUv.x * 0.3676, blurUv.y * 0.9299);
+    if (max(sigmaCss.x, sigmaCss.y) <= 0.85) {
+        vec2 tap1 = basis1 * 0.88;
+        vec2 tap2 = basis2 * 0.88;
+        vec2 smallFootprint = max(abs(tap1), abs(tap2)) * 0.52;
         vec3 crossSum =
-            sampleSceneTex(clamp(uvG + tap1, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(uvG - tap1, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(uvG + tap2, 0.002, 0.998)).rgb +
-            sampleSceneTex(clamp(uvG - tap2, 0.002, 0.998)).rgb;
-        vec3 baseSmall = centerG * 0.28 + crossSum * 0.18;
+            sampleSceneTexFootprint(clamp(uvG + tap1, 0.002, 0.998), smallFootprint).rgb +
+            sampleSceneTexFootprint(clamp(uvG - tap1, 0.002, 0.998), smallFootprint).rgb +
+            sampleSceneTexFootprint(clamp(uvG + tap2, 0.002, 0.998), smallFootprint).rgb +
+            sampleSceneTexFootprint(clamp(uvG - tap2, 0.002, 0.998), smallFootprint).rgb;
+        vec3 baseSmall = sampleSceneTexFootprint(uvG, smallFootprint * 0.4).rgb * 0.28 + crossSum * 0.18;
         vec3 smallSample = baseSmall;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
         if (chromaMix > 0.0) {
             vec2 dispersedRb = sampleSpectralBlur5Tap(rayUv, chromaR, chromaB, tap1, tap2, 0.28, 0.18);
-            smallSample = mix(baseSmall, vec3(dispersedRb.x, baseSmall.g, dispersedRb.y), chromaMix);
+            vec3 dualBlur = vec3(dispersedRb.x, baseSmall.g, dispersedRb.y);
+            if (dispersionPxSq > 2.25) {
+                dualBlur = sampleBlurredCauchySpectrum(rayUv, chromaR, chromaB, tap1, tap2, dualBlur, dispersionPxSq);
+            }
+            smallSample = mix(baseSmall, dualBlur, chromaMix);
         }
 #endif
-        if (sharpness > 0.0001) {
-            vec3 crispSmall = applySceneSharpening(uvG, centerG, sharpStep, sharpness);
-            return clamp(mix(smallSample, crispSmall + (smallSample - baseSmall), sharpness * 0.35), 0.0, 1.0);
-        }
         return smallSample;
     }
 
-    vec2 inner1 = (offset1 + offset2) * 0.36;
-    vec2 inner2 = (offset1 - offset2) * 0.36;
-    vec3 innerSum =
-        sampleSceneTex(clamp(uvG + inner1, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG - inner1, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG + inner2, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG - inner2, 0.002, 0.998)).rgb;
-    vec3 outerSum =
-        sampleSceneTex(clamp(uvG + offset1, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG - offset1, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG + offset2, 0.002, 0.998)).rgb +
-        sampleSceneTex(clamp(uvG - offset2, 0.002, 0.998)).rgb;
-    vec3 base = centerG * 0.20 + innerSum * 0.12 + outerSum * 0.08;
+    vec2 blurFootprint = max(abs(basis1), abs(basis2)) * 0.58;
+    vec3 base = sampleGaussian13Tap(uvG, basis1, basis2, blurFootprint, true);
     vec3 blurredSample = base;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
     if (chromaMix > 0.0) {
-        vec2 dispersedRb = sampleSpectralBlur5Tap(rayUv, chromaR, chromaB, offset1 * 0.76, offset2 * 0.76, 0.24, 0.19);
-        blurredSample = mix(base, vec3(dispersedRb.x, base.g, dispersedRb.y), chromaMix);
+        vec2 dispersedRb = sampleSpectralBlur5Tap(rayUv, chromaR, chromaB, basis1 * 1.15, basis2 * 1.15, 0.18, 0.115);
+        vec3 dualLarge = vec3(dispersedRb.x, base.g, dispersedRb.y);
+        if (dispersionPxSq > 2.25) {
+            dualLarge = sampleBlurredCauchySpectrum(rayUv, chromaR, chromaB, basis1 * 1.15, basis2 * 1.15, dualLarge, dispersionPxSq);
+        }
+        blurredSample = mix(base, dualLarge, chromaMix);
     }
 #endif
-    if (sharpness > 0.0001) {
-        vec3 crispLarge = applySceneSharpening(uvG, centerG, sharpStep, sharpness);
-        return clamp(mix(blurredSample, crispLarge + (blurredSample - base), sharpness * 0.35), 0.0, 1.0);
-    }
     return blurredSample;
 }
 #endif
 
-#if !defined(LG_TRANSFER_BUILD) && (defined(LG_INTERIOR_PASS) || !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_BLUR) || defined(LG_SAMPLE_CLEAR))
+float evalSpecularLobe(vec3 normal, vec3 halfVec) {
+    float ndoth = clamp(dot(normal, halfVec), 0.0, 1.0);
+    float ndothSq = ndoth * ndoth;
+    float ndothQuad = ndothSq * ndothSq;
+    return (ndothQuad * ndothQuad) / (12.0 - 11.0 * ndothSq);
+}
+
+#if !defined(LG_TRANSFER_BUILD) && (defined(LG_INTERIOR_PASS) || defined(LG_SAMPLE_HOLLOW) || !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_BLUR) || defined(LG_SAMPLE_CLEAR))
 vec3 sampleSharpInterior(vec2 sceneUv, vec3 centerColor, float sharpness, bool isBlurred) {
     if (sharpness <= 0.0001) return centerColor;
-    vec2 uvPerCssPx = vec2(
-        uSceneRect.z / max(1.0, uSize.x),
-        uSceneRect.w / max(1.0, uSize.y)
-    );
-    vec2 sharpStep = uvPerCssPx * 0.65;
+    vec2 sharpStep = uUvPerCssPx * 0.65;
     vec2 clampedUv = clamp(sceneUv, 0.002, 0.998);
     if (!isBlurred) {
-        vec3 tapN = sampleSceneTex(clamp(clampedUv + vec2(0.0, sharpStep.y), 0.002, 0.998)).rgb;
-        vec3 tapS = sampleSceneTex(clamp(clampedUv - vec2(0.0, sharpStep.y), 0.002, 0.998)).rgb;
-        vec3 tapE = sampleSceneTex(clamp(clampedUv + vec2(sharpStep.x, 0.0), 0.002, 0.998)).rgb;
-        vec3 tapW = sampleSceneTex(clamp(clampedUv - vec2(sharpStep.x, 0.0), 0.002, 0.998)).rgb;
-        vec3 neighborAvg = (tapN + tapS + tapE + tapW) * 0.25;
-        vec3 neighborMin = min(centerColor, min(min(tapN, tapS), min(tapE, tapW)));
-        vec3 neighborMax = max(centerColor, max(max(tapN, tapS), max(tapE, tapW)));
-        float haloMargin = 0.04 * sharpness;
-        return clamp(
-            centerColor + (centerColor - neighborAvg) * (sharpness * 0.45),
-            max(vec3(0.0), neighborMin - haloMargin),
-            min(vec3(1.0), neighborMax + haloMargin)
-        );
+        return applySceneSharpening(clampedUv, centerColor, sharpStep, sharpness);
     }
-    vec3 rawCenter = sampleSceneTex(clampedUv).rgb;
-    vec3 tapN = sampleSceneTex(clamp(clampedUv + vec2(0.0, sharpStep.y), 0.002, 0.998)).rgb;
-    vec3 tapS = sampleSceneTex(clamp(clampedUv - vec2(0.0, sharpStep.y), 0.002, 0.998)).rgb;
-    vec3 tapE = sampleSceneTex(clamp(clampedUv + vec2(sharpStep.x, 0.0), 0.002, 0.998)).rgb;
-    vec3 tapW = sampleSceneTex(clamp(clampedUv - vec2(sharpStep.x, 0.0), 0.002, 0.998)).rgb;
-    vec3 neighborAvg = (tapN + tapS + tapE + tapW) * 0.25;
-    vec3 neighborMin = min(rawCenter, min(min(tapN, tapS), min(tapE, tapW)));
-    vec3 neighborMax = max(rawCenter, max(max(tapN, tapS), max(tapE, tapW)));
-    float haloMargin = 0.04 * sharpness;
-    vec3 crispCenter = clamp(
-        rawCenter + (rawCenter - neighborAvg) * (sharpness * 0.45),
-        max(vec3(0.0), neighborMin - haloMargin),
-        min(vec3(1.0), neighborMax + haloMargin)
-    );
-    return mix(centerColor, crispCenter, sharpness * 0.35);
+    if (max(uBezelBlurUv.x, uBezelBlurUv.y) <= 0.00001) {
+        return applySceneSharpening(clampedUv, centerColor, sharpStep, sharpness * 0.55);
+    }
+    return centerColor;
 }
 #endif
 
@@ -525,7 +665,7 @@ float spectralMix(vec2 shiftPx) {
 }
 
 vec4 applyGlassMedium(vec3 sceneColor) {
-    float luma = dot(sceneColor, vec3(0.299, 0.587, 0.114));
+    float luma = dot(sceneColor, vec3(0.2126, 0.7152, 0.0722));
     vec3 vibrantScene;
     if (uSaturation < 0.0) {
         vibrantScene = uHighlight.w >= 2.199
@@ -534,52 +674,82 @@ vec4 applyGlassMedium(vec3 sceneColor) {
     } else if (uSaturation == 1.0) {
         vibrantScene = sceneColor;
     } else {
-        float filterLuma = dot(sceneColor, vec3(0.213, 0.715, 0.072));
-        vibrantScene = clamp(mix(vec3(filterLuma), sceneColor, uSaturation), 0.0, 1.0);
+        vibrantScene = clamp(mix(vec3(luma), sceneColor, uSaturation), 0.0, 1.0);
     }
     return vec4(vibrantScene * uMedium.rgb + uTint.rgb * uMedium.a, luma);
 }
 
-vec3 compositeInteriorScene(vec3 sceneColor, float ambientSheen) {
-    vec4 medium = applyGlassMedium(sceneColor);
-    float ambientSheenScale = mix(0.42, 1.0, smoothstep(0.08, 0.45, medium.a));
+vec3 applyHollowCoreVibrancy(vec3 sceneColor, float coreBlend) {
+    if (coreBlend <= 0.001 || uSaturation >= 0.0 || uHighlight.w >= 2.199) {
+        return sceneColor;
+    }
+    float luma = dot(sceneColor, vec3(0.2126, 0.7152, 0.0722));
+    vec3 frosted = clamp(mix(vec3(luma), sceneColor, 2.00) * 1.03, 0.0, 1.0);
+    return mix(sceneColor, frosted, coreBlend);
+}
+
+vec3 compositeInteriorScene(vec3 sceneColor, float ambientSheen, float studioShade) {
+    vec3 activeScene = applyHollowCoreVibrancy(sceneColor, uHollow);
+    vec4 medium = applyGlassMedium(activeScene);
+    float lumaScale = smoothstep(0.10, 0.55, medium.a);
+    vec3 shadedMedium = medium.rgb * (1.0 - studioShade * lumaScale * min(1.0, uHighlight.x * 1.4));
+    float ambientSheenScale = mix(0.48, 1.0, smoothstep(0.06, 0.44, medium.a));
     float effectiveHighlight = compressHighlight((ambientSheen * ambientSheenScale) * uHighlight.x);
-    return clamp(mix(medium.rgb, vec3(1.0), effectiveHighlight * 0.34), 0.0, 1.0);
+    return clamp(mix(shadedMedium, vec3(1.0), effectiveHighlight * 0.72), 0.0, 1.0);
 }
 
 float computeWhiteRimFactor(float baseRimTerms, float ambientSheen, float ambientSheenScale) {
     float rawRim = max(0.0, baseRimTerms * min(1.0, uHighlight.x * 2.5) * 1.15);
     float rimHighlight = clamp(rawRim / (1.0 + 0.18 * rawRim), 0.0, 1.0);
-    float sheenHighlight = compressHighlight(ambientSheen * ambientSheenScale * uHighlight.x) * 0.34;
+    float sheenHighlight = compressHighlight(ambientSheen * ambientSheenScale * uHighlight.x) * 0.72;
     return clamp(max(rimHighlight, sheenHighlight), 0.0, 1.0);
 }
 
 vec3 compositeBorderScene(
     vec3 sceneColor,
     float ambientSheen,
+    float studioShade,
     float baseRimTerms,
     float outerStroke,
     float additiveGlow,
     vec3 interferenceTint
 ) {
     vec4 medium = applyGlassMedium(sceneColor);
-    float ambientSheenScale = mix(0.42, 1.0, smoothstep(0.08, 0.45, medium.a));
+    float lumaScale = smoothstep(0.10, 0.55, medium.a);
+    vec3 shadedMedium = medium.rgb * (1.0 - studioShade * lumaScale * min(1.0, uHighlight.x * 1.4));
+    float ambientSheenScale = mix(0.48, 1.0, smoothstep(0.06, 0.44, medium.a));
     float whiteRimFactor = computeWhiteRimFactor(baseRimTerms, ambientSheen, ambientSheenScale);
-    vec3 framedScene = mix(medium.rgb, vec3(0.0), outerStroke * (1.0 - whiteRimFactor) * 0.40 * uHighlight.z);
+    vec3 framedScene = mix(shadedMedium, vec3(0.0), outerStroke * (1.0 - whiteRimFactor) * 0.42 * uHighlight.z);
     vec3 litColor = mix(framedScene, vec3(1.0), whiteRimFactor);
     vec3 specularBoost = (vec3(1.0) - litColor * 0.35) * (additiveGlow * uHighlight.x);
     return clamp(litColor + specularBoost + interferenceTint, 0.0, 1.0);
 }
 
 void main() {
+    vec2 frameUv = vUv;
+#ifdef LG_TRANSFER_BUILD
+    if (uTransferLayout.w > 0.0) {
+        highp ivec4 layoutPx = ivec4(uTransferLayout);
+        highp ivec2 pixel = ivec2(gl_FragCoord.xy);
+        if (pixel.y >= 2 * layoutPx.w) {
+            highp int index = (pixel.y - 2 * layoutPx.w) * layoutPx.x + pixel.x;
+            highp int stripWidth = 2 * layoutPx.z;
+            pixel = ivec2(index % stripWidth, layoutPx.w + index / stripWidth);
+            if (pixel.x >= layoutPx.z) pixel.x += layoutPx.x - stripWidth;
+        } else if (pixel.y >= layoutPx.w) {
+            pixel.y += layoutPx.y - 2 * layoutPx.w;
+        }
+        frameUv = (vec2(pixel) + 0.5) / uTransferLayout.xy;
+    }
+#endif
 #ifdef LG_INTERIOR_PASS
     vec3 interiorScene = sampleSharpInterior(
         vSceneUv,
-        sampleInteriorBlur5Tap(uDirectBlurClamp > 0.5),
-        uSharpness,
-        uHighlight.w > 0.00001
+        sampleInteriorBlurScaled(1.0, uDirectBlurClamp > 0.5),
+        uHollow > 0.5 ? 0.0 : uSharpness,
+        uHighlight.w > 0.00001 || uHollow > 0.5
     );
-    gl_FragColor = vec4(compositeInteriorScene(interiorScene, evalAmbientSheen(vUv)), 1.0);
+    gl_FragColor = vec4(compositeInteriorScene(interiorScene, evalAmbientSheen(frameUv), evalStudioShade(frameUv)), 1.0);
     return;
 #endif
 #ifndef LG_TRANSFER_SAMPLE
@@ -587,7 +757,7 @@ void main() {
 #endif
 #if defined(LG_SPECIALIZED) && !defined(LG_NO_INTERIOR_FASTPATH)
     vec2 halfExtents = uSize * 0.5;
-    vec2 pt = (vUv - 0.5) * uSize;
+    vec2 pt = (frameUv - 0.5) * uSize;
     float radius = clamp(uGeom.z, 0.0, min(halfExtents.x, halfExtents.y));
     vec2 q = abs(pt) - halfExtents + vec2(radius);
     vec2 qPlus = max(q, 0.0);
@@ -625,11 +795,11 @@ void main() {
 #endif
     if (interior) {
 #ifdef LG_TRANSFER_BUILD
-        transferGeometry = vec4(0.0, 0.0, 0.5, 1.0);
-        transferLighting = vec4(0.0, evalAmbientSheen(vUv), 0.0, 0.0);
+        transferGeometry = vec4(0.0, 0.0, 0.4375, 1.0);
+        transferLighting = vec4(0.0, evalAmbientSheen(frameUv), 0.0, 0.0);
         return;
 #else
-        float ambientSheen = evalAmbientSheen(vUv);
+        float ambientSheen = evalAmbientSheen(frameUv);
 #ifdef LG_SAMPLE_NO_SCENE
         float highlight = clamp(ambientSheen * uHighlight.x, 0.0, 0.97);
         float fallbackAlpha = clamp(max(uTint.a, highlight * 0.78), 0.0, 0.92);
@@ -637,25 +807,24 @@ void main() {
         gl_FragColor = vec4(fallbackColor * fallbackAlpha, fallbackAlpha);
         return;
 #else
-#ifdef LG_SAMPLE_BLUR
-        if (uUseInteriorTex > 0.5) {
-            gl_FragColor = vec4(texture2D(uInteriorTex, vUv).rgb, 1.0);
+#if defined(LG_SAMPLE_BLUR) || defined(LG_SAMPLE_HOLLOW)
+        if (uUseInteriorTex > 0.5 && uUseInteriorTex < 1.5) {
+            gl_FragColor = vec4(texture2D(uInteriorTex, frameUv).rgb, 1.0);
             return;
         }
-        vec3 sceneColor = sampleSharpInterior(vSceneUv, sampleInteriorBlur(), uSharpness, true);
+        vec3 rawInteriorScene = uUseInteriorTex > 1.5
+            ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+            : sampleInteriorBlur();
+        vec3 sceneColor = sampleSharpInterior(vSceneUv, rawInteriorScene, uHollow > 0.5 ? 0.0 : uSharpness, true);
 #else
-        vec2 sceneUv = vec2(
-            uSceneRect.x + vUv.x * uSceneRect.z,
-            1.0 - (uSceneRect.y + (1.0 - vUv.y) * uSceneRect.w)
-        );
 #ifdef LG_SAMPLE_CLAMP
-        vec3 sceneColor = sampleSceneTex(clamp(sceneUv, 0.002, 0.998)).rgb;
+        vec3 sceneColor = sampleSceneTex(clamp(vSceneUv, 0.002, 0.998)).rgb;
 #else
-        vec3 sceneColor = sampleSceneTex(sceneUv).rgb;
+        vec3 sceneColor = sampleSceneTex(vSceneUv).rgb;
 #endif
-        sceneColor = sampleSharpInterior(sceneUv, sceneColor, uSharpness, false);
+        sceneColor = sampleSharpInterior(vSceneUv, sceneColor, uHollow > 0.5 ? 0.0 : uSharpness, false);
 #endif
-        gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen), 1.0);
+        gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen, evalStudioShade(frameUv)), 1.0);
         return;
 #endif
 #endif
@@ -663,49 +832,65 @@ void main() {
 #endif
 
 #ifdef LG_TRANSFER_SAMPLE
-    vec4 geometry = texelFetch(uTransferGeometry, ivec2(gl_FragCoord.xy), 0);
+    highp ivec2 transferPixel = ivec2(gl_FragCoord.xy);
+#ifndef LG_NO_INTERIOR_FASTPATH
+    if (uTransferLayout.w > 0.0) {
+        highp ivec4 layoutPx = ivec4(uTransferLayout);
+        if (transferPixel.y >= layoutPx.y - layoutPx.w) {
+            transferPixel.y -= layoutPx.y - 2 * layoutPx.w;
+        } else if (transferPixel.y >= layoutPx.w) {
+            highp int stripX = transferPixel.x;
+            if (stripX >= layoutPx.z) stripX -= layoutPx.x - 2 * layoutPx.z;
+            highp int index = (transferPixel.y - layoutPx.w) * (2 * layoutPx.z) + stripX;
+            highp int row = int((float(index) + 0.5) / uTransferLayout.x);
+            transferPixel = ivec2(index - row * layoutPx.x, 2 * layoutPx.w + row);
+        }
+    }
+#endif
+    vec4 geometry = texelFetch(uTransferGeometry, transferPixel, 0);
     float edgeAA = geometry.w;
     if (edgeAA == 0.0) {
         gl_FragColor = vec4(0.0);
         return;
     }
-    vec4 lighting = texelFetch(uTransferLighting, ivec2(gl_FragCoord.xy), 0);
+    vec4 lighting = texelFetch(uTransferLighting, transferPixel, 0);
     vec2 displacement = geometry.xy;
     float packedChromaClarity = geometry.z;
-    float chromaFactor = floor(packedChromaClarity) * (1.0 / 2047.0);
+    float packedInt = floor(packedChromaClarity);
+    float heightQ = floor(packedInt * (1.0 / 2048.0));
+    float surfaceHeight = heightQ * (1.25 / 511.0);
+    float chromaFactor = (packedInt - heightQ * 2048.0) * (1.0 / 2047.0);
 #ifdef LG_SAMPLE_BLUR
-    float rimClarity = clamp(fract(packedChromaClarity) * 2.0, 0.0, 1.0);
+    float rimClarity = clamp(fract(packedChromaClarity) * (1.0 / 0.4375), 0.0, 1.0);
 #endif
-    float baseRimTerms = lighting.x;
+    float baseRimTerms = lighting.x * 2.0;
     float ambientSheen = lighting.y;
     float additiveGlow = lighting.z;
     float outerStroke = lighting.w;
     vec3 interferenceTint = vec3(0.0);
-    if (dot(uLightTilt, uLightTilt) > 1e-6) {
+    if (uHalfPrimary.w > 1e-3) {
         float dispLenSq = dot(displacement, displacement);
         if (dispLenSq > 1e-8 && additiveGlow > 1e-5) {
             float invDispLen = inversesqrt(dispLenSq);
             float dispSign = uOptical.w > 3.5 ? 1.0 : -1.0;
             vec2 normXy = (dispSign * displacement) * invDispLen;
             vec3 approxDome = vec3(normXy * 0.68, 0.733212);
-            vec3 dynHalf = normalize(HALF_PRIMARY + vec3(uLightTilt * 0.30, 0.0));
-            float staticNdh = clamp(dot(approxDome, HALF_PRIMARY), 0.0, 1.0);
-            float staticSq = staticNdh * staticNdh;
-            float staticQuad = staticSq * staticSq;
-            float staticLobe = (staticQuad * staticQuad) / (12.0 - 11.0 * staticSq);
-            float dynamicNdh = clamp(dot(approxDome, dynHalf), 0.0, 1.0);
+            float staticLobe = evalSpecularLobe(approxDome, HALF_PRIMARY);
+            float dynamicNdh = clamp(dot(approxDome, uHalfPrimary.xyz), 0.0, 1.0);
             float dynamicSq = dynamicNdh * dynamicNdh;
             float dynamicQuad = dynamicSq * dynamicSq;
             float dynamicLobe = (dynamicQuad * dynamicQuad) / (12.0 - 11.0 * dynamicSq);
             float specularRatio = clamp(dynamicLobe / max(staticLobe, 0.015), 0.25, 2.2);
-            additiveGlow = clamp(additiveGlow * mix(1.0, specularRatio, clamp(length(uLightTilt), 0.0, 1.0)), 0.0, 0.60);
+            additiveGlow = clamp(additiveGlow * mix(1.0, specularRatio, uHalfPrimary.w), 0.0, 0.60);
         }
-        ambientSheen = evalAmbientSheen(vUv);
+        float rimTiltBias = clamp(((frameUv.y - 0.5) * 2.0) * uLightTilt.y * 0.20, -0.22, 0.22);
+        baseRimTerms *= (1.0 + rimTiltBias);
+        ambientSheen = evalAmbientSheen(frameUv);
     }
 #else
 #if !defined(LG_SPECIALIZED) || defined(LG_NO_INTERIOR_FASTPATH)
     vec2 halfExtents = uSize * 0.5;
-    vec2 pt = (vUv - 0.5) * uSize;
+    vec2 pt = (frameUv - 0.5) * uSize;
     float radius = clamp(uGeom.z, 0.0, min(halfExtents.x, halfExtents.y));
     float bezel = max(1.0, uGeom.w);
 
@@ -734,6 +919,12 @@ void main() {
     float interferencePhase = 0.0;
 
     if (uPeerCount > 0.5) {
+        vec2 selfNormal = edgeNormal;
+        float lsePeerWeightSum = 0.0;
+        float lseWeightedK = 0.0;
+        vec2 lsePeerNormalSum = vec2(0.0);
+        float topOverlapH1 = 0.0;
+        float topOverlapH2 = 0.0;
         for (int peerIdx = 0; peerIdx < 4; peerIdx++) {
             if (float(peerIdx) >= uPeerCount) break;
             vec4 peerBounds = uPeerBounds[peerIdx];
@@ -768,6 +959,18 @@ void main() {
             float sumGap = max(0.0, selfSd) + max(0.0, peerSd);
             float pairProximity = exp(-(sumGap * 0.045 + gapDiff * 0.04));
             proximityFactor = max(proximityFactor, pairProximity);
+            float safePeerK = max(peerProps.y, 0.001);
+            float pairOverlapH = max(safePeerK - gapDiff, 0.0) / safePeerK;
+            if (pairOverlapH > topOverlapH1) {
+                topOverlapH2 = topOverlapH1;
+                topOverlapH1 = pairOverlapH;
+            } else if (pairOverlapH > topOverlapH2) {
+                topOverlapH2 = pairOverlapH;
+            }
+            float lseWeight = exp(-clamp((4.15888308 / safePeerK) * (peerSd - selfSd), -0.2, 20.0));
+            lsePeerWeightSum += lseWeight;
+            lseWeightedK += lseWeight * safePeerK;
+            lsePeerNormalSum += lseWeight * peerNormal;
             vec2 merged = sminPoly(sd, peerSd, peerProps.y);
             float hBlend = 4.0 * merged.y * (1.0 - merged.y);
             float smoothH = hBlend * hBlend * (3.0 - 2.0 * hBlend);
@@ -800,6 +1003,25 @@ void main() {
             interferenceMask = max(interferenceMask, fringeEnv);
             interferencePhase += gapDiff * 0.42 - peerProps.z;
         }
+        if (topOverlapH2 > 0.0 && lsePeerWeightSum > 1e-6) {
+            float multiBodyBlend = smoothstep(0.0, 0.35, topOverlapH2);
+            float effectiveK = lseWeightedK / lsePeerWeightSum;
+            float totalLseWeight = 1.0 + lsePeerWeightSum;
+            float lseSd = selfSd - (effectiveK * 0.24044917) * log(totalLseWeight);
+            vec2 lseGrad = (selfNormal + lsePeerNormalSum) / totalLseWeight;
+            sd = mix(sd, lseSd, multiBodyBlend);
+            coverageGradient = mix(coverageGradient, lseGrad, multiBodyBlend);
+            float lseGradLenSq = dot(lseGrad, lseGrad);
+            if (lseGradLenSq > 1e-8) {
+                float invLseGradLen = inversesqrt(lseGradLenSq);
+                float lseGradLen = lseGradLenSq * invLseGradLen;
+                vec2 lseNormal = lseGrad * invLseGradLen;
+                vec2 blendedNormal = mix(edgeNormal, lseNormal, multiBodyBlend);
+                float blendedLenSq = dot(blendedNormal, blendedNormal);
+                edgeNormal = blendedLenSq > 1e-8 ? blendedNormal * inversesqrt(blendedLenSq) : lseNormal;
+                bridgeNormFactor = min(bridgeNormFactor, mix(1.0, smoothstep(0.0, 0.52, lseGradLen), multiBodyBlend));
+            }
+        }
     }
 
     if (sd >= edgeAaLimit) {
@@ -812,15 +1034,15 @@ void main() {
         return;
     }
 #ifndef LG_SPECIALIZED
-    if (sd <= -uInteriorMargin && uPeerCount < 0.5) {
+    if (sd <= -uInteriorMargin && (uPeerCount < 0.5 || (proximityFactor < 0.0001 && interferenceMask < 0.0001 && saddleBlend < 0.0001))) {
         if (uHasSceneTex > 0.5) {
-            if (uUseInteriorTex > 0.5) {
-                gl_FragColor = vec4(texture2D(uInteriorTex, vUv).rgb, 1.0);
+            if (uUseInteriorTex > 0.5 && uUseInteriorTex < 1.5) {
+                gl_FragColor = vec4(texture2D(uInteriorTex, frameUv).rgb, 1.0);
                 return;
             }
-            float ambientSheen = evalAmbientSheen(vUv);
+            float ambientSheen = evalAmbientSheen(frameUv);
             vec3 sceneColor;
-            if (uHighlight.w <= 0.00001) {
+            if (uHighlight.w <= 0.00001 && uHollow <= 0.5) {
                 sceneColor = sampleSharpInterior(
                     vSceneUv,
                     sampleSceneTex(clamp(vSceneUv, 0.002, 0.998)).rgb,
@@ -828,17 +1050,20 @@ void main() {
                     false
                 );
             } else {
+                vec3 rawInterior = uUseInteriorTex > 1.5
+                    ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+                    : sampleInteriorBlurScaled(uInteriorBlurScale, uDirectBlurClamp > 0.5);
                 sceneColor = sampleSharpInterior(
                     vSceneUv,
-                    sampleInteriorBlur5Tap(uDirectBlurClamp > 0.5),
-                    uSharpness,
+                    rawInterior,
+                    uHollow > 0.5 ? 0.0 : uSharpness,
                     true
                 );
             }
-            gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen), 1.0);
+            gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen, evalStudioShade(frameUv)), 1.0);
             return;
         }
-        float ambientSheen = evalAmbientSheen(vUv);
+        float ambientSheen = evalAmbientSheen(frameUv);
         float highlight = clamp(ambientSheen * uHighlight.x, 0.0, 0.97);
         float fallbackAlpha = clamp(max(uTint.a, highlight * 0.78), 0.0, 0.92);
         vec3 fallbackColor = clamp(mix(uTint.rgb, vec3(1.0), highlight), 0.0, 1.0);
@@ -878,6 +1103,7 @@ void main() {
 
     float refractedTilt = 0.0;
     float meniscusTilt = 0.0;
+    vec2 svgTerms = vec2(0.0);
     vec3 domeNormal = vec3(0.0, 0.0, 1.0);
     vec2 dispDir = vec2(0.0);
     float specSharp1 = 0.0;
@@ -893,31 +1119,18 @@ void main() {
             vec2 blendedNormal = mix(rawBezelNormal, edgeNormal, clamp(proximityFactor * 2.2 + saddleBlend, 0.0, 1.0));
             bezelNormal = blendedNormal * inversesqrt(max(dot(blendedNormal, blendedNormal), 1e-8));
         }
-        vec2 optical = sampleOpticalLut16(depthInBezel);
-        float xyMag = optical.x;
-        refractedTilt = optical.y;
-        float tiltDenom = 1.0 + depthInBezel * (0.725 + 0.21 * depthInBezel);
-        meniscusTilt = inBezelMask / (tiltDenom * tiltDenom);
+        vec4 opticalSample = evalSvgSurfaceDisplacementTerms(depthInBezel);
+        svgTerms = opticalSample.xy;
+        refractedTilt = svgTerms.x;
+        float xyMag = opticalSample.z;
+        meniscusTilt = opticalSample.w;
         domeNormal = vec3(bezelNormal * xyMag, sqrt(max(0.0, 1.0 - xyMag * xyMag)));
-        dispDir = (uRefraction.x > 0.5 ? edgeNormal : bezelNormal) * abs(xyMag);
+        dispDir = edgeNormal;
 #ifndef LG_TRANSFER_BUILD
         if (uHighlight.x > 1e-4) {
 #endif
-            vec3 primaryHalf = dot(uLightTilt, uLightTilt) > 1e-6
-                ? normalize(HALF_PRIMARY + vec3(uLightTilt * 0.30, 0.0))
-                : HALF_PRIMARY;
-            float ndoth1 = clamp(dot(domeNormal, primaryHalf), 0.0, 1.0);
-            float ndoth1Sq = ndoth1 * ndoth1;
-            float ndoth1Quad = ndoth1Sq * ndoth1Sq;
-            specSharp1 = (ndoth1Quad * ndoth1Quad) / (12.0 - 11.0 * ndoth1Sq);
-
-            vec3 secondaryHalf = dot(uLightTilt, uLightTilt) > 1e-6
-                ? normalize(HALF_SECONDARY - vec3(uLightTilt * 0.24, 0.0))
-                : HALF_SECONDARY;
-            float ndoth2 = clamp(dot(domeNormal, secondaryHalf), 0.0, 1.0);
-            float ndoth2Sq = ndoth2 * ndoth2;
-            float ndoth2Quad = ndoth2Sq * ndoth2Sq;
-            specSharp2 = (ndoth2Quad * ndoth2Quad) / (12.0 - 11.0 * ndoth2Sq);
+            specSharp1 = evalSpecularLobe(domeNormal, uHalfPrimary.xyz);
+            specSharp2 = evalSpecularLobe(domeNormal, uHalfSecondary.xyz);
 #ifndef LG_TRANSFER_BUILD
         }
 #endif
@@ -931,7 +1144,13 @@ void main() {
     float rimSmooth = rimT * rimT * rimT * (rimT * (6.0 * rimT - 15.0) + 10.0);
     float topRimWeight = rimSmooth * rimSmooth;
     float cornerRimWeight = cornerArc * cornerArc * 0.08 * rimSmooth;
-    float dualRimWeight = 1.0 - (1.0 - topRimWeight) * (1.0 - cornerRimWeight);
+    float rimShiftY = (frameUv.x - 0.5) * uLightTilt.x * 0.16 + uLightTilt.y * 0.12;
+    float rimProjY = clamp(frameUv.y + rimShiftY, 0.0, 1.0);
+    float verticalRimFrac = edgeNormal.y >= 0.0
+        ? clamp(1.0 - clamp(1.0 - rimProjY, 0.0, 1.0) / 0.145, 0.0, 1.0)
+        : clamp(1.0 - clamp(rimProjY, 0.0, 1.0) / 0.145, 0.0, 1.0);
+    float cssShoulderWeight = verticalRimFrac * verticalRimFrac * (edgeNormal.y >= 0.0 ? 0.96 : 0.86);
+    float dualRimWeight = max(1.0 - (1.0 - topRimWeight) * (1.0 - cornerRimWeight), cssShoulderWeight);
 
     float fresnelCosI = clamp(domeNormal.z, 0.0, 1.0);
     float fresnelN = max(1.01, uOptical.x);
@@ -943,9 +1162,17 @@ void main() {
     float fresnelRimBoost = mix(0.88, 1.18, clamp(fresnelTerm * 1.35, 0.0, 1.0));
     float verticalRimBias = edgeNormal.y >= 0.0 ? 1.0 : 0.88;
     float baseRimTerms = hairline * dualRimWeight * 0.96 * verticalRimBias * fresnelRimBoost;
-    vec2 displacement = -dispDir * (bezel * refractedTilt * (1.35 + 0.14 * cornerArc));
-    displacement *= (0.35 + 0.65 * bridgeNormFactor) * mix(1.0, 0.45, saddleBlend);
-    displacement *= 1.0 + 0.10 * interferenceMask * (interferenceWave - 0.5);
+    float coalesceDispScale = (0.35 + 0.65 * bridgeNormFactor) * mix(1.0, 0.45, saddleBlend) *
+        (1.0 + 0.10 * interferenceMask * (interferenceWave - 0.5));
+#ifdef LG_TRANSFER_BUILD
+    vec2 displacement = depthInBezel < 1.0
+        ? -dispDir * (0.5 * refractedTilt * coalesceDispScale)
+        : vec2(0.0);
+#else
+    vec2 displacement = depthInBezel < 1.0
+        ? -dispDir * (0.5 * (bezel * svgTerms.y + uOptical.y) * refractedTilt * coalesceDispScale)
+        : vec2(0.0);
+#endif
     float directionalRim = 1.0;
     if (uRefraction.x > 0.5) {
         bool horizontal = uRefraction.x < 1.5;
@@ -963,8 +1190,9 @@ void main() {
         directionalRim = dirSmooth * dirSmooth * feather;
         baseRimTerms = hairline * directionalRim * 0.96 * fresnelRimBoost;
     }
-    float chromaFactor = smoothstep(0.08, 0.82, meniscusTilt) * inBezelMask;
-    float ambientSheen = evalAmbientSheen(vUv);
+    float meniscusChroma = smoothstep(0.08, 0.82, meniscusTilt);
+    float chromaFactor = depthInBezel < 1.0 ? mix(meniscusChroma, inBezelMask * smoothstep(0.98, 0.80, depthInBezel), 0.75) : 0.0;
+    float ambientSheen = evalAmbientSheen(frameUv);
     float meniscusSpecMask =
         smoothstep(0.04, 0.24, depthInBezel) *
         (1.0 - smoothstep(0.30, 0.82, depthInBezel)) *
@@ -972,10 +1200,12 @@ void main() {
     float bevelSkyLift = max(0.0, domeNormal.y);
     float bevelDepthShade = max(0.0, -domeNormal.y);
     float fresnelSpecGain = 0.55 + 0.95 * clamp(fresnelTerm * 1.5, 0.0, 1.0);
+    float grazingFresnel = fresnelTerm * smoothstep(0.28, 0.92, 1.0 - fresnelCosI) * inBezelMask;
     float additiveGlow =
         (specSharp1 * 0.20 * hairline +
             ((specSharp1 * 0.14 + specSharp2 * 0.06) * fresnelSpecGain +
-                bevelSkyLift * bevelSkyLift * fresnelTerm * 0.22) *
+                bevelSkyLift * bevelSkyLift * fresnelTerm * 0.22 +
+                grazingFresnel * 0.14) *
                 meniscusSpecMask) *
         directionalRim;
     float darkRimWidth = max(0.68 / dprScale, 1.42 * invDpr);
@@ -983,7 +1213,7 @@ void main() {
     float darkRimInv = 1.0 / (1.0 + darkRimRatio * darkRimRatio);
     float outerStroke = clamp(
         (darkRimInv * darkRimInv * insideEdgeMask +
-            bevelDepthShade * bevelDepthShade * meniscusSpecMask * 0.26) *
+            bevelDepthShade * bevelDepthShade * meniscusSpecMask * 0.28) *
             (1.0 - saddleBlend) *
             directionalRim,
         0.0,
@@ -996,54 +1226,82 @@ void main() {
 
 #ifdef LG_TRANSFER_BUILD
     float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
-    float packedChromaClarity = floor(clamp(chromaFactor, 0.0, 1.0) * 2047.0 + 0.5) + clamp(rimClarity, 0.0, 1.0) * 0.5;
+    float packedChromaClarity = 0.4375;
+    if (depthInBezel < 1.0) {
+        float heightQ = max(1.0, floor(clamp(svgTerms.y / 1.25, 0.0, 1.0) * 511.0 + 0.5));
+        float chromaQ = floor(clamp(chromaFactor, 0.0, 1.0) * 2047.0 + 0.5);
+        packedChromaClarity = heightQ * 2048.0 + chromaQ + clamp(rimClarity, 0.0, 1.0) * 0.4375;
+    }
     transferGeometry = vec4(displacement, packedChromaClarity, edgeAA);
-    transferLighting = vec4(baseRimTerms, ambientSheen, additiveGlow, outerStroke);
+    transferLighting = vec4(clamp(baseRimTerms * 0.5, 0.0, 1.0), ambientSheen, additiveGlow, outerStroke);
 #else
 #ifdef LG_SPECIALIZED
 #ifdef LG_SAMPLE_NO_SCENE
     float highlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0);
-    float darkWeight = outerStroke * (1.0 - highlight) * 0.40 * uHighlight.z;
-    float fallbackAlpha = clamp(max(uTint.a, max(highlight * 0.92, darkWeight)), 0.0, 0.96) * edgeAA;
+    float darkWeight = outerStroke * (1.0 - highlight) * 0.42 * uHighlight.z;
+    float specAlpha = additiveGlow * uHighlight.x * 0.85;
+    float fallbackAlpha = clamp(max(uTint.a, max(max(highlight * 0.92, darkWeight), specAlpha)), 0.0, 0.96) * edgeAA;
     vec3 fallbackBase = mix(uTint.rgb, vec3(0.0), darkWeight);
     vec3 fallbackColor = clamp(mix(fallbackBase, vec3(1.0), highlight) + vec3(1.0) * additiveGlow * uHighlight.x + interferenceTint, 0.0, 1.0);
     gl_FragColor = vec4(fallbackColor * fallbackAlpha, fallbackAlpha);
     return;
 #else
-    vec2 uvPerCssPx = vec2(
-        uSceneRect.z / max(1.0, uSize.x),
-        uSceneRect.w / max(1.0, uSize.y)
-    );
-#ifdef LG_SAMPLE_BLUR
     vec2 sceneUv = vSceneUv;
+#ifdef LG_TRANSFER_SAMPLE
+    vec2 dispPx = displacement * ((max(1.0, uGeom.w) * surfaceHeight + uOptical.y) * uOptical.z);
 #else
-    vec2 sceneUv = vec2(
-        uSceneRect.x + vUv.x * uSceneRect.z,
-        1.0 - (uSceneRect.y + (1.0 - vUv.y) * uSceneRect.w)
-    );
+    vec2 dispPx = displacement * uOptical.z;
 #endif
-    float thicknessBoost = clamp(0.95 + uOptical.y * 0.015625, 1.0, 2.25);
-    vec2 dispPx = displacement * (uOptical.z * thicknessBoost);
-    vec2 dispUv = dispPx * uvPerCssPx;
+    vec2 dispUv = dispPx * uUvPerCssPx;
     vec2 uvG = sceneUv + dispUv;
     float chromaSpread = uHighlight.y * chromaFactor;
     vec2 chromaShiftPx = dispPx * (chromaSpread * uDpr);
     float dispersionPxSq = dot(chromaShiftPx, chromaShiftPx);
     float chromaMix = spectralMix(chromaShiftPx);
-    vec2 sharpStep = uvPerCssPx * 0.65;
+    vec2 sharpStep = uUvPerCssPx * 0.65;
 #ifdef LG_SAMPLE_BLUR
 #ifndef LG_TRANSFER_SAMPLE
     float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
-#endif
-    float dispAaPx = min(1.45, length(dispPx) * 0.065) * mix(1.0, 0.48, uSharpness);
-    vec2 blurUv = uvPerCssPx * max(uHighlight.w * mix(0.45, 1.0, rimClarity), dispAaPx);
-    vec3 sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+    bool inHollowCore = uHollow > 0.5 && depthInBezel >= 1.0;
 #else
-    vec3 sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, vec2(0.0), sharpStep, chromaMix, dispersionPxSq, uSharpness);
+    bool inHollowCore = uHollow > 0.5 && packedInt < 0.5;
+#endif
+    vec2 blurUv = vec2(0.0);
+    vec3 sceneColor;
+    if (inHollowCore && (uUseInteriorTex > 1.5 || uInteriorBlurScale > 1.001 || dot(uBlurOffset1, uBlurOffset1) > 1e-12)) {
+        vec3 rawH = uUseInteriorTex > 1.5
+            ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+            : sampleSharpInterior(vSceneUv, sampleInteriorBlur(), 0.0, true);
+        sceneColor = applyHollowCoreVibrancy(rawH, 1.0);
+    } else {
+        if (max(uBezelBlurUv.x, uBezelBlurUv.y) > 0.00001) {
+            float dispAaPx = min(1.45, length(dispPx) * 0.065) * mix(1.0, 0.48, uSharpness);
+            blurUv = max(uBezelBlurUv * mix(0.65, 1.0, rimClarity), uUvPerCssPx * dispAaPx);
+        }
+        sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+        if (inHollowCore) {
+            sceneColor = applyHollowCoreVibrancy(sceneColor, 1.0);
+        }
+    }
+#else
+    vec3 sceneColor;
+#ifdef LG_SAMPLE_HOLLOW
+    if (packedInt < 0.5) {
+        vec3 hollowRaw = uUseInteriorTex > 1.5
+            ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+            : sampleInteriorBlur();
+        sceneColor = applyHollowCoreVibrancy(sampleSharpInterior(vSceneUv, hollowRaw, 0.0, true), 1.0);
+    } else {
+        sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, vec2(0.0), sharpStep, chromaMix, dispersionPxSq, uSharpness);
+    }
+#else
+    sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, vec2(0.0), sharpStep, chromaMix, dispersionPxSq, uSharpness);
+#endif
 #endif
     vec3 finalColor = compositeBorderScene(
         sceneColor,
         ambientSheen,
+        evalStudioShade(frameUv),
         baseRimTerms,
         outerStroke,
         additiveGlow,
@@ -1054,30 +1312,48 @@ void main() {
 #endif
 #else
     if (uHasSceneTex > 0.5) {
-        vec2 uvPerCssPx = vec2(
-            uSceneRect.z / max(1.0, uSize.x),
-            uSceneRect.w / max(1.0, uSize.y)
-        );
-        float thicknessBoost = clamp(0.95 + uOptical.y * 0.015625, 1.0, 2.25);
-        vec2 dispPx = displacement * (uOptical.z * thicknessBoost);
+        vec2 dispPx = displacement * uOptical.z;
         vec2 blurUv = vec2(0.0);
-        if (uHighlight.w > 0.0) {
+        if (uHighlight.w > 0.0 && max(uBezelBlurUv.x, uBezelBlurUv.y) > 0.00001) {
             float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
             float dispAaPx = min(1.45, length(dispPx) * 0.065) * mix(1.0, 0.48, uSharpness);
-            blurUv = uvPerCssPx * max(uHighlight.w * mix(0.45, 1.0, rimClarity), dispAaPx);
+            blurUv = max(uBezelBlurUv * mix(0.65, 1.0, rimClarity), uUvPerCssPx * dispAaPx);
         }
-        vec2 dispUv = dispPx * uvPerCssPx;
+        vec2 dispUv = dispPx * uUvPerCssPx;
         vec2 uvG = vSceneUv + dispUv;
         float chromaSpread = uHighlight.y * chromaFactor;
         vec2 chromaShiftPx = dispPx * (chromaSpread * uDpr);
         float dispersionPxSq = dot(chromaShiftPx, chromaShiftPx);
         float chromaMix = spectralMix(chromaShiftPx);
-        vec2 sharpStep = uvPerCssPx * 0.65;
-        vec3 sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+        vec2 sharpStep = uUvPerCssPx * 0.65;
+        vec3 sceneColor;
+        bool hasHollowInterior = uHollow > 0.5 && depthInBezel >= 1.0;
+        float hollowBlend = hasHollowInterior ? smoothstep(bezel - 0.75, bezel + 0.75, -sd) : 0.0;
+        if (hollowBlend >= 0.999) {
+            vec3 hollowRaw = uUseInteriorTex > 1.5
+                ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+                : sampleInteriorBlurScaled(uInteriorBlurScale, uDirectBlurClamp > 0.5);
+            sceneColor = applyHollowCoreVibrancy(sampleSharpInterior(vSceneUv, hollowRaw, 0.0, true), 1.0);
+        } else {
+            sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+            if (hollowBlend > 0.001) {
+                vec3 hollowRaw = uUseInteriorTex > 1.5
+                    ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
+                    : sampleInteriorBlurScaled(uInteriorBlurScale, uDirectBlurClamp > 0.5);
+                vec3 hollowColor = sampleSharpInterior(
+                    vSceneUv,
+                    hollowRaw,
+                    0.0,
+                    true
+                );
+                sceneColor = mix(sceneColor, applyHollowCoreVibrancy(hollowColor, 1.0), hollowBlend);
+            }
+        }
 
         vec3 finalColor = compositeBorderScene(
             sceneColor,
             ambientSheen,
+            evalStudioShade(frameUv),
             baseRimTerms,
             outerStroke,
             additiveGlow,
@@ -1088,8 +1364,9 @@ void main() {
     }
 
     float fallbackHighlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0);
-    float darkWeight = outerStroke * (1.0 - fallbackHighlight) * 0.40 * uHighlight.z;
-    float fallbackAlpha = clamp(max(uTint.a, max(fallbackHighlight * 0.92, darkWeight)), 0.0, 0.96) * edgeAA;
+    float darkWeight = outerStroke * (1.0 - fallbackHighlight) * 0.42 * uHighlight.z;
+    float specAlpha = additiveGlow * uHighlight.x * 0.85;
+    float fallbackAlpha = clamp(max(uTint.a, max(max(fallbackHighlight * 0.92, darkWeight), specAlpha)), 0.0, 0.96) * edgeAA;
     vec3 fallbackBase = mix(uTint.rgb, vec3(0.0), darkWeight);
     vec3 fallbackColor = clamp(mix(fallbackBase, vec3(1.0), fallbackHighlight) + vec3(1.0) * additiveGlow * uHighlight.x + interferenceTint, 0.0, 1.0);
     gl_FragColor = vec4(fallbackColor * fallbackAlpha, fallbackAlpha);
@@ -1098,7 +1375,7 @@ void main() {
 }
 `;
 
-const KAWASE_DOWNSAMPLE_VERTEX = `
+const SEPARABLE_BLUR_VERTEX = `
 attribute vec2 aPosition;
 varying vec2 vUv;
 void main() {
@@ -1107,43 +1384,143 @@ void main() {
 }
 `;
 
-const KAWASE_DOWNSAMPLE_FRAGMENT = `
-precision mediump float;
+const SEPARABLE_BLUR_FRAGMENT = `
+precision highp float;
 varying vec2 vUv;
 uniform sampler2D uSourceTex;
-uniform vec2 uHalfPixel;
-uniform float uAlignedDownsample;
+uniform vec2 uTexelStep;
+uniform vec2 uHalfTexel;
+uniform float uPassMode;
+uniform float uCenterWeight;
+uniform vec4 uPairOffsets;
+uniform vec4 uPairWeights;
+
+vec2 clampTexelUv(vec2 uv) {
+    return clamp(uv, uHalfTexel, vec2(1.0) - uHalfTexel);
+}
+
+vec3 sampleBoxRow4(vec2 baseUv, float stepX, float stepX3, float offsetY) {
+    float clampedY = clamp(baseUv.y + offsetY, uHalfTexel.y, 1.0 - uHalfTexel.y);
+    float minX = uHalfTexel.x;
+    float maxX = 1.0 - uHalfTexel.x;
+    return
+        texture2D(uSourceTex, vec2(clamp(baseUv.x - stepX3, minX, maxX), clampedY)).rgb +
+        texture2D(uSourceTex, vec2(clamp(baseUv.x - stepX, minX, maxX), clampedY)).rgb +
+        texture2D(uSourceTex, vec2(clamp(baseUv.x + stepX, minX, maxX), clampedY)).rgb +
+        texture2D(uSourceTex, vec2(clamp(baseUv.x + stepX3, minX, maxX), clampedY)).rgb;
+}
+
 void main() {
-    vec3 center = texture2D(uSourceTex, clamp(vUv, 0.002, 0.998)).rgb;
-    if (uAlignedDownsample > 0.5 &&
-        all(greaterThanEqual(vUv - uHalfPixel, vec2(0.002))) &&
-        all(lessThanEqual(vUv + uHalfPixel, vec2(0.998)))) {
-        gl_FragColor = vec4(center, 1.0);
+    if (uPassMode < 0.5) {
+        vec2 offset = uTexelStep * 0.5;
+        vec3 sum =
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, -offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, -offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, offset.y))).rgb;
+        gl_FragColor = vec4(sum * 0.25, 1.0);
         return;
     }
-    vec3 sum = center * 0.36;
-    sum += texture2D(uSourceTex, clamp(vUv + vec2(-uHalfPixel.x, -uHalfPixel.y), 0.002, 0.998)).rgb * 0.16;
-    sum += texture2D(uSourceTex, clamp(vUv + vec2(uHalfPixel.x, -uHalfPixel.y), 0.002, 0.998)).rgb * 0.16;
-    sum += texture2D(uSourceTex, clamp(vUv + vec2(-uHalfPixel.x, uHalfPixel.y), 0.002, 0.998)).rgb * 0.16;
-    sum += texture2D(uSourceTex, clamp(vUv + vec2(uHalfPixel.x, uHalfPixel.y), 0.002, 0.998)).rgb * 0.16;
-    gl_FragColor = vec4(sum, 1.0);
+    if (uPassMode < 1.5) {
+        vec2 offset = uTexelStep;
+        vec3 sum =
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, -offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, -offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, offset.y))).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, offset.y))).rgb;
+        gl_FragColor = vec4(sum * 0.25, 1.0);
+        return;
+    }
+    if (uPassMode < 2.5) {
+        float stepX = uTexelStep.x;
+        float stepX3 = stepX * 3.0;
+        float stepY = uTexelStep.y;
+        float stepY3 = stepY * 3.0;
+        vec3 sum =
+            sampleBoxRow4(vUv, stepX, stepX3, -stepY3) +
+            sampleBoxRow4(vUv, stepX, stepX3, -stepY) +
+            sampleBoxRow4(vUv, stepX, stepX3, stepY) +
+            sampleBoxRow4(vUv, stepX, stepX3, stepY3);
+        gl_FragColor = vec4(sum * 0.0625, 1.0);
+        return;
+    }
+    vec3 accum = texture2D(uSourceTex, clampTexelUv(vUv)).rgb * uCenterWeight;
+    if (uPairWeights.x > 0.0) {
+        vec2 delta1 = uTexelStep * uPairOffsets.x;
+        accum += (
+            texture2D(uSourceTex, clampTexelUv(vUv + delta1)).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv - delta1)).rgb
+        ) * uPairWeights.x;
+    }
+    if (uPairWeights.y > 0.0) {
+        vec2 delta2 = uTexelStep * uPairOffsets.y;
+        accum += (
+            texture2D(uSourceTex, clampTexelUv(vUv + delta2)).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv - delta2)).rgb
+        ) * uPairWeights.y;
+    }
+    if (uPairWeights.z > 0.0) {
+        vec2 delta3 = uTexelStep * uPairOffsets.z;
+        accum += (
+            texture2D(uSourceTex, clampTexelUv(vUv + delta3)).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv - delta3)).rgb
+        ) * uPairWeights.z;
+    }
+    if (uPairWeights.w > 0.0) {
+        vec2 delta4 = uTexelStep * uPairOffsets.w;
+        accum += (
+            texture2D(uSourceTex, clampTexelUv(vUv + delta4)).rgb +
+            texture2D(uSourceTex, clampTexelUv(vUv - delta4)).rgb
+        ) * uPairWeights.w;
+    }
+    gl_FragColor = vec4(accum, 1.0);
 }
 `;
 
-function compileShader(
+const HALF_PRIMARY_X = -0.199003;
+const HALF_PRIMARY_Y = 0.479950;
+const HALF_PRIMARY_Z = 0.854427;
+const HALF_SECONDARY_X = 0.214176;
+const HALF_SECONDARY_Y = -0.464049;
+const HALF_SECONDARY_Z = 0.859528;
+
+function createLinkedProgram(
     gl: WebGLRenderingContext,
-    shaderType: number,
-    source: string,
-): WebGLShader | null {
-    const shader = gl.createShader(shaderType);
-    if (!shader) return null;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        gl.deleteShader(shader);
+    vertexSource: string,
+    fragmentSource: string,
+): WebGLProgram | null {
+    const vertexShader = gl.createShader(gl.VERTEX_SHADER);
+    const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
+    if (!vertexShader || !fragmentShader) {
+        if (vertexShader) gl.deleteShader(vertexShader);
+        if (fragmentShader) gl.deleteShader(fragmentShader);
         return null;
     }
-    return shader;
+    gl.shaderSource(vertexShader, vertexSource);
+    gl.compileShader(vertexShader);
+    gl.shaderSource(fragmentShader, fragmentSource);
+    gl.compileShader(fragmentShader);
+    const program = gl.createProgram();
+    if (!program) {
+        gl.deleteShader(vertexShader);
+        gl.deleteShader(fragmentShader);
+        return null;
+    }
+    gl.attachShader(program, vertexShader);
+    gl.attachShader(program, fragmentShader);
+    gl.bindAttribLocation(program, 0, "aPosition");
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        gl.getShaderParameter(vertexShader, gl.COMPILE_STATUS);
+        gl.getShaderParameter(fragmentShader, gl.COMPILE_STATUS);
+        gl.deleteShader(vertexShader);
+        gl.deleteShader(fragmentShader);
+        gl.deleteProgram(program);
+        return null;
+    }
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+    return program;
 }
 
 const ROUNDED_MIN_WEBGL_PIXEL_RATIO = 2;
@@ -1179,10 +1556,39 @@ export class GlassWebglRenderer {
     private readonly maxSceneTextureSize: number;
     private readonly smallMemory = useSmallMemoryBudget();
     private readonly framePixelLimit = this.smallMemory ? SMALL_FRAME_PIXELS : MAX_WEBGL_FRAMEBUFFER_PIXELS;
+    private readonly hasConstrainedMemoryHint = (() => {
+        const mem = typeof navigator !== "undefined" ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory : undefined;
+        return typeof mem === "number" && Number.isFinite(mem) && mem <= 4;
+    })();
+    private readonly programState: SharedGlProgramState;
+    private unpackFlipY = -1;
+    private readonly blurSamplingScratch: WebglBlurSamplingParams = {
+        shaderSigmaPx: 0,
+        blurOffset1X: 0,
+        blurOffset1Y: 0,
+        blurOffset2X: 0,
+        blurOffset2Y: 0,
+        clampNeeded: false,
+    };
+    private readonly hollowSamplingScratch: WebglBlurSamplingParams = {
+        shaderSigmaPx: 0,
+        blurOffset1X: 0,
+        blurOffset1Y: 0,
+        blurOffset2X: 0,
+        blurOffset2Y: 0,
+        clampNeeded: false,
+    };
+    private readonly interiorSamplingScratch: WebglBlurSamplingParams = {
+        shaderSigmaPx: 0,
+        blurOffset1X: 0,
+        blurOffset1Y: 0,
+        blurOffset2X: 0,
+        blurOffset2Y: 0,
+        clampNeeded: false,
+    };
     private readonly opticalTexture: WebGLTexture;
     private readonly opticalLutSize: number;
     private opticalLut: Uint8Array | null = null;
-    private opticalLutPeak: number | undefined;
     private opticalSurface: GlassSurface | null = null;
     private opticalIor = -1;
     private uploadCanvas: HTMLCanvasElement | null = null;
@@ -1207,17 +1613,23 @@ export class GlassWebglRenderer {
     private lastSharpness = -1;
     private readonly uHighlightLoc: WebGLUniformLocation | null;
     private readonly uSceneRectLoc: WebGLUniformLocation | null;
+    private readonly uUvPerCssPxLoc: WebGLUniformLocation | null;
+    private readonly uBezelBlurUvLoc: WebGLUniformLocation | null;
     private readonly uSceneTexLoc: WebGLUniformLocation | null;
     private readonly uHasSceneTexLoc: WebGLUniformLocation | null;
     private readonly uDprLoc: WebGLUniformLocation | null;
     private readonly uPixelSizeLoc: WebGLUniformLocation | null;
     private readonly uInteriorMarginLoc: WebGLUniformLocation | null;
+    private readonly uHollowLoc: WebGLUniformLocation | null;
+    private readonly uInteriorBlurScaleLoc: WebGLUniformLocation | null;
     private readonly uBlurOffset1Loc: WebGLUniformLocation | null;
     private readonly uBlurOffset2Loc: WebGLUniformLocation | null;
     private readonly uDirectBlurClampLoc: WebGLUniformLocation | null;
     private readonly uInteriorTexLoc: WebGLUniformLocation | null;
     private readonly uUseInteriorTexLoc: WebGLUniformLocation | null;
     private readonly uLightTiltLoc: WebGLUniformLocation | null;
+    private readonly uHalfPrimaryLoc: WebGLUniformLocation | null;
+    private readonly uHalfSecondaryLoc: WebGLUniformLocation | null;
     private readonly uSquircleLoc: WebGLUniformLocation | null;
     private readonly uCoalesceBleedLoc: WebGLUniformLocation | null;
     private readonly uPeerCountLoc: WebGLUniformLocation | null;
@@ -1228,18 +1640,27 @@ export class GlassWebglRenderer {
     private hasSceneTextureData = false;
     private hasSceneTextureInitialized = false;
     private sceneTextureMipmapped = false;
+    private sceneMipmapsDirty = false;
     private sceneCanvasWidth = 0;
     private sceneCanvasHeight = 0;
     private blurDownsampleProgram: WebGLProgram | null = null;
-    private blurDownsampleHalfPixelLoc: WebGLUniformLocation | null = null;
-    private blurDownsampleAlignedLoc: WebGLUniformLocation | null = null;
+    private blurTexelStepLoc: WebGLUniformLocation | null = null;
+    private blurHalfTexelLoc: WebGLUniformLocation | null = null;
+    private blurPassModeLoc: WebGLUniformLocation | null = null;
+    private blurCenterWeightLoc: WebGLUniformLocation | null = null;
+    private blurPairOffsetsLoc: WebGLUniformLocation | null = null;
+    private blurPairWeightsLoc: WebGLUniformLocation | null = null;
     private blurHalfDownFbo: WebGLFramebuffer | null = null;
     private blurHalfDownTexture: WebGLTexture | null = null;
     private blurHalfFbo: WebGLFramebuffer | null = null;
     private blurHalfTexture: WebGLTexture | null = null;
     private blurHalfWidth = 0;
     private blurHalfHeight = 0;
-    private cachedKawaseBlurValue = -1;
+    private cachedBlurSigmaKeyX = -1;
+    private cachedBlurSigmaKeyY = -1;
+    private cachedBlurDownscale = -1;
+    private preBlurVarianceSrcPxSq = 0;
+    private preBlurExact = false;
     private sceneBlurDirty = false;
     private blurDownsampleFailed = false;
     private interiorProgram: WebGLProgram | null = null;
@@ -1249,12 +1670,15 @@ export class GlassWebglRenderer {
     private interiorUSaturationLoc: WebGLUniformLocation | null = null;
     private interiorUSharpnessLoc: WebGLUniformLocation | null = null;
     private interiorUPixelSizeLoc: WebGLUniformLocation | null = null;
+    private interiorUHollowLoc: WebGLUniformLocation | null = null;
     private lastInteriorSaturation = -2;
     private lastInteriorSharpness = -1;
     private lastInteriorPixelSizeX = 0;
     private lastInteriorPixelSizeY = 0;
     private interiorUHighlightLoc: WebGLUniformLocation | null = null;
     private interiorUSceneRectLoc: WebGLUniformLocation | null = null;
+    private interiorUUvPerCssPxLoc: WebGLUniformLocation | null = null;
+    private interiorUBezelBlurUvLoc: WebGLUniformLocation | null = null;
     private interiorUBlurOffset1Loc: WebGLUniformLocation | null = null;
     private interiorUBlurOffset2Loc: WebGLUniformLocation | null = null;
     private interiorUDirectBlurClampLoc: WebGLUniformLocation | null = null;
@@ -1268,6 +1692,7 @@ export class GlassWebglRenderer {
     private lastInteriorBlurPx = -1;
     private lastInteriorMedium: GlassMediumCoefficients | null = null;
     private lastInteriorHighlight = -1;
+    private lastInteriorHollow = -1;
     private lastInteriorTiltH = Number.NaN;
     private lastInteriorTiltV = Number.NaN;
     private lastInteriorRelX = -1;
@@ -1306,7 +1731,13 @@ export class GlassWebglRenderer {
     private lastRelY = -1;
     private lastRelW = -1;
     private lastRelH = -1;
+    private lastUvPerCssX = -1;
+    private lastUvPerCssY = -1;
+    private lastBezelBlurUvX = Number.NaN;
+    private lastBezelBlurUvY = Number.NaN;
     private lastInteriorMargin = -1;
+    private lastHollow = -1;
+    private lastInteriorBlurScale = -1;
     private lastBlurOffset1X = Number.NaN;
     private lastBlurOffset1Y = Number.NaN;
     private lastBlurOffset2X = Number.NaN;
@@ -1325,6 +1756,7 @@ export class GlassWebglRenderer {
     private disposed = false;
     private transferCache: OpticalTransferCache | null = null;
     private transferCacheChecked = false;
+    private transferLayout: TransferLayout | null = null;
     private stableGeometryFrames = 0;
 
     private constructor(
@@ -1339,6 +1771,7 @@ export class GlassWebglRenderer {
         this.gl = gl;
         this.isWebgl2 = isWebgl2;
         this.program = program;
+        this.programState = { activeProgram: program };
         this.vertexBuffer = vertexBuffer;
         const viewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null;
         const maxTextureSize = Math.max(256, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096);
@@ -1370,17 +1803,23 @@ export class GlassWebglRenderer {
         this.uSharpnessLoc = gl.getUniformLocation(program, "uSharpness");
         this.uHighlightLoc = gl.getUniformLocation(program, "uHighlight");
         this.uSceneRectLoc = gl.getUniformLocation(program, "uSceneRect");
+        this.uUvPerCssPxLoc = gl.getUniformLocation(program, "uUvPerCssPx");
+        this.uBezelBlurUvLoc = gl.getUniformLocation(program, "uBezelBlurUv");
         this.uSceneTexLoc = gl.getUniformLocation(program, "uSceneTex");
         this.uHasSceneTexLoc = gl.getUniformLocation(program, "uHasSceneTex");
         this.uDprLoc = gl.getUniformLocation(program, "uDpr");
         this.uPixelSizeLoc = gl.getUniformLocation(program, "uPixelSize");
         this.uInteriorMarginLoc = gl.getUniformLocation(program, "uInteriorMargin");
+        this.uHollowLoc = gl.getUniformLocation(program, "uHollow");
+        this.uInteriorBlurScaleLoc = gl.getUniformLocation(program, "uInteriorBlurScale");
         this.uBlurOffset1Loc = gl.getUniformLocation(program, "uBlurOffset1");
         this.uBlurOffset2Loc = gl.getUniformLocation(program, "uBlurOffset2");
         this.uDirectBlurClampLoc = gl.getUniformLocation(program, "uDirectBlurClamp");
         this.uInteriorTexLoc = gl.getUniformLocation(program, "uInteriorTex");
         this.uUseInteriorTexLoc = gl.getUniformLocation(program, "uUseInteriorTex");
         this.uLightTiltLoc = gl.getUniformLocation(program, "uLightTilt");
+        this.uHalfPrimaryLoc = gl.getUniformLocation(program, "uHalfPrimary");
+        this.uHalfSecondaryLoc = gl.getUniformLocation(program, "uHalfSecondary");
         this.uSquircleLoc = gl.getUniformLocation(program, "uSquircle");
         this.uCoalesceBleedLoc = gl.getUniformLocation(program, "uCoalesceBleed");
         this.uPeerCountLoc = gl.getUniformLocation(program, "uPeerCount");
@@ -1392,6 +1831,12 @@ export class GlassWebglRenderer {
         gl.uniform1f(this.uHasSceneTexLoc, 0);
         gl.uniform1f(this.uDprLoc, 1);
         gl.uniform1f(this.uInteriorMarginLoc, 14);
+        if (this.uHollowLoc) {
+            gl.uniform1f(this.uHollowLoc, 0);
+        }
+        if (this.uInteriorBlurScaleLoc) {
+            gl.uniform1f(this.uInteriorBlurScaleLoc, 1);
+        }
         gl.uniform2f(this.uBlurOffset1Loc, 0, 0);
         gl.uniform2f(this.uBlurOffset2Loc, 0, 0);
         gl.uniform1f(this.uDirectBlurClampLoc, 0);
@@ -1403,6 +1848,12 @@ export class GlassWebglRenderer {
         }
         if (this.uLightTiltLoc) {
             gl.uniform2f(this.uLightTiltLoc, 0, 0);
+        }
+        if (this.uHalfPrimaryLoc) {
+            gl.uniform4f(this.uHalfPrimaryLoc, HALF_PRIMARY_X, HALF_PRIMARY_Y, HALF_PRIMARY_Z, 0);
+        }
+        if (this.uHalfSecondaryLoc) {
+            gl.uniform4f(this.uHalfSecondaryLoc, HALF_SECONDARY_X, HALF_SECONDARY_Y, HALF_SECONDARY_Z, 0);
         }
         if (this.uSquircleLoc) {
             gl.uniform1f(this.uSquircleLoc, 0);
@@ -1443,32 +1894,8 @@ export class GlassWebglRenderer {
         const programSources = isWebgl2
             ? buildWebgl2Sources(VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE, ["LG_WEBGL2"], false)
             : { vertex: VERTEX_SHADER_SOURCE, fragment: FRAGMENT_SHADER_SOURCE };
-        const vertexShader = compileShader(gl, gl.VERTEX_SHADER, programSources.vertex);
-        const fragmentShader = compileShader(gl, gl.FRAGMENT_SHADER, programSources.fragment);
-        if (!vertexShader || !fragmentShader) {
-            if (vertexShader) gl.deleteShader(vertexShader);
-            if (fragmentShader) gl.deleteShader(fragmentShader);
-            return null;
-        }
-
-        const program = gl.createProgram();
-        if (!program) {
-            gl.deleteShader(vertexShader);
-            gl.deleteShader(fragmentShader);
-            return null;
-        }
-
-        gl.attachShader(program, vertexShader);
-        gl.attachShader(program, fragmentShader);
-        gl.bindAttribLocation(program, 0, "aPosition");
-        gl.linkProgram(program);
-        gl.deleteShader(vertexShader);
-        gl.deleteShader(fragmentShader);
-
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-            gl.deleteProgram(program);
-            return null;
-        }
+        const program = createLinkedProgram(gl, programSources.vertex, programSources.fragment);
+        if (!program) return null;
 
         const vertexBuffer = gl.createBuffer();
         if (!vertexBuffer) {
@@ -1563,10 +1990,11 @@ export class GlassWebglRenderer {
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-        const canGenerateMipmap = this.supportsMipmapGeneration();
-        const minFilter = canGenerateMipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR;
+        if (this.unpackFlipY !== 1) {
+            this.unpackFlipY = 1;
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+        }
         if (
             this.hasSceneTextureInitialized &&
             uploadSource.width === this.sceneCanvasWidth &&
@@ -1574,22 +2002,16 @@ export class GlassWebglRenderer {
             typeof gl.texSubImage2D === "function"
         ) {
             gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
-            if (this.sceneTextureMipmapped !== canGenerateMipmap) {
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
-                this.sceneTextureMipmapped = canGenerateMipmap;
-            }
         } else {
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
             this.hasSceneTextureInitialized = true;
-            this.sceneTextureMipmapped = canGenerateMipmap;
+            this.sceneTextureMipmapped = false;
         }
-        if (canGenerateMipmap) {
-            gl.generateMipmap(gl.TEXTURE_2D);
-        }
+        this.sceneMipmapsDirty = this.supportsMipmapGeneration();
         this.sceneCanvasWidth = uploadSource.width;
         this.sceneCanvasHeight = uploadSource.height;
         this.boundSceneTexture = this.sceneTexture;
@@ -1604,6 +2026,24 @@ export class GlassWebglRenderer {
             typeof this.gl.generateMipmap === "function" &&
             typeof this.gl.LINEAR_MIPMAP_LINEAR === "number"
         );
+    }
+
+    private prepareSceneMipmaps(needsMipmaps: boolean): void {
+        if (!needsMipmaps && !this.sceneTextureMipmapped) return;
+        const { gl } = this;
+        gl.activeTexture(gl.TEXTURE0);
+        if (this.boundSceneTexture !== this.sceneTexture) {
+            gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
+            this.boundSceneTexture = this.sceneTexture;
+        }
+        if (needsMipmaps) {
+            gl.generateMipmap(gl.TEXTURE_2D);
+            this.sceneMipmapsDirty = false;
+        }
+        if (this.sceneTextureMipmapped !== needsMipmaps) {
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, needsMipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+            this.sceneTextureMipmapped = needsMipmaps;
+        }
     }
 
     private allocateHalfResTarget(
@@ -1630,59 +2070,102 @@ export class GlassWebglRenderer {
         return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     }
 
-    private prepareActiveSceneTexture(blurValue: number, useScene: boolean): WebGLTexture | null {
+    private prepareActiveSceneTexture(
+        blurValue: number,
+        useScene: boolean,
+        texelsPerCssX: number,
+        texelsPerCssY: number,
+    ): WebGLTexture | null {
         if (!useScene || !this.sceneTexture) {
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
             return this.sceneTexture;
         }
         if (
-            blurValue <= 6 ||
+            blurValue <= 0 ||
             this.blurDownsampleFailed ||
             this.sceneCanvasWidth < 4 ||
             this.sceneCanvasHeight < 4
         ) {
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
+            return this.sceneTexture;
+        }
+
+        const safeTexelsX = Number.isFinite(texelsPerCssX) && texelsPerCssX > 0 ? texelsPerCssX : 1;
+        const safeTexelsY = Number.isFinite(texelsPerCssY) && texelsPerCssY > 0 ? texelsPerCssY : 1;
+        const sigmaSrcX = blurValue * safeTexelsX;
+        const sigmaSrcY = blurValue * safeTexelsY;
+        const maxSigmaSrc = Math.max(sigmaSrcX, sigmaSrcY);
+        if (maxSigmaSrc < 0.08) {
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
             return this.sceneTexture;
         }
 
         const { gl } = this;
-        const blurDownsampleScale =
-            blurValue >= 10 && this.sceneCanvasWidth >= 16 && this.sceneCanvasHeight >= 16
-                ? 0.25
-                : 0.5;
-        const halfWidth = Math.max(2, Math.floor(this.sceneCanvasWidth * blurDownsampleScale));
-        const halfHeight = Math.max(2, Math.floor(this.sceneCanvasHeight * blurDownsampleScale));
+        if (
+            typeof gl.createFramebuffer !== "function" ||
+            typeof gl.bindFramebuffer !== "function" ||
+            typeof gl.framebufferTexture2D !== "function" ||
+            typeof gl.checkFramebufferStatus !== "function"
+        ) {
+            this.blurDownsampleFailed = true;
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
+            return this.sceneTexture;
+        }
+        const minSigmaSrc = Math.min(sigmaSrcX, sigmaSrcY);
+        const minSceneDim = Math.min(this.sceneCanvasWidth, this.sceneCanvasHeight);
+        let blurDownscale = 1;
+        let downVarianceSrcPxSq = 0;
+        let downPassMode = -1;
+        if (minSigmaSrc >= 9.0 && minSceneDim >= 256) {
+            blurDownscale = 0.125;
+            downVarianceSrcPxSq = 5.25;
+            downPassMode = 2;
+        } else if (minSigmaSrc >= 4.0 && minSceneDim >= 64) {
+            blurDownscale = 0.25;
+            downVarianceSrcPxSq = 1.25;
+            downPassMode = 1;
+        } else if (minSigmaSrc >= 1.8 && minSceneDim >= 32) {
+            blurDownscale = 0.5;
+            downVarianceSrcPxSq = 0.25;
+            downPassMode = 0;
+        }
+
+        const maxBlurWidth = Math.min(this.maxSceneTextureSize, this.maxViewportWidth);
+        const maxBlurHeight = Math.min(this.maxSceneTextureSize, this.maxViewportHeight);
+        let blurWidth = Math.max(2, Math.round(this.sceneCanvasWidth * blurDownscale));
+        let blurHeight = Math.max(2, Math.round(this.sceneCanvasHeight * blurDownscale));
+        if (blurWidth > maxBlurWidth || blurHeight > maxBlurHeight) {
+            const fitScale = Math.min(maxBlurWidth / blurWidth, maxBlurHeight / blurHeight);
+            blurWidth = Math.max(2, Math.floor(blurWidth * fitScale));
+            blurHeight = Math.max(2, Math.floor(blurHeight * fitScale));
+            if (downPassMode < 0) {
+                downPassMode = 0;
+                downVarianceSrcPxSq = 0.25;
+            }
+        }
 
         if (!this.blurDownsampleProgram) {
-            const vShader = compileShader(gl, gl.VERTEX_SHADER, KAWASE_DOWNSAMPLE_VERTEX);
-            const fShader = compileShader(gl, gl.FRAGMENT_SHADER, KAWASE_DOWNSAMPLE_FRAGMENT);
-            if (!vShader || !fShader) {
-                if (vShader) gl.deleteShader(vShader);
-                if (fShader) gl.deleteShader(fShader);
+            const blurProgram = createLinkedProgram(gl, SEPARABLE_BLUR_VERTEX, SEPARABLE_BLUR_FRAGMENT);
+            if (!blurProgram) {
                 this.blurDownsampleFailed = true;
+                this.preBlurVarianceSrcPxSq = 0;
+                this.preBlurExact = false;
                 return this.sceneTexture;
             }
-            const downsampleProgram = gl.createProgram();
-            if (!downsampleProgram) {
-                gl.deleteShader(vShader);
-                gl.deleteShader(fShader);
-                this.blurDownsampleFailed = true;
-                return this.sceneTexture;
-            }
-            gl.attachShader(downsampleProgram, vShader);
-            gl.attachShader(downsampleProgram, fShader);
-            gl.bindAttribLocation(downsampleProgram, 0, "aPosition");
-            gl.linkProgram(downsampleProgram);
-            gl.deleteShader(vShader);
-            gl.deleteShader(fShader);
-            if (!gl.getProgramParameter(downsampleProgram, gl.LINK_STATUS)) {
-                gl.deleteProgram(downsampleProgram);
-                this.blurDownsampleFailed = true;
-                return this.sceneTexture;
-            }
-            gl.useProgram(downsampleProgram);
-            gl.uniform1i(gl.getUniformLocation(downsampleProgram, "uSourceTex"), 0);
-            this.blurDownsampleHalfPixelLoc = gl.getUniformLocation(downsampleProgram, "uHalfPixel");
-            this.blurDownsampleAlignedLoc = gl.getUniformLocation(downsampleProgram, "uAlignedDownsample");
-            this.blurDownsampleProgram = downsampleProgram;
+            gl.useProgram(blurProgram);
+            this.programState.activeProgram = blurProgram;
+            gl.uniform1i(gl.getUniformLocation(blurProgram, "uSourceTex"), 0);
+            this.blurTexelStepLoc = gl.getUniformLocation(blurProgram, "uTexelStep");
+            this.blurHalfTexelLoc = gl.getUniformLocation(blurProgram, "uHalfTexel");
+            this.blurPassModeLoc = gl.getUniformLocation(blurProgram, "uPassMode");
+            this.blurCenterWeightLoc = gl.getUniformLocation(blurProgram, "uCenterWeight");
+            this.blurPairOffsetsLoc = gl.getUniformLocation(blurProgram, "uPairOffsets");
+            this.blurPairWeightsLoc = gl.getUniformLocation(blurProgram, "uPairWeights");
+            this.blurDownsampleProgram = blurProgram;
         }
 
         if (!this.blurHalfDownFbo) {
@@ -1720,29 +2203,37 @@ export class GlassWebglRenderer {
                 this.blurHalfTexture = null;
             }
             this.blurDownsampleFailed = true;
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
             return this.sceneTexture;
         }
 
-        if (halfWidth !== this.blurHalfWidth || halfHeight !== this.blurHalfHeight) {
-            this.blurHalfWidth = halfWidth;
-            this.blurHalfHeight = halfHeight;
-            const downReady = this.allocateHalfResTarget(
+        if (blurWidth !== this.blurHalfWidth || blurHeight !== this.blurHalfHeight) {
+            if (this.boundInteriorTexture === this.blurHalfTexture) {
+                const tex4 = (gl as unknown as { TEXTURE4?: number }).TEXTURE4 ?? gl.TEXTURE0 + 4;
+                gl.activeTexture(tex4);
+                gl.bindTexture(gl.TEXTURE_2D, null);
+                gl.activeTexture(gl.TEXTURE0);
+                this.boundInteriorTexture = null;
+            }
+            this.blurHalfWidth = blurWidth;
+            this.blurHalfHeight = blurHeight;
+            const pingReady = this.allocateHalfResTarget(
                 this.blurHalfDownFbo,
                 this.blurHalfDownTexture,
-                halfWidth,
-                halfHeight,
+                blurWidth,
+                blurHeight,
             );
-            const spreadReady = downReady
+            const pongReady = pingReady
                 ? this.allocateHalfResTarget(
                       this.blurHalfFbo,
                       this.blurHalfTexture,
-                      halfWidth,
-                      halfHeight,
-                      this.supportsMipmapGeneration(),
+                      blurWidth,
+                      blurHeight,
                   )
                 : false;
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            if (!spreadReady) {
+            if (!pongReady) {
                 gl.deleteFramebuffer(this.blurHalfDownFbo);
                 gl.deleteTexture(this.blurHalfDownTexture);
                 gl.deleteFramebuffer(this.blurHalfFbo);
@@ -1755,64 +2246,203 @@ export class GlassWebglRenderer {
                 this.blurHalfHeight = 0;
                 this.boundSceneTexture = null;
                 this.blurDownsampleFailed = true;
+                this.preBlurVarianceSrcPxSq = 0;
+                this.preBlurExact = false;
                 return this.sceneTexture;
             }
             this.sceneBlurDirty = true;
-            this.cachedKawaseBlurValue = -1;
+            this.cachedBlurSigmaKeyX = -1;
+            this.cachedBlurSigmaKeyY = -1;
+            this.cachedBlurDownscale = -1;
             this.boundSceneTexture = this.blurHalfTexture;
         }
 
-        const needsDownsamplePass = this.sceneBlurDirty;
-        const needsSpreadPass =
-            needsDownsamplePass || Math.abs(blurValue - this.cachedKawaseBlurValue) > 0.35;
+        const actualScaleX = blurWidth / this.sceneCanvasWidth;
+        const actualScaleY = blurHeight / this.sceneCanvasHeight;
+        const remSigmaSrcX = Math.sqrt(Math.max(0, sigmaSrcX * sigmaSrcX - downVarianceSrcPxSq));
+        const remSigmaSrcY = Math.sqrt(Math.max(0, sigmaSrcY * sigmaSrcY - downVarianceSrcPxSq));
+        const targetSigmaTexX = remSigmaSrcX * actualScaleX;
+        const targetSigmaTexY = remSigmaSrcY * actualScaleY;
+        const maxSigmaTex = Math.max(targetSigmaTexX, targetSigmaTexY);
+        const MAX_SIGMA_PER_PASS = 3.2;
+        const MAX_ITERATIONS = 4;
+        const iterCount =
+            maxSigmaTex > MAX_SIGMA_PER_PASS
+                ? Math.min(MAX_ITERATIONS, Math.ceil((maxSigmaTex / MAX_SIGMA_PER_PASS) ** 2))
+                : 1;
+        const invSqrtIter = 1 / Math.sqrt(iterCount);
+        const iterSigmaX = Math.min(MAX_SIGMA_PER_PASS, targetSigmaTexX * invSqrtIter);
+        const iterSigmaY = Math.min(MAX_SIGMA_PER_PASS, targetSigmaTexY * invSqrtIter);
 
-        if (needsSpreadPass) {
+        const sigmaKeyX = Math.round(sigmaSrcX * 20);
+        const sigmaKeyY = Math.round(sigmaSrcY * 20);
+        const needsBlurPass =
+            this.sceneBlurDirty ||
+            blurDownscale !== this.cachedBlurDownscale ||
+            Math.abs(sigmaKeyX - this.cachedBlurSigmaKeyX) > 1 ||
+            Math.abs(sigmaKeyY - this.cachedBlurSigmaKeyY) > 1;
+
+        if (needsBlurPass) {
+            if (this.boundInteriorTexture === this.blurHalfTexture) {
+                const tex4 = (gl as unknown as { TEXTURE4?: number }).TEXTURE4 ?? gl.TEXTURE0 + 4;
+                gl.activeTexture(tex4);
+                gl.bindTexture(gl.TEXTURE_2D, null);
+                gl.activeTexture(gl.TEXTURE0);
+                this.boundInteriorTexture = null;
+            }
+            this.sceneBlurDirty = false;
             this.sceneInteriorDirty = true;
-            gl.viewport(0, 0, halfWidth, halfHeight);
-            gl.useProgram(this.blurDownsampleProgram);
-            gl.activeTexture(gl.TEXTURE0);
+            this.cachedBlurDownscale = blurDownscale;
+            this.cachedBlurSigmaKeyX = sigmaKeyX;
+            this.cachedBlurSigmaKeyY = sigmaKeyY;
 
-            if (needsDownsamplePass) {
-                this.sceneBlurDirty = false;
-                gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurHalfDownFbo);
+            const restoreSceneMipFilter = this.sceneTextureMipmapped;
+            gl.activeTexture(gl.TEXTURE0);
+            if (restoreSceneMipFilter) {
                 gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
-                if (this.blurDownsampleAlignedLoc) {
-                    const aligned = this.sceneCanvasWidth === halfWidth * 2 &&
-                        this.sceneCanvasHeight === halfHeight * 2;
-                    gl.uniform1f(this.blurDownsampleAlignedLoc, aligned ? 1 : 0);
-                }
-                if (this.blurDownsampleHalfPixelLoc) {
-                    gl.uniform2f(
-                        this.blurDownsampleHalfPixelLoc,
-                        0.25 / halfWidth,
-                        0.25 / halfHeight,
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            }
+
+            gl.viewport(0, 0, blurWidth, blurHeight);
+            if (this.programState.activeProgram !== this.blurDownsampleProgram) {
+                gl.useProgram(this.blurDownsampleProgram);
+                this.programState.activeProgram = this.blurDownsampleProgram;
+            }
+
+            const invSceneW = 1 / this.sceneCanvasWidth;
+            const invSceneH = 1 / this.sceneCanvasHeight;
+            const invBlurW = 1 / blurWidth;
+            const invBlurH = 1 / blurHeight;
+
+            let inputTexForFirstH: WebGLTexture = this.sceneTexture;
+            let inputHalfTexelX = 0.5 * invSceneW;
+            let inputHalfTexelY = 0.5 * invSceneH;
+            let inputStepX = invSceneW;
+
+            if (downPassMode >= 0) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurHalfFbo);
+                gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
+                if (this.blurPassModeLoc) gl.uniform1f(this.blurPassModeLoc, downPassMode);
+                if (this.blurTexelStepLoc) gl.uniform2f(this.blurTexelStepLoc, invSceneW, invSceneH);
+                if (this.blurHalfTexelLoc) gl.uniform2f(this.blurHalfTexelLoc, 0.5 * invSceneW, 0.5 * invSceneH);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                inputTexForFirstH = this.blurHalfTexture;
+                inputHalfTexelX = 0.5 * invBlurW;
+                inputHalfTexelY = 0.5 * invBlurH;
+                inputStepX = invBlurW;
+            }
+
+            const kernelX = buildSeparableGaussianKernel(iterSigmaX);
+            const kernelY = iterSigmaY === iterSigmaX ? kernelX : buildSeparableGaussianKernel(iterSigmaY);
+            const isotropicKernel = kernelY === kernelX;
+            if (this.blurPassModeLoc) gl.uniform1f(this.blurPassModeLoc, 3);
+            if (isotropicKernel) {
+                if (this.blurCenterWeightLoc) gl.uniform1f(this.blurCenterWeightLoc, kernelX.centerWeight);
+                if (this.blurPairOffsetsLoc) {
+                    gl.uniform4f(
+                        this.blurPairOffsetsLoc,
+                        kernelX.offset1,
+                        kernelX.offset2,
+                        kernelX.offset3,
+                        kernelX.offset4,
                     );
+                }
+                if (this.blurPairWeightsLoc) {
+                    gl.uniform4f(
+                        this.blurPairWeightsLoc,
+                        kernelX.weight1,
+                        kernelX.weight2,
+                        kernelX.weight3,
+                        kernelX.weight4,
+                    );
+                }
+            }
+
+            for (let iteration = 0; iteration < iterCount; iteration += 1) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurHalfDownFbo);
+                gl.bindTexture(gl.TEXTURE_2D, iteration === 0 ? inputTexForFirstH : this.blurHalfTexture);
+                if (this.blurTexelStepLoc) {
+                    gl.uniform2f(this.blurTexelStepLoc, iteration === 0 ? inputStepX : invBlurW, 0);
+                }
+                if (this.blurHalfTexelLoc && (iteration === 0 || (iteration === 1 && downPassMode < 0))) {
+                    gl.uniform2f(
+                        this.blurHalfTexelLoc,
+                        iteration === 0 ? inputHalfTexelX : 0.5 * invBlurW,
+                        iteration === 0 ? inputHalfTexelY : 0.5 * invBlurH,
+                    );
+                }
+                if (!isotropicKernel) {
+                    if (this.blurCenterWeightLoc) gl.uniform1f(this.blurCenterWeightLoc, kernelX.centerWeight);
+                    if (this.blurPairOffsetsLoc) {
+                        gl.uniform4f(
+                            this.blurPairOffsetsLoc,
+                            kernelX.offset1,
+                            kernelX.offset2,
+                            kernelX.offset3,
+                            kernelX.offset4,
+                        );
+                    }
+                    if (this.blurPairWeightsLoc) {
+                        gl.uniform4f(
+                            this.blurPairWeightsLoc,
+                            kernelX.weight1,
+                            kernelX.weight2,
+                            kernelX.weight3,
+                            kernelX.weight4,
+                        );
+                    }
+                }
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+                gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurHalfFbo);
+                gl.bindTexture(gl.TEXTURE_2D, this.blurHalfDownTexture);
+                if (this.blurTexelStepLoc) gl.uniform2f(this.blurTexelStepLoc, 0, invBlurH);
+                if (this.blurHalfTexelLoc && iteration === 0 && downPassMode < 0) {
+                    gl.uniform2f(this.blurHalfTexelLoc, 0.5 * invBlurW, 0.5 * invBlurH);
+                }
+                if (!isotropicKernel) {
+                    if (this.blurCenterWeightLoc) gl.uniform1f(this.blurCenterWeightLoc, kernelY.centerWeight);
+                    if (this.blurPairOffsetsLoc) {
+                        gl.uniform4f(
+                            this.blurPairOffsetsLoc,
+                            kernelY.offset1,
+                            kernelY.offset2,
+                            kernelY.offset3,
+                            kernelY.offset4,
+                        );
+                    }
+                    if (this.blurPairWeightsLoc) {
+                        gl.uniform4f(
+                            this.blurPairWeightsLoc,
+                            kernelY.weight1,
+                            kernelY.weight2,
+                            kernelY.weight3,
+                            kernelY.weight4,
+                        );
+                    }
                 }
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
             }
 
-            this.cachedKawaseBlurValue = blurValue;
-            const kawaseSpread = 1.0 + Math.max(0, blurValue - 6) * 0.35;
-            gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurHalfFbo);
-            gl.bindTexture(gl.TEXTURE_2D, this.blurHalfDownTexture);
-            if (this.blurDownsampleAlignedLoc) gl.uniform1f(this.blurDownsampleAlignedLoc, 0);
-            if (this.blurDownsampleHalfPixelLoc) {
-                gl.uniform2f(
-                    this.blurDownsampleHalfPixelLoc,
-                    kawaseSpread / halfWidth,
-                    kawaseSpread / halfHeight,
-                );
+            if (restoreSceneMipFilter) {
+                gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
             }
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
             gl.bindTexture(gl.TEXTURE_2D, this.blurHalfTexture);
-            if (this.supportsMipmapGeneration()) {
-                gl.generateMipmap(gl.TEXTURE_2D);
-            }
             this.boundSceneTexture = this.blurHalfTexture;
         }
+
+        const achievedVarSrcX = downVarianceSrcPxSq + iterCount * (iterSigmaX / actualScaleX) ** 2;
+        const achievedVarSrcY = downVarianceSrcPxSq + iterCount * (iterSigmaY / actualScaleY) ** 2;
+        this.preBlurExact =
+            targetSigmaTexX <= MAX_SIGMA_PER_PASS * Math.sqrt(MAX_ITERATIONS) + 1e-4 &&
+            targetSigmaTexY <= MAX_SIGMA_PER_PASS * Math.sqrt(MAX_ITERATIONS) + 1e-4;
+        this.preBlurVarianceSrcPxSq = this.preBlurExact
+            ? sigmaSrcX * sigmaSrcY
+            : Math.sqrt(achievedVarSrcX * achievedVarSrcY);
 
         return this.blurHalfTexture;
     }
@@ -1845,14 +2475,20 @@ export class GlassWebglRenderer {
         interiorMargin: number,
         lightTiltHorizontal: number,
         lightTiltVertical: number,
+        effectiveHollow: boolean,
+        hollowBlurPx: number,
+        preBlurVarianceSrcPxSq: number,
+        residualInteriorSigmaPx: number,
     ): boolean {
         const innerCssW = frame.width - 2 * interiorMargin;
         const innerCssH = frame.height - 2 * interiorMargin;
+        const coarseBlurCss = effectiveHollow ? Math.max(frame.blur, hollowBlurPx) : frame.blur;
         if (
             this.interiorPassFailed ||
             !activeSceneTex ||
             !frame.sceneRect ||
-            blurRadiusPx <= 0 ||
+            residualInteriorSigmaPx < 2.0 ||
+            coarseBlurCss < 3 ||
             sharpness > 0 ||
             innerCssW < 96 ||
             innerCssH < 96 ||
@@ -1869,52 +2505,30 @@ export class GlassWebglRenderer {
                       vertex: `#define LG_INTERIOR_PASS\n${VERTEX_SHADER_SOURCE}`,
                       fragment: `#define LG_INTERIOR_PASS\n${FRAGMENT_SHADER_SOURCE}`,
                   };
-            const vShader = compileShader(
-                gl,
-                gl.VERTEX_SHADER,
-                interiorSources.vertex,
-            );
-            const fShader = compileShader(
-                gl,
-                gl.FRAGMENT_SHADER,
-                interiorSources.fragment,
-            );
-            if (!vShader || !fShader) {
-                if (vShader) gl.deleteShader(vShader);
-                if (fShader) gl.deleteShader(fShader);
-                this.interiorPassFailed = true;
-                return false;
-            }
-            const prog = gl.createProgram();
+            const prog = createLinkedProgram(gl, interiorSources.vertex, interiorSources.fragment);
             if (!prog) {
-                gl.deleteShader(vShader);
-                gl.deleteShader(fShader);
-                this.interiorPassFailed = true;
-                return false;
-            }
-            gl.attachShader(prog, vShader);
-            gl.attachShader(prog, fShader);
-            gl.bindAttribLocation(prog, 0, "aPosition");
-            gl.linkProgram(prog);
-            gl.deleteShader(vShader);
-            gl.deleteShader(fShader);
-            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-                gl.deleteProgram(prog);
                 this.interiorPassFailed = true;
                 return false;
             }
             gl.useProgram(prog);
+            this.programState.activeProgram = prog;
             gl.uniform1i(gl.getUniformLocation(prog, "uSceneTex"), 0);
             const bleedLoc = gl.getUniformLocation(prog, "uCoalesceBleed");
             if (bleedLoc) gl.uniform4f(bleedLoc, 0, 0, 0, 0);
+            const blurScaleLoc = gl.getUniformLocation(prog, "uInteriorBlurScale");
+            if (blurScaleLoc) gl.uniform1f(blurScaleLoc, 1);
             this.interiorUSizeLoc = gl.getUniformLocation(prog, "uSize");
             this.interiorUTintLoc = gl.getUniformLocation(prog, "uTint");
             this.interiorUMediumLoc = gl.getUniformLocation(prog, "uMedium");
             this.interiorUSaturationLoc = gl.getUniformLocation(prog, "uSaturation");
             this.interiorUSharpnessLoc = gl.getUniformLocation(prog, "uSharpness");
             this.interiorUPixelSizeLoc = gl.getUniformLocation(prog, "uPixelSize");
+            this.interiorUHollowLoc = gl.getUniformLocation(prog, "uHollow");
             this.interiorUHighlightLoc = gl.getUniformLocation(prog, "uHighlight");
             this.interiorUSceneRectLoc = gl.getUniformLocation(prog, "uSceneRect");
+            this.interiorUUvPerCssPxLoc = gl.getUniformLocation(prog, "uUvPerCssPx");
+            this.interiorUBezelBlurUvLoc = gl.getUniformLocation(prog, "uBezelBlurUv");
+            if (this.interiorUBezelBlurUvLoc) gl.uniform2f(this.interiorUBezelBlurUvLoc, 0, 0);
             this.interiorUBlurOffset1Loc = gl.getUniformLocation(prog, "uBlurOffset1");
             this.interiorUBlurOffset2Loc = gl.getUniformLocation(prog, "uBlurOffset2");
             this.interiorUDirectBlurClampLoc = gl.getUniformLocation(prog, "uDirectBlurClamp");
@@ -1971,15 +2585,20 @@ export class GlassWebglRenderer {
 
         const { relX, relY, relW, relH } = frame.sceneRect;
         const useBlurHalf = activeSceneTex === this.blurHalfTexture;
+        const effectivePreBlurVar = useBlurHalf ? preBlurVarianceSrcPxSq : 0;
+        const vibrancyFlag = blurRadiusPx >= 2.199 ? 1 : 0;
+        const interiorKeyBlur = coarseBlurCss * 1000 + effectivePreBlurVar + vibrancyFlag * 0.125;
+        const hollowFlag = effectiveHollow ? 1 : 0;
         const interiorParamsChanged =
             !this.hasInteriorKey ||
             frame.width !== this.lastInteriorFrameW ||
             frame.height !== this.lastInteriorFrameH ||
-            blurRadiusPx !== this.lastInteriorBlurPx ||
+            interiorKeyBlur !== this.lastInteriorBlurPx ||
             saturation !== this.lastInteriorSaturation ||
             sharpness !== this.lastInteriorSharpness ||
             medium !== this.lastInteriorMedium ||
             frame.highlight !== this.lastInteriorHighlight ||
+            hollowFlag !== this.lastInteriorHollow ||
             lightTiltHorizontal !== this.lastInteriorTiltH ||
             lightTiltVertical !== this.lastInteriorTiltV ||
             relX !== this.lastInteriorRelX ||
@@ -1989,28 +2608,32 @@ export class GlassWebglRenderer {
             useBlurHalf !== this.lastInteriorUseBlurHalf;
 
         if (this.sceneInteriorDirty || interiorParamsChanged) {
-            const blurUvX = (relW / Math.max(1.0, frame.width)) * blurRadiusPx;
-            const blurUvY = (relH / Math.max(1.0, frame.height)) * blurRadiusPx;
-            const blurOffset1X = blurUvX * 0.86;
-            const blurOffset1Y = blurUvY * 0.34;
-            const blurOffset2X = -blurUvX * 0.34;
-            const blurOffset2Y = blurUvY * 0.86;
-            const padX = Math.max(Math.abs(blurOffset1X), Math.abs(blurOffset2X));
-            const padY = Math.max(Math.abs(blurOffset1Y), Math.abs(blurOffset2Y));
-            const clampFlag =
-                relX - padX < 0.002 ||
-                relX + relW + padX > 0.998 ||
-                relY - padY < 0.002 ||
-                relY + relH + padY > 0.998
-                    ? 1
-                    : 0;
+            const interiorBlurSampling = resolveWebglBlurSamplingParams(
+                coarseBlurCss,
+                effectivePreBlurVar,
+                frame.width,
+                frame.height,
+                relX,
+                relY,
+                relW,
+                relH,
+                this.sceneCanvasWidth,
+                this.sceneCanvasHeight,
+                this.interiorSamplingScratch,
+            );
+            const clampFlag = interiorBlurSampling.clampNeeded ? 1 : 0;
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.interiorFbo);
             gl.viewport(0, 0, interiorW, interiorH);
-            gl.useProgram(this.interiorProgram);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, activeSceneTex);
-            this.boundSceneTexture = activeSceneTex;
+            if (this.programState.activeProgram !== this.interiorProgram) {
+                gl.useProgram(this.interiorProgram);
+                this.programState.activeProgram = this.interiorProgram;
+            }
+            if (this.boundSceneTexture !== activeSceneTex) {
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, activeSceneTex);
+                this.boundSceneTexture = activeSceneTex;
+            }
 
             if (this.interiorUSizeLoc && (frame.width !== this.lastInteriorFrameW || frame.height !== this.lastInteriorFrameH)) {
                 gl.uniform2f(this.interiorUSizeLoc, frame.width, frame.height);
@@ -2032,6 +2655,9 @@ export class GlassWebglRenderer {
             if (this.interiorUSharpnessLoc && sharpness !== this.lastInteriorSharpness) {
                 gl.uniform1f(this.interiorUSharpnessLoc, sharpness);
             }
+            if (this.interiorUHollowLoc && hollowFlag !== this.lastInteriorHollow) {
+                gl.uniform1f(this.interiorUHollowLoc, hollowFlag);
+            }
             if (medium !== this.lastInteriorMedium) {
                 if (this.interiorUTintLoc) {
                     gl.uniform4f(this.interiorUTintLoc, ...frame.tintColor, frame.tintOpacity);
@@ -2040,22 +2666,53 @@ export class GlassWebglRenderer {
                     gl.uniform4f(this.interiorUMediumLoc, ...medium);
                 }
             }
-            if (this.interiorUHighlightLoc) {
+            if (this.interiorUHighlightLoc && frame.highlight !== this.lastInteriorHighlight) {
                 gl.uniform4f(this.interiorUHighlightLoc, frame.highlight, 0, 4.0, blurRadiusPx);
             }
-            if (this.interiorUSceneRectLoc) {
+            if (
+                this.interiorUSceneRectLoc &&
+                (relX !== this.lastInteriorRelX ||
+                    relY !== this.lastInteriorRelY ||
+                    relW !== this.lastInteriorRelW ||
+                    relH !== this.lastInteriorRelH)
+            ) {
                 gl.uniform4f(this.interiorUSceneRectLoc, relX, relY, relW, relH);
             }
+            if (
+                this.interiorUUvPerCssPxLoc &&
+                (relW !== this.lastInteriorRelW ||
+                    relH !== this.lastInteriorRelH ||
+                    frame.width !== this.lastInteriorFrameW ||
+                    frame.height !== this.lastInteriorFrameH)
+            ) {
+                gl.uniform2f(
+                    this.interiorUUvPerCssPxLoc,
+                    relW / Math.max(1, frame.width),
+                    relH / Math.max(1, frame.height),
+                );
+            }
             if (this.interiorUBlurOffset1Loc) {
-                gl.uniform2f(this.interiorUBlurOffset1Loc, blurOffset1X, blurOffset1Y);
+                gl.uniform2f(
+                    this.interiorUBlurOffset1Loc,
+                    interiorBlurSampling.blurOffset1X,
+                    interiorBlurSampling.blurOffset1Y,
+                );
             }
             if (this.interiorUBlurOffset2Loc) {
-                gl.uniform2f(this.interiorUBlurOffset2Loc, blurOffset2X, blurOffset2Y);
+                gl.uniform2f(
+                    this.interiorUBlurOffset2Loc,
+                    interiorBlurSampling.blurOffset2X,
+                    interiorBlurSampling.blurOffset2Y,
+                );
             }
             if (this.interiorUDirectBlurClampLoc) {
                 gl.uniform1f(this.interiorUDirectBlurClampLoc, clampFlag);
             }
-            if (this.interiorULightTiltLoc) {
+            if (
+                this.interiorULightTiltLoc &&
+                (lightTiltHorizontal !== this.lastInteriorTiltH ||
+                    lightTiltVertical !== this.lastInteriorTiltV)
+            ) {
                 gl.uniform2f(this.interiorULightTiltLoc, lightTiltHorizontal, lightTiltVertical);
             }
 
@@ -2067,11 +2724,12 @@ export class GlassWebglRenderer {
             this.hasInteriorKey = true;
             this.lastInteriorFrameW = frame.width;
             this.lastInteriorFrameH = frame.height;
-            this.lastInteriorBlurPx = blurRadiusPx;
+            this.lastInteriorBlurPx = interiorKeyBlur;
             this.lastInteriorSaturation = saturation;
             this.lastInteriorSharpness = sharpness;
             this.lastInteriorMedium = medium;
             this.lastInteriorHighlight = frame.highlight;
+            this.lastInteriorHollow = hollowFlag;
             this.lastInteriorTiltH = lightTiltHorizontal;
             this.lastInteriorTiltV = lightTiltVertical;
             this.lastInteriorRelX = relX;
@@ -2106,23 +2764,20 @@ export class GlassWebglRenderer {
         const cssCanvasWidth = frame.width + bleedPx * 2;
         const cssCanvasHeight = frame.height + bleedPx * 2;
 
-        const sharpness = resolveGlassSharpness(frame.sharpness, frame.blur);
+        const rawSharpness = resolveGlassSharpness(frame.sharpness, frame.blur);
+        const tier = qualityTier;
+        const sharpness = tier >= 2 ? 0 : rawSharpness;
         const deviceDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
         const requestedPixelRatio =
             frame.pixelRatio ??
             (sharpness > 0 ? resolveSharpnessPixelRatio(sharpness, deviceDpr) : undefined);
-        const desiredDpr = resolveWebglPixelRatio(requestedPixelRatio, frame.radius);
-        const explicitDeviceMemory =
-            typeof navigator !== "undefined"
-                ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
-                : undefined;
-        const hasConstrainedMemoryHint =
-            typeof explicitDeviceMemory === "number" &&
-            Number.isFinite(explicitDeviceMemory) &&
-            explicitDeviceMemory <= 4;
+        let desiredDpr = resolveWebglPixelRatio(requestedPixelRatio, frame.radius);
+        if (frame.pixelRatio === undefined && tier >= 1) {
+            desiredDpr = tier >= 2 ? Math.min(desiredDpr, 1.0) : Math.min(desiredDpr, Math.max(1, Math.min(deviceDpr, 1.5)));
+        }
         const activeFramePixelLimit =
             (frame.sharpness !== undefined && frame.sharpness > 0) ||
-            (sharpness > 0 && !hasConstrainedMemoryHint)
+            (sharpness > 0 && !this.hasConstrainedMemoryHint)
                 ? Math.max(this.framePixelLimit, MAX_WEBGL_FRAMEBUFFER_PIXELS)
                 : this.framePixelLimit;
         const maxAreaScale = Math.sqrt(activeFramePixelLimit / (cssCanvasWidth * cssCanvasHeight));
@@ -2158,29 +2813,36 @@ export class GlassWebglRenderer {
             cornerStyle !== this.stableGeomCornerStyle;
         this.stableGeomCornerStyle = cornerStyle;
         if (geometryChanged) {
-            this.transferCache?.invalidate(dimensionsChanged);
+            this.transferCache?.invalidate(false);
+            this.transferLayout = null;
         }
         this.stableGeometryFrames = geometryChanged ? 0 : this.stableGeometryFrames + 1;
         if (frame.surface !== this.opticalSurface || frame.ior !== this.opticalIor) {
-            const lut = buildOpticalLut(frame.surface, frame.ior, this.opticalLutSize);
+            const lut = buildWebglOpticalLut(frame.surface, frame.ior, this.opticalLutSize);
             if (lut !== this.opticalLut) {
                 gl.activeTexture(gl.TEXTURE1);
                 gl.bindTexture(gl.TEXTURE_2D, this.opticalTexture);
-                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.opticalLutSize, 1, 0,
+                if (this.unpackFlipY !== 0) {
+                    this.unpackFlipY = 0;
+                    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+                    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+                }
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.opticalLutSize, 2, 0,
                     gl.RGBA, gl.UNSIGNED_BYTE, lut);
                 gl.activeTexture(gl.TEXTURE0);
                 this.opticalLut = lut;
-                this.opticalLutPeak = undefined;
             }
             this.opticalSurface = frame.surface;
             this.opticalIor = frame.ior;
         }
 
         const blurRadiusPx = frame.blur > 0 ? Math.min(22.0, frame.blur * 2.2) : 0;
+        const effectiveHollow = Boolean(
+            frame.hollow && direction === 0 && frame.width > bezel * 2 + 8 && frame.height > bezel * 2 + 8,
+        );
+        const hollowBlurPx = effectiveHollow ? Math.max(0, frame.hollowBlur ?? 6) : 0;
         const saturation = resolveGlassSaturation(frame.saturation) ?? -1;
-        const chromaStrength = resolveEffectiveChromaticAberration(
+        const chromaStrength = tier >= 2 ? 0 : resolveEffectiveChromaticAberration(
             frame.chromaticAberration,
             frame.abbeNumber,
             frame.ior,
@@ -2193,45 +2855,209 @@ export class GlassWebglRenderer {
             Math.max(0, frame.maxScaleMultiplier ?? Infinity) * bezel * 0.5,
             Math.max(0, frame.maxRefractionPx ?? Infinity),
         );
-        if (scaleRatio > 0 && this.opticalLut && Number.isFinite(maxTravel)) {
-            const peak = this.opticalLutPeak ??= getOpticalLutPeak(this.opticalLut);
-            const thicknessBoost = Math.min(2.25, Math.max(1, 0.95 + frame.thickness * 0.015625));
+        if (scaleRatio > 0 && Number.isFinite(maxTravel)) {
+            const svgPeakRaw = resolveSvgPeakDisplacement(frame.surface, bezel, frame.thickness, frame.ior);
             const { blueMultiplier: blueGain } = resolveChromaticChannelScales(1, chromaStrength);
             const interferenceGain = 1 + 0.10 * Math.max(0, peerCount - 0.5);
-            const geometryGain = (1.35 + 0.14) * interferenceGain;
-            const peakTravel = bezel * peak * geometryGain * thicknessBoost * blueGain;
+            const peakTravel = 0.5 * svgPeakRaw * interferenceGain * blueGain;
             if (peakTravel > 0) scaleRatio = Math.min(scaleRatio, maxTravel / peakTravel);
         }
         const useSceneFlag = this.hasSceneTextureData && Boolean(frame.sceneRect) ? 1.0 : 0.0;
         const medium = useSceneFlag > 0.5 ? this.getMediumCoefficients(frame) : null;
-        const activeSceneTex = this.prepareActiveSceneTexture(frame.blur, useSceneFlag > 0.5);
+        const uvPerCssX =
+            useSceneFlag > 0.5 && frame.sceneRect ? frame.sceneRect.relW / Math.max(1, frame.width) : 0;
+        const uvPerCssY =
+            useSceneFlag > 0.5 && frame.sceneRect ? frame.sceneRect.relH / Math.max(1, frame.height) : 0;
+        const texelsPerCssX = Math.abs(uvPerCssX) * this.sceneCanvasWidth;
+        const texelsPerCssY = Math.abs(uvPerCssY) * this.sceneCanvasHeight;
+
+        const isClearHollow = effectiveHollow && frame.blur <= 0 && hollowBlurPx > 0;
+        let activeSceneTex: WebGLTexture | null = this.sceneTexture;
+        let hollowSceneTex: WebGLTexture | null = null;
+        if (useSceneFlag > 0.5 && frame.sceneRect) {
+            if (frame.blur > 0) {
+                activeSceneTex = this.prepareActiveSceneTexture(
+                    frame.blur,
+                    true,
+                    texelsPerCssX,
+                    texelsPerCssY,
+                );
+            } else if (isClearHollow) {
+                const candidateHollowTex = this.prepareActiveSceneTexture(
+                    hollowBlurPx,
+                    true,
+                    texelsPerCssX,
+                    texelsPerCssY,
+                );
+                if (candidateHollowTex === this.blurHalfTexture && this.preBlurExact) {
+                    hollowSceneTex = candidateHollowTex;
+                }
+                activeSceneTex = this.sceneTexture;
+            } else {
+                this.preBlurVarianceSrcPxSq = 0;
+                this.preBlurExact = false;
+                activeSceneTex = this.sceneTexture;
+            }
+        } else {
+            this.preBlurVarianceSrcPxSq = 0;
+            this.preBlurExact = false;
+        }
+
+        const usesRawSceneOnUnit0 = useSceneFlag > 0.5 && activeSceneTex === this.sceneTexture;
+        if (this.sceneMipmapsDirty && usesRawSceneOnUnit0 && frame.sceneRect) {
+            const texelsX = texelsPerCssX * cssCanvasWidth;
+            const texelsY = texelsPerCssY * cssCanvasHeight;
+            const needsMipmaps =
+                (frame.blur > 0 && this.blurDownsampleFailed) ||
+                (isClearHollow && !hollowSceneTex) ||
+                texelsX > targetWidth ||
+                texelsY > targetHeight;
+            if (needsMipmaps || this.sceneTextureMipmapped) {
+                this.prepareSceneMipmaps(needsMipmaps);
+            }
+        }
         if (useSceneFlag > 0.5 && activeSceneTex && activeSceneTex !== this.boundSceneTexture) {
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, activeSceneTex);
             this.boundSceneTexture = activeSceneTex;
         }
+
+        const effectivePreBlurVar =
+            useSceneFlag > 0.5 && activeSceneTex === this.blurHalfTexture ? this.preBlurVarianceSrcPxSq : 0;
+        const blurSampling = this.blurSamplingScratch;
+        blurSampling.shaderSigmaPx = 0;
+        blurSampling.blurOffset1X = 0;
+        blurSampling.blurOffset1Y = 0;
+        blurSampling.blurOffset2X = 0;
+        blurSampling.blurOffset2Y = 0;
+        blurSampling.clampNeeded = false;
+        let activeBlurSampling: WebglBlurSamplingParams = blurSampling;
+        let bezelBlurUvX = 0;
+        let bezelBlurUvY = 0;
+        let interiorBlurScale = 1;
+        let interiorClampNeeded = false;
+        let residualInteriorSigmaPx = 0;
+        if (useSceneFlag > 0.5 && frame.sceneRect) {
+            const { relX, relY, relW, relH } = frame.sceneRect;
+            if (frame.blur > 0) {
+                const bezelPreBlurVar =
+                    activeSceneTex === this.blurHalfTexture && this.preBlurExact
+                        ? Number.POSITIVE_INFINITY
+                        : effectivePreBlurVar;
+                resolveWebglBlurSamplingParams(
+                    frame.blur,
+                    bezelPreBlurVar,
+                    frame.width,
+                    frame.height,
+                    relX,
+                    relY,
+                    relW,
+                    relH,
+                    this.sceneCanvasWidth,
+                    this.sceneCanvasHeight,
+                    blurSampling,
+                );
+                if (blurSampling.shaderSigmaPx > 1e-4) {
+                    bezelBlurUvX = Math.abs(uvPerCssX) * blurSampling.shaderSigmaPx;
+                    bezelBlurUvY = Math.abs(uvPerCssY) * blurSampling.shaderSigmaPx;
+                }
+                residualInteriorSigmaPx = blurSampling.shaderSigmaPx;
+                interiorClampNeeded = blurSampling.clampNeeded;
+                if (effectiveHollow && hollowBlurPx > frame.blur) {
+                    const hollowSampling = resolveWebglBlurSamplingParams(
+                        hollowBlurPx,
+                        effectivePreBlurVar,
+                        frame.width,
+                        frame.height,
+                        relX,
+                        relY,
+                        relW,
+                        relH,
+                        this.sceneCanvasWidth,
+                        this.sceneCanvasHeight,
+                        this.hollowSamplingScratch,
+                    );
+                    residualInteriorSigmaPx = hollowSampling.shaderSigmaPx;
+                    if (hollowSampling.shaderSigmaPx > 1e-4) {
+                        if (blurSampling.shaderSigmaPx > 1e-4) {
+                            interiorBlurScale = hollowSampling.shaderSigmaPx / blurSampling.shaderSigmaPx;
+                        } else {
+                            activeBlurSampling = hollowSampling;
+                        }
+                    }
+                    interiorClampNeeded = activeBlurSampling.clampNeeded || hollowSampling.clampNeeded;
+                }
+            } else if (isClearHollow) {
+                if (hollowSceneTex) {
+                    interiorClampNeeded =
+                        relX < 0.002 || relX + relW > 0.998 || relY < 0.002 || relY + relH > 0.998;
+                } else {
+                    resolveWebglBlurSamplingParams(
+                        hollowBlurPx,
+                        0,
+                        frame.width,
+                        frame.height,
+                        relX,
+                        relY,
+                        relW,
+                        relH,
+                        this.sceneCanvasWidth,
+                        this.sceneCanvasHeight,
+                        blurSampling,
+                    );
+                    residualInteriorSigmaPx = blurSampling.shaderSigmaPx;
+                    interiorClampNeeded = blurSampling.clampNeeded;
+                }
+            }
+        }
+
         const interiorMargin = Math.max(Math.max(1.0, bezel), 14.0, 0.707107 / dpr + 0.5);
         const lightTiltHorizontal = frame.lightTilt?.horizontal ?? 0;
         const lightTiltVertical = frame.lightTilt?.vertical ?? 0;
-        const useInteriorTex =
-            medium && peerCount === 0 && bleedPx === 0
-                ? this.prepareCoarseInterior(
-                      frame,
-                      activeSceneTex ?? this.sceneTexture,
-                      medium,
-                      blurRadiusPx,
-                      saturation,
-                      sharpness,
-                      dpr,
-                      interiorMargin,
-                      lightTiltHorizontal,
-                      lightTiltVertical,
-                  )
-                : false;
-        if (this.stableGeometryFrames >= 2 && peerCount === 0 && bleedPx === 0) {
-            if (!this.transferCacheChecked && canAllocateOpticalTransfer(targetWidth, targetHeight, this.maxTextureSize)) {
+        let interiorTexMode: 0 | 1 | 2 = 0;
+        if (hollowSceneTex) {
+            if (this.boundInteriorTexture !== hollowSceneTex) {
+                const tex4 = (gl as unknown as { TEXTURE4?: number }).TEXTURE4 ?? gl.TEXTURE0 + 4;
+                gl.activeTexture(tex4);
+                gl.bindTexture(gl.TEXTURE_2D, hollowSceneTex);
+                gl.activeTexture(gl.TEXTURE0);
+                this.boundInteriorTexture = hollowSceneTex;
+            }
+            interiorTexMode = 2;
+        } else if (
+            medium &&
+            peerCount === 0 &&
+            bleedPx === 0 &&
+            this.prepareCoarseInterior(
+                frame,
+                activeSceneTex ?? this.sceneTexture,
+                medium,
+                blurRadiusPx,
+                saturation,
+                sharpness,
+                dpr,
+                interiorMargin,
+                lightTiltHorizontal,
+                lightTiltVertical,
+                effectiveHollow,
+                hollowBlurPx,
+                effectivePreBlurVar,
+                residualInteriorSigmaPx,
+            )
+        ) {
+            interiorTexMode = 1;
+        }
+
+        if (this.isWebgl2 && this.stableGeometryFrames >= 2 && peerCount === 0 && bleedPx === 0) {
+            const layout = this.transferLayout ??= resolveTransferLayout(frame, targetWidth, targetHeight, interiorMargin);
+            if (!this.transferCacheChecked && canAllocateOpticalTransfer(targetWidth, layout.storageHeight, this.maxTextureSize)) {
                 this.transferCacheChecked = true;
-                this.transferCache = OpticalTransferCache.create(gl, VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE);
+                this.transferCache = OpticalTransferCache.create(
+                    gl,
+                    VERTEX_SHADER_SOURCE,
+                    FRAGMENT_SHADER_SOURCE,
+                    this.programState,
+                );
             }
             if (
                 this.transferCache?.render(
@@ -2240,8 +3066,7 @@ export class GlassWebglRenderer {
                     scaleRatio,
                     direction,
                     edgeFade,
-                    targetWidth,
-                    targetHeight,
+                    layout,
                     dpr,
                     this.opticalTexture,
                     this.opticalLutSize,
@@ -2251,13 +3076,23 @@ export class GlassWebglRenderer {
                     saturation,
                     sharpness,
                     medium,
-                    useInteriorTex,
+                    interiorTexMode,
+                    activeBlurSampling,
+                    effectiveHollow,
+                    hollowBlurPx,
+                    interiorBlurScale,
+                    interiorClampNeeded,
+                    bezelBlurUvX,
+                    bezelBlurUvY,
                 )
             ) {
                 return;
             }
         }
-        gl.useProgram(this.program);
+        if (this.programState.activeProgram !== this.program) {
+            gl.useProgram(this.program);
+            this.programState.activeProgram = this.program;
+        }
 
         const surfaceId = resolveSurfaceId(frame.surface);
         if (direction !== this.lastRefractionDirection || edgeFade !== this.lastRefractionEdgeFade) {
@@ -2383,10 +3218,19 @@ export class GlassWebglRenderer {
             gl.uniform1f(this.uInteriorMarginLoc, interiorMargin);
         }
 
-        const useInteriorFlag = useInteriorTex ? 1 : 0;
-        if (this.uUseInteriorTexLoc && useInteriorFlag !== this.lastUseInteriorTex) {
-            this.lastUseInteriorTex = useInteriorFlag;
-            gl.uniform1f(this.uUseInteriorTexLoc, useInteriorFlag);
+        const hollowFlag = effectiveHollow ? 1 : 0;
+        if (this.uHollowLoc && hollowFlag !== this.lastHollow) {
+            this.lastHollow = hollowFlag;
+            gl.uniform1f(this.uHollowLoc, hollowFlag);
+        }
+        if (this.uInteriorBlurScaleLoc && interiorBlurScale !== this.lastInteriorBlurScale) {
+            this.lastInteriorBlurScale = interiorBlurScale;
+            gl.uniform1f(this.uInteriorBlurScaleLoc, interiorBlurScale);
+        }
+
+        if (this.uUseInteriorTexLoc && interiorTexMode !== this.lastUseInteriorTex) {
+            this.lastUseInteriorTex = interiorTexMode;
+            gl.uniform1f(this.uUseInteriorTexLoc, interiorTexMode);
         }
 
         if (useSceneFlag !== this.lastHasScene) {
@@ -2407,12 +3251,23 @@ export class GlassWebglRenderer {
                 this.lastRelH = relH;
                 gl.uniform4f(this.uSceneRectLoc, relX, relY, relW, relH);
             }
-            const blurUvX = blurRadiusPx > 0 ? (relW / Math.max(1.0, frame.width)) * blurRadiusPx : 0;
-            const blurUvY = blurRadiusPx > 0 ? (relH / Math.max(1.0, frame.height)) * blurRadiusPx : 0;
-            const blurOffset1X = blurUvX * 0.86;
-            const blurOffset1Y = blurUvY * 0.34;
-            const blurOffset2X = -blurUvX * 0.34;
-            const blurOffset2Y = blurUvY * 0.86;
+            if (
+                this.uUvPerCssPxLoc &&
+                (uvPerCssX !== this.lastUvPerCssX || uvPerCssY !== this.lastUvPerCssY)
+            ) {
+                this.lastUvPerCssX = uvPerCssX;
+                this.lastUvPerCssY = uvPerCssY;
+                gl.uniform2f(this.uUvPerCssPxLoc, uvPerCssX, uvPerCssY);
+            }
+            if (
+                this.uBezelBlurUvLoc &&
+                (bezelBlurUvX !== this.lastBezelBlurUvX || bezelBlurUvY !== this.lastBezelBlurUvY)
+            ) {
+                this.lastBezelBlurUvX = bezelBlurUvX;
+                this.lastBezelBlurUvY = bezelBlurUvY;
+                gl.uniform2f(this.uBezelBlurUvLoc, bezelBlurUvX, bezelBlurUvY);
+            }
+            const { blurOffset1X, blurOffset1Y, blurOffset2X, blurOffset2Y } = activeBlurSampling;
             if (blurOffset1X !== this.lastBlurOffset1X || blurOffset1Y !== this.lastBlurOffset1Y) {
                 this.lastBlurOffset1X = blurOffset1X;
                 this.lastBlurOffset1Y = blurOffset1Y;
@@ -2423,15 +3278,7 @@ export class GlassWebglRenderer {
                 this.lastBlurOffset2Y = blurOffset2Y;
                 gl.uniform2f(this.uBlurOffset2Loc, blurOffset2X, blurOffset2Y);
             }
-            const padX = Math.max(Math.abs(blurOffset1X), Math.abs(blurOffset2X));
-            const padY = Math.max(Math.abs(blurOffset1Y), Math.abs(blurOffset2Y));
-            const directBlurClamp =
-                relX - padX < 0.002 ||
-                relX + relW + padX > 0.998 ||
-                relY - padY < 0.002 ||
-                relY + relH + padY > 0.998
-                    ? 1
-                    : 0;
+            const directBlurClamp = interiorClampNeeded ? 1 : 0;
             if (directBlurClamp !== this.lastDirectBlurClamp) {
                 this.lastDirectBlurClamp = directBlurClamp;
                 gl.uniform1f(this.uDirectBlurClampLoc, directBlurClamp);
@@ -2439,13 +3286,27 @@ export class GlassWebglRenderer {
         }
 
         if (
-            this.uLightTiltLoc &&
-            (lightTiltHorizontal !== this.lastLightTiltHorizontal ||
-                lightTiltVertical !== this.lastLightTiltVertical)
+            lightTiltHorizontal !== this.lastLightTiltHorizontal ||
+            lightTiltVertical !== this.lastLightTiltVertical
         ) {
             this.lastLightTiltHorizontal = lightTiltHorizontal;
             this.lastLightTiltVertical = lightTiltVertical;
-            gl.uniform2f(this.uLightTiltLoc, lightTiltHorizontal, lightTiltVertical);
+            if (this.uLightTiltLoc) {
+                gl.uniform2f(this.uLightTiltLoc, lightTiltHorizontal, lightTiltVertical);
+            }
+            const tiltMag = Math.min(1, Math.hypot(lightTiltHorizontal, lightTiltVertical));
+            if (this.uHalfPrimaryLoc) {
+                const px = HALF_PRIMARY_X + lightTiltHorizontal * 0.30;
+                const py = HALF_PRIMARY_Y + lightTiltVertical * 0.30;
+                const invP = 1 / Math.hypot(px, py, HALF_PRIMARY_Z);
+                gl.uniform4f(this.uHalfPrimaryLoc, px * invP, py * invP, HALF_PRIMARY_Z * invP, tiltMag);
+            }
+            if (this.uHalfSecondaryLoc) {
+                const sx = HALF_SECONDARY_X - lightTiltHorizontal * 0.24;
+                const sy = HALF_SECONDARY_Y - lightTiltVertical * 0.24;
+                const invS = 1 / Math.hypot(sx, sy, HALF_SECONDARY_Z);
+                gl.uniform4f(this.uHalfSecondaryLoc, sx * invS, sy * invS, HALF_SECONDARY_Z * invS, 0);
+            }
         }
 
         if (this.uSquircleLoc && squircleFlag !== this.lastSquircle) {
@@ -2551,6 +3412,13 @@ export class GlassWebglRenderer {
         this.hasSceneTextureInitialized = false;
         this.sceneTextureMipmapped = false;
         this.hasSceneTextureData = false;
+        this.sceneMipmapsDirty = false;
+        this.preBlurVarianceSrcPxSq = 0;
+        this.preBlurExact = false;
+        this.cachedBlurSigmaKeyX = -1;
+        this.cachedBlurSigmaKeyY = -1;
+        this.cachedBlurDownscale = -1;
+        this.sceneBlurDirty = false;
         this.releaseUploadCanvas();
     }
 

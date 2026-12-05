@@ -35,15 +35,27 @@ const DEFAULT_INTERACTION_RANGE_PX = 42;
 const MAX_CANVAS_BLEED_PX = 24;
 const GRID_MIN_PARTICIPANTS = 16;
 const GRID_CELL_SIZE = 128;
+const INV_GRID_CELL_SIZE = 1 / GRID_CELL_SIZE;
 const COARSE_GRID_CELL_SIZE = 1024;
+const INV_COARSE_GRID_CELL_SIZE = 1 / COARSE_GRID_CELL_SIZE;
 const MAX_GRID_CELLS = 16;
-const MAX_QUERY_CELLS = 64;
 const EMPTY_PEERS: readonly CoalescencePeer[] = Object.freeze([]);
 export const EMPTY_COALESCENCE_SNAPSHOT: CoalescenceSnapshot = Object.freeze({
     peers: EMPTY_PEERS,
     interferenceIntensity: 0,
     requiredBleedPx: 0,
 });
+
+function isDomAncestorPair(firstElement: HTMLElement, secondElement: HTMLElement): boolean {
+    const firstParent = firstElement.parentNode;
+    if (firstParent !== null && firstParent !== undefined && firstParent === secondElement.parentNode) {
+        return false;
+    }
+    if (firstElement.childElementCount !== 0 && firstElement.contains(secondElement)) {
+        return true;
+    }
+    return secondElement.childElementCount !== 0 && secondElement.contains(firstElement);
+}
 
 function exceedsAxialRange(
     leftA: number,
@@ -64,10 +76,17 @@ function exceedsAxialRange(
     );
 }
 
+function markNodeBoundsProbed(node: InternalNodeState): void {
+    if (!node.boundsProbed) {
+        node.boundsProbed = true;
+        if (unprobedNodeCount > 0) unprobedNodeCount -= 1;
+    }
+}
+
 function ensureNodeBounds(node: InternalNodeState): boolean {
     if (node.width >= 2 && node.height >= 2) return true;
     if (node.boundsProbed) return false;
-    node.boundsProbed = true;
+    markNodeBoundsProbed(node);
     const bounds = node.participant.readBounds();
     if (!bounds) return false;
     node.left = bounds.left;
@@ -77,6 +96,7 @@ function ensureNodeBounds(node: InternalNodeState): boolean {
     node.radius = bounds.radius;
     node.bezel = bounds.bezel;
     if (node.width < 2 || node.height < 2) return false;
+    currentGeometryEpoch += 1;
     spatialGrid?.update(node);
     return true;
 }
@@ -84,6 +104,25 @@ function ensureNodeBounds(node: InternalNodeState): boolean {
 let nextParticipantOrder = 1;
 let currentNotifyEpoch = 0;
 let currentQueryEpoch = 0;
+let currentGeometryEpoch = 1;
+let unprobedNodeCount = 0;
+
+interface MutableCoalescencePeer {
+    relCenterX: number;
+    relCenterY: number;
+    halfWidth: number;
+    halfHeight: number;
+    radius: number;
+    mergeRadius: number;
+    wavePhase: number;
+    priorityWinsTie: boolean;
+}
+
+interface MutableCoalescenceSnapshot {
+    peers: readonly CoalescencePeer[];
+    interferenceIntensity: number;
+    requiredBleedPx: number;
+}
 
 interface InternalNodeState {
     readonly order: number;
@@ -104,6 +143,16 @@ interface InternalNodeState {
     dependents: Set<InternalNodeState> | null;
     lastNotifyEpoch: number;
     lastQueryEpoch: number;
+    lastSnapshotEpoch: number;
+    lastSnapshotWaveEpoch: number;
+    waveEpoch: number;
+    wavePhase: number;
+    lastWaveClockMs: number;
+    bufferSlot: 0 | 1;
+    peerBuffers: [MutableCoalescencePeer[] | null, MutableCoalescencePeer[] | null];
+    snapshotBuffers: [MutableCoalescenceSnapshot | null, MutableCoalescenceSnapshot | null];
+    snapshotDirty: boolean;
+    lastSnapshot: CoalescenceSnapshot | null;
 }
 
 const participantNodes = new Map<HTMLElement, InternalNodeState>();
@@ -198,12 +247,51 @@ class SpatialHashLevel {
         coreMinY: number,
         coreMaxX: number,
         coreMaxY: number,
-        maxCoreDistSq: number,
+        initialMaxCoreDistSq: number,
+        getCutoffCoreDistSq: () => number,
+        queryEpoch: number,
+        visit: (node: InternalNodeState) => void,
     ): void {
+        if (this.rows.size === 0) return;
         const size = this.cellSize;
-        for (let y = firstY; y <= lastY; y += 1) {
-            const row = this.rows.get(y);
-            if (!row) continue;
+        const safeRange =
+            Number.isSafeInteger(firstX) &&
+            Number.isSafeInteger(lastX) &&
+            Number.isSafeInteger(firstY) &&
+            Number.isSafeInteger(lastY);
+        const spanY = safeRange ? lastY - firstY + 1 : Infinity;
+        const spanX = safeRange ? lastX - firstX + 1 : Infinity;
+
+        const processCell = (x: number, cell: Set<InternalNodeState>, dySq: number): void => {
+            const cellMinX = x * size;
+            const cellMaxX = cellMinX + size;
+            const dx =
+                cellMaxX < coreMinX
+                    ? coreMinX - cellMaxX
+                    : cellMinX > coreMaxX
+                      ? cellMinX - coreMaxX
+                      : 0;
+            const distSq = dx * dx + dySq;
+            if (distSq > initialMaxCoreDistSq) return;
+            if (distSq === 0) {
+                lastAstarExpandedCells += 1;
+                for (const node of cell) {
+                    if (node.lastQueryEpoch === queryEpoch) continue;
+                    node.lastQueryEpoch = queryEpoch;
+                    lastAstarEvaluatedNodes += 1;
+                    visit(node);
+                }
+                return;
+            }
+            const liveBoundSq = Math.min(initialMaxCoreDistSq, getCutoffCoreDistSq());
+            if (distSq > liveBoundSq) {
+                lastAstarPrunedCells += 1;
+                return;
+            }
+            pushAstarCell(cell, distSq);
+        };
+
+        const processRow = (y: number, row: Map<number, Set<InternalNodeState>>): void => {
             const cellMinY = y * size;
             const cellMaxY = cellMinY + size;
             const dy =
@@ -213,23 +301,73 @@ class SpatialHashLevel {
                       ? cellMinY - coreMaxY
                       : 0;
             const dySq = dy * dy;
-            if (dySq > maxCoreDistSq) continue;
+            if (dySq > initialMaxCoreDistSq) return;
+            const rowLiveBoundSq = Math.min(initialMaxCoreDistSq, getCutoffCoreDistSq());
+            if (dySq > rowLiveBoundSq) {
+                if (row.size > 0 && spanX > 0) {
+                    lastAstarPrunedCells += Math.min(row.size, spanX);
+                }
+                return;
+            }
+            if (spanX > row.size * 2) {
+                for (const [x, cell] of row) {
+                    if (x < firstX || x > lastX) continue;
+                    processCell(x, cell, dySq);
+                }
+                return;
+            }
             for (let x = firstX; x <= lastX; x += 1) {
                 const cell = row.get(x);
                 if (!cell) continue;
-                const cellMinX = x * size;
-                const cellMaxX = cellMinX + size;
-                const dx =
-                    cellMaxX < coreMinX
-                        ? coreMinX - cellMaxX
-                        : cellMinX > coreMaxX
-                          ? cellMinX - coreMaxX
-                          : 0;
-                const distSq = dx * dx + dySq;
-                if (distSq <= maxCoreDistSq) {
-                    pushAstarCell(cell, distSq);
-                }
+                processCell(x, cell, dySq);
             }
+        };
+
+        if (spanY > this.rows.size * 2) {
+            for (const [y, row] of this.rows) {
+                if (y < firstY || y > lastY) continue;
+                processRow(y, row);
+            }
+            return;
+        }
+        const coreRowStart = Math.max(firstY, Math.floor(coreMinY / size));
+        const coreRowEnd = Math.min(lastY, Math.floor(coreMaxY / size));
+        for (let y = coreRowStart; y <= coreRowEnd; y += 1) {
+            const row = this.rows.get(y);
+            if (!row) continue;
+            const coreColStart = Math.max(firstX, Math.floor(coreMinX / size));
+            const coreColEnd = Math.min(lastX, Math.floor(coreMaxX / size));
+            if (coreColEnd - coreColStart + 1 <= row.size * 2) {
+                for (let x = coreColStart; x <= coreColEnd; x += 1) {
+                    const cell = row.get(x);
+                    if (cell) processCell(x, cell, 0);
+                }
+                if (spanX > row.size * 2) {
+                    for (const [x, cell] of row) {
+                        if (x < firstX || x > lastX || (x >= coreColStart && x <= coreColEnd)) continue;
+                        processCell(x, cell, 0);
+                    }
+                } else {
+                    for (let x = firstX; x < coreColStart; x += 1) {
+                        const cell = row.get(x);
+                        if (cell) processCell(x, cell, 0);
+                    }
+                    for (let x = coreColEnd + 1; x <= lastX; x += 1) {
+                        const cell = row.get(x);
+                        if (cell) processCell(x, cell, 0);
+                    }
+                }
+            } else {
+                processRow(y, row);
+            }
+        }
+        for (let y = firstY; y < coreRowStart; y += 1) {
+            const row = this.rows.get(y);
+            if (row) processRow(y, row);
+        }
+        for (let y = coreRowEnd + 1; y <= lastY; y += 1) {
+            const row = this.rows.get(y);
+            if (row) processRow(y, row);
         }
     }
 
@@ -239,14 +377,86 @@ class SpatialHashLevel {
         lastX: number,
         lastY: number,
         visit: (node: InternalNodeState) => void,
+        queryEpoch: number,
         coreMinX = -Infinity,
         coreMinY = -Infinity,
         coreMaxX = Infinity,
         coreMaxY = Infinity,
         maxCoreDistSq = Infinity,
     ): void {
+        if (this.rows.size === 0) return;
         const pruneCorners = Number.isFinite(maxCoreDistSq);
         const size = this.cellSize;
+        const safeRange =
+            Number.isSafeInteger(firstX) &&
+            Number.isSafeInteger(lastX) &&
+            Number.isSafeInteger(firstY) &&
+            Number.isSafeInteger(lastY);
+        const spanY = safeRange ? lastY - firstY + 1 : Infinity;
+        const spanX = safeRange ? lastX - firstX + 1 : Infinity;
+
+        if (spanY > this.rows.size * 2) {
+            for (const [y, row] of this.rows) {
+                if (y < firstY || y > lastY) continue;
+                let dySq = 0;
+                if (pruneCorners) {
+                    const cellMinY = y * size;
+                    const cellMaxY = cellMinY + size;
+                    const dy =
+                        cellMaxY < coreMinY
+                            ? coreMinY - cellMaxY
+                            : cellMinY > coreMaxY
+                              ? cellMinY - coreMaxY
+                              : 0;
+                    dySq = dy * dy;
+                    if (dySq > maxCoreDistSq) continue;
+                }
+                if (spanX > row.size * 2) {
+                    for (const [x, cell] of row) {
+                        if (x < firstX || x > lastX) continue;
+                        if (pruneCorners) {
+                            const cellMinX = x * size;
+                            const cellMaxX = cellMinX + size;
+                            const dx =
+                                cellMaxX < coreMinX
+                                    ? coreMinX - cellMaxX
+                                    : cellMinX > coreMaxX
+                                      ? cellMinX - coreMaxX
+                                      : 0;
+                            if (dx * dx + dySq > maxCoreDistSq) continue;
+                        }
+                        for (const node of cell) {
+                            if (node.lastQueryEpoch === queryEpoch) continue;
+                            node.lastQueryEpoch = queryEpoch;
+                            visit(node);
+                        }
+                    }
+                } else {
+                    for (let x = firstX; x <= lastX; x += 1) {
+                        const cell = row.get(x);
+                        if (!cell) continue;
+                        if (pruneCorners) {
+                            const cellMinX = x * size;
+                            const cellMaxX = cellMinX + size;
+                            const dx =
+                                cellMaxX < coreMinX
+                                    ? coreMinX - cellMaxX
+                                    : cellMinX > coreMaxX
+                                      ? cellMinX - coreMaxX
+                                      : 0;
+                            if (dx * dx + dySq > maxCoreDistSq) continue;
+                        }
+                        for (const node of cell) {
+                            if (node.lastQueryEpoch === queryEpoch) continue;
+                            node.lastQueryEpoch = queryEpoch;
+                            visit(node);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         for (let y = firstY; y <= lastY; y += 1) {
             const row = this.rows.get(y);
             if (!row) continue;
@@ -263,30 +473,45 @@ class SpatialHashLevel {
                 dySq = dy * dy;
                 if (dySq > maxCoreDistSq) continue;
             }
-            for (let x = firstX; x <= lastX; x += 1) {
-                const cell = row.get(x);
-                if (!cell) continue;
-                if (pruneCorners) {
-                    const cellMinX = x * size;
-                    const cellMaxX = cellMinX + size;
-                    const dx =
-                        cellMaxX < coreMinX
-                            ? coreMinX - cellMaxX
-                            : cellMinX > coreMaxX
-                              ? cellMinX - coreMaxX
-                              : 0;
-                    if (dx * dx + dySq > maxCoreDistSq) continue;
+            if (spanX > row.size * 2) {
+                for (const [x, cell] of row) {
+                    if (x < firstX || x > lastX) continue;
+                    if (pruneCorners) {
+                        const cellMinX = x * size;
+                        const cellMaxX = cellMinX + size;
+                        const dx =
+                            cellMaxX < coreMinX
+                                ? coreMinX - cellMaxX
+                                : cellMinX > coreMaxX
+                                  ? cellMinX - coreMaxX
+                                  : 0;
+                        if (dx * dx + dySq > maxCoreDistSq) continue;
+                    }
                     for (const node of cell) {
+                        if (node.lastQueryEpoch === queryEpoch) continue;
+                        node.lastQueryEpoch = queryEpoch;
                         visit(node);
                     }
-                } else {
+                }
+            } else {
+                for (let x = firstX; x <= lastX; x += 1) {
+                    const cell = row.get(x);
+                    if (!cell) continue;
+                    if (pruneCorners) {
+                        const cellMinX = x * size;
+                        const cellMaxX = cellMinX + size;
+                        const dx =
+                            cellMaxX < coreMinX
+                                ? coreMinX - cellMaxX
+                                : cellMinX > coreMaxX
+                                  ? cellMinX - coreMaxX
+                                  : 0;
+                        if (dx * dx + dySq > maxCoreDistSq) continue;
+                    }
                     for (const node of cell) {
-                        if (
-                            x === (firstX > node.gridFirstX ? firstX : node.gridFirstX) &&
-                            y === (firstY > node.gridFirstY ? firstY : node.gridFirstY)
-                        ) {
-                            visit(node);
-                        }
+                        if (node.lastQueryEpoch === queryEpoch) continue;
+                        node.lastQueryEpoch = queryEpoch;
+                        visit(node);
                     }
                 }
             }
@@ -372,6 +597,21 @@ function clearAstarHeap(): void {
     astarHeapSize = 0;
 }
 
+const scratchUnreadNodes: InternalNodeState[] = [];
+
+function drainUnreadGridNodes(unread: Set<InternalNodeState>): void {
+    if (unread.size === 0) return;
+    scratchUnreadNodes.length = 0;
+    for (const node of unread) {
+        scratchUnreadNodes.push(node);
+    }
+    unread.clear();
+    for (let idx = 0; idx < scratchUnreadNodes.length; idx += 1) {
+        ensureNodeBounds(scratchUnreadNodes[idx]!);
+    }
+    scratchUnreadNodes.length = 0;
+}
+
 class CoalescenceGrid {
     private readonly fine = new SpatialHashLevel(1, GRID_CELL_SIZE, MAX_GRID_CELLS);
     private readonly coarse = new SpatialHashLevel(2, COARSE_GRID_CELL_SIZE, MAX_GRID_CELLS);
@@ -391,10 +631,10 @@ class CoalescenceGrid {
         const right = left + node.width;
         const bottom = top + node.height;
 
-        const fineFirstX = Math.floor(left / GRID_CELL_SIZE);
-        const fineFirstY = Math.floor(top / GRID_CELL_SIZE);
-        const fineLastX = Math.floor(right / GRID_CELL_SIZE);
-        const fineLastY = Math.floor(bottom / GRID_CELL_SIZE);
+        const fineFirstX = Math.floor(left * INV_GRID_CELL_SIZE);
+        const fineFirstY = Math.floor(top * INV_GRID_CELL_SIZE);
+        const fineLastX = Math.floor(right * INV_GRID_CELL_SIZE);
+        const fineLastY = Math.floor(bottom * INV_GRID_CELL_SIZE);
         if (fitsGridCoords(fineFirstX, fineFirstY, fineLastX, fineLastY, MAX_GRID_CELLS)) {
             if (node.gridLevel === 2) this.coarse.remove(node);
             this.fine.insertCoords(node, fineFirstX, fineFirstY, fineLastX, fineLastY);
@@ -404,10 +644,10 @@ class CoalescenceGrid {
         }
 
         if (node.gridLevel === 1) this.fine.remove(node);
-        const coarseFirstX = Math.floor(left / COARSE_GRID_CELL_SIZE);
-        const coarseFirstY = Math.floor(top / COARSE_GRID_CELL_SIZE);
-        const coarseLastX = Math.floor(right / COARSE_GRID_CELL_SIZE);
-        const coarseLastY = Math.floor(bottom / COARSE_GRID_CELL_SIZE);
+        const coarseFirstX = Math.floor(left * INV_COARSE_GRID_CELL_SIZE);
+        const coarseFirstY = Math.floor(top * INV_COARSE_GRID_CELL_SIZE);
+        const coarseLastX = Math.floor(right * INV_COARSE_GRID_CELL_SIZE);
+        const coarseLastY = Math.floor(bottom * INV_COARSE_GRID_CELL_SIZE);
         if (fitsGridCoords(coarseFirstX, coarseFirstY, coarseLastX, coarseLastY, MAX_GRID_CELLS)) {
             this.coarse.insertCoords(node, coarseFirstX, coarseFirstY, coarseLastX, coarseLastY);
             this.unread.delete(node);
@@ -442,22 +682,30 @@ class CoalescenceGrid {
         coreMaxY = Infinity,
         maxCoreDistSq = Infinity,
     ): void {
-        if (this.unread.size > 0) {
-            for (const node of [...this.unread]) {
-                this.unread.delete(node);
-                ensureNodeBounds(node);
+        drainUnreadGridNodes(this.unread);
+        const queryEpoch = ++currentQueryEpoch;
+
+        if (this.oversized.size > 0) {
+            for (const node of this.oversized) {
+                if (
+                    node.left > right ||
+                    left > node.left + node.width ||
+                    node.top > bottom ||
+                    top > node.top + node.height
+                ) {
+                    continue;
+                }
+                node.lastQueryEpoch = queryEpoch;
+                visit(node);
             }
         }
-
-        for (const node of this.oversized) {
-            visit(node);
-        }
         this.coarse.forEachInBounds(
-            Math.floor(left / COARSE_GRID_CELL_SIZE),
-            Math.floor(top / COARSE_GRID_CELL_SIZE),
-            Math.floor(right / COARSE_GRID_CELL_SIZE),
-            Math.floor(bottom / COARSE_GRID_CELL_SIZE),
+            Math.floor(left * INV_COARSE_GRID_CELL_SIZE),
+            Math.floor(top * INV_COARSE_GRID_CELL_SIZE),
+            Math.floor(right * INV_COARSE_GRID_CELL_SIZE),
+            Math.floor(bottom * INV_COARSE_GRID_CELL_SIZE),
             visit,
+            queryEpoch,
             coreMinX,
             coreMinY,
             coreMaxX,
@@ -470,6 +718,7 @@ class CoalescenceGrid {
             fineLastX,
             fineLastY,
             visit,
+            queryEpoch,
             coreMinX,
             coreMinY,
             coreMaxX,
@@ -478,12 +727,6 @@ class CoalescenceGrid {
         );
     }
 
-    /**
-     * A* best-first branch-and-bound k-NN search over the 2-level spatial hash.
-     * Each cell's priority key is its admissible lower-bound squared distance
-     * from the query's rounded-rect inner core box, guaranteeing optimal early
-     * termination as soon as the minimum cell bound exceeds the dynamic k-th cutoff.
-     */
     visitBestFirstInBounds(
         fineFirstX: number,
         fineFirstY: number,
@@ -501,39 +744,32 @@ class CoalescenceGrid {
         getCutoffCoreDistSq: () => number,
         visit: (node: InternalNodeState) => void,
     ): void {
-        if (this.unread.size > 0) {
-            for (const node of [...this.unread]) {
-                this.unread.delete(node);
-                ensureNodeBounds(node);
-            }
-        }
+        drainUnreadGridNodes(this.unread);
 
         const queryEpoch = ++currentQueryEpoch;
         lastAstarExpandedCells = 0;
         lastAstarPrunedCells = 0;
         lastAstarEvaluatedNodes = 0;
 
-        for (const node of this.oversized) {
-            if (node.lastQueryEpoch === queryEpoch) continue;
-            node.lastQueryEpoch = queryEpoch;
-            lastAstarEvaluatedNodes += 1;
-            visit(node);
+        if (this.oversized.size > 0) {
+            for (const node of this.oversized) {
+                if (
+                    node.left > right ||
+                    left > node.left + node.width ||
+                    node.top > bottom ||
+                    top > node.top + node.height
+                ) {
+                    continue;
+                }
+                if (node.lastQueryEpoch === queryEpoch) continue;
+                node.lastQueryEpoch = queryEpoch;
+                lastAstarEvaluatedNodes += 1;
+                visit(node);
+            }
         }
 
-        const currentBoundSq = Math.min(initialMaxCoreDistSq, getCutoffCoreDistSq());
         clearAstarHeap();
         try {
-            this.coarse.enqueueCellsInBounds(
-                Math.floor(left / COARSE_GRID_CELL_SIZE),
-                Math.floor(top / COARSE_GRID_CELL_SIZE),
-                Math.floor(right / COARSE_GRID_CELL_SIZE),
-                Math.floor(bottom / COARSE_GRID_CELL_SIZE),
-                coreMinX,
-                coreMinY,
-                coreMaxX,
-                coreMaxY,
-                currentBoundSq,
-            );
             this.fine.enqueueCellsInBounds(
                 fineFirstX,
                 fineFirstY,
@@ -543,13 +779,30 @@ class CoalescenceGrid {
                 coreMinY,
                 coreMaxX,
                 coreMaxY,
-                currentBoundSq,
+                initialMaxCoreDistSq,
+                getCutoffCoreDistSq,
+                queryEpoch,
+                visit,
+            );
+            this.coarse.enqueueCellsInBounds(
+                Math.floor(left * INV_COARSE_GRID_CELL_SIZE),
+                Math.floor(top * INV_COARSE_GRID_CELL_SIZE),
+                Math.floor(right * INV_COARSE_GRID_CELL_SIZE),
+                Math.floor(bottom * INV_COARSE_GRID_CELL_SIZE),
+                coreMinX,
+                coreMinY,
+                coreMaxX,
+                coreMaxY,
+                initialMaxCoreDistSq,
+                getCutoffCoreDistSq,
+                queryEpoch,
+                visit,
             );
 
             while (astarHeapSize > 0) {
                 const cellDistSq = astarHeapDistSq[0]!;
                 if (cellDistSq > getCutoffCoreDistSq()) {
-                    lastAstarPrunedCells = astarHeapSize;
+                    lastAstarPrunedCells += astarHeapSize;
                     break;
                 }
                 const cell = popAstarCell();
@@ -593,14 +846,10 @@ function visitCandidates(
         for (const node of participantNodes.values()) visit(node);
         return;
     }
-    const firstX = Math.floor(left / GRID_CELL_SIZE);
-    const firstY = Math.floor(top / GRID_CELL_SIZE);
-    const lastX = Math.floor(right / GRID_CELL_SIZE);
-    const lastY = Math.floor(bottom / GRID_CELL_SIZE);
-    if (!fitsGridCoords(firstX, firstY, lastX, lastY, MAX_QUERY_CELLS)) {
-        for (const node of participantNodes.values()) visit(node);
-        return;
-    }
+    const firstX = Math.floor(left * INV_GRID_CELL_SIZE);
+    const firstY = Math.floor(top * INV_GRID_CELL_SIZE);
+    const lastX = Math.floor(right * INV_GRID_CELL_SIZE);
+    const lastY = Math.floor(bottom * INV_GRID_CELL_SIZE);
     ensureSpatialGrid().forEachInBounds(
         firstX,
         firstY,
@@ -652,22 +901,47 @@ function releaseCoalescencePeers(node: InternalNodeState): void {
 export function clearCoalescenceGeometry(element: HTMLElement): void {
     const node = participantNodes.get(element);
     if (!node) return;
-    node.boundsProbed = true;
+    const hadBounds = node.width > 0 || node.height > 0 || !node.boundsProbed;
+    markNodeBoundsProbed(node);
     node.width = 0;
     node.height = 0;
+    node.lastSnapshot = null;
+    if (hadBounds) currentGeometryEpoch += 1;
     spatialGrid?.remove(node);
     releaseCoalescencePeers(node);
 }
 
-let lastWaveClockMs = 0;
-let accumulatedWavePhase = 0;
-
-function advanceWavePhase(motionImpulse: number): number {
+function advanceClusterWavePhase(
+    origin: InternalNodeState,
+    toNotify: InternalNodeState[] | null,
+    motionImpulse: number,
+): void {
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const elapsedSec = lastWaveClockMs > 0 ? Math.min(0.05, Math.max(0, (now - lastWaveClockMs) * 0.001)) : 0.016;
-    lastWaveClockMs = now;
-    accumulatedWavePhase = (accumulatedWavePhase + elapsedSec * (3.2 + motionImpulse * 0.08)) % (Math.PI * 2);
-    return accumulatedWavePhase;
+    const elapsedSec =
+        origin.lastWaveClockMs > 0
+            ? Math.min(0.05, Math.max(0, (now - origin.lastWaveClockMs) * 0.001))
+            : 0.016;
+    origin.lastWaveClockMs = now;
+    const nextPhase =
+        (origin.wavePhase + elapsedSec * (3.2 + motionImpulse * 0.08)) % (Math.PI * 2);
+    origin.wavePhase = nextPhase;
+    origin.waveEpoch += 1;
+    if (origin.selectedPeers) {
+        for (let idx = 0; idx < origin.selectedPeers.length; idx += 1) {
+            const peer = origin.selectedPeers[idx]!;
+            peer.wavePhase = nextPhase;
+            peer.lastWaveClockMs = now;
+            peer.waveEpoch += 1;
+        }
+    }
+    if (toNotify) {
+        for (let idx = 0; idx < toNotify.length; idx += 1) {
+            const peer = toNotify[idx]!;
+            peer.wavePhase = nextPhase;
+            peer.lastWaveClockMs = now;
+            peer.waveEpoch += 1;
+        }
+    }
 }
 
 function isWithinRoundedGap(
@@ -727,15 +1001,30 @@ export function registerCoalescenceParticipant(participant: CoalescenceParticipa
         dependents: null,
         lastNotifyEpoch: 0,
         lastQueryEpoch: 0,
+        lastSnapshotEpoch: -1,
+        lastSnapshotWaveEpoch: -1,
+        waveEpoch: 1,
+        wavePhase: 0,
+        lastWaveClockMs: 0,
+        bufferSlot: 0,
+        peerBuffers: [null, null],
+        snapshotBuffers: [null, null],
+        snapshotDirty: true,
+        lastSnapshot: null,
     };
     if (!participantNodes.has(participant.element)) {
         participantNodes.set(participant.element, node);
+        unprobedNodeCount += 1;
+        currentGeometryEpoch += 1;
         spatialGrid?.update(node);
     }
 
     return () => {
         if (participantNodes.get(participant.element) !== node) return;
         participantNodes.delete(participant.element);
+        if (!node.boundsProbed && unprobedNodeCount > 0) unprobedNodeCount -= 1;
+        node.lastSnapshot = null;
+        currentGeometryEpoch += 1;
         spatialGrid?.remove(node);
         if (participantNodes.size < GRID_MIN_PARTICIPANTS && spatialGrid !== null) {
             for (const remaining of participantNodes.values()) {
@@ -774,7 +1063,13 @@ export function syncCoalescenceGeometry(
     node.height = height;
     node.radius = radius;
     node.bezel = bezel;
-    node.boundsProbed = true;
+    markNodeBoundsProbed(node);
+    if (boundsChanged || opticalChanged) {
+        node.snapshotDirty = true;
+        if (!notifyPeers || participantNodes.size < 2) {
+            currentGeometryEpoch += 1;
+        }
+    }
     if (boundsChanged) spatialGrid?.update(node);
 
     if (!notifyPeers || participantNodes.size < 2) return;
@@ -786,8 +1081,6 @@ export function syncCoalescenceGeometry(
         Math.abs(height - prevHeight) > 0.5;
     if (!moved && !opticalChanged && motionImpulse <= 0) return;
 
-    advanceWavePhase(motionImpulse);
-
     const hasPrevBounds = prevWidth >= 2 && prevHeight >= 2;
     const unionLeft = hasPrevBounds ? Math.min(prevLeft, left) : left;
     const unionTop = hasPrevBounds ? Math.min(prevTop, top) : top;
@@ -797,11 +1090,17 @@ export function syncCoalescenceGeometry(
 
     const epoch = ++currentNotifyEpoch;
     node.lastNotifyEpoch = epoch;
-    const toNotify: InternalNodeState[] = [];
+    let toNotify: InternalNodeState[] | null = null;
     if (node.dependents) {
+        toNotify = [];
         for (const dependent of node.dependents) {
             dependent.lastNotifyEpoch = epoch;
             toNotify.push(dependent);
+        }
+    }
+    if (node.selectedPeers) {
+        for (let idx = 0; idx < node.selectedPeers.length; idx += 1) {
+            node.selectedPeers[idx]!.snapshotDirty = true;
         }
     }
 
@@ -826,8 +1125,8 @@ export function syncCoalescenceGeometry(
                 notifyRange,
             ))
         ) {
-            if (!element.contains(candidate.participant.element) && !candidate.participant.element.contains(element)) {
-                toNotify.push(candidate);
+            if (!isDomAncestorPair(element, candidate.participant.element)) {
+                (toNotify ??= []).push(candidate);
             }
         }
     };
@@ -847,40 +1146,33 @@ export function syncCoalescenceGeometry(
         const newTop = top - notifyRange;
         const newRight = left + width + notifyRange;
         const newBottom = top + height + notifyRange;
-        const oldFirstX = Math.floor(oldLeft / GRID_CELL_SIZE);
-        const oldFirstY = Math.floor(oldTop / GRID_CELL_SIZE);
-        const oldLastX = Math.floor(oldRight / GRID_CELL_SIZE);
-        const oldLastY = Math.floor(oldBottom / GRID_CELL_SIZE);
-        const newFirstX = Math.floor(newLeft / GRID_CELL_SIZE);
-        const newFirstY = Math.floor(newTop / GRID_CELL_SIZE);
-        const newLastX = Math.floor(newRight / GRID_CELL_SIZE);
-        const newLastY = Math.floor(newBottom / GRID_CELL_SIZE);
-        if (
-            fitsGridCoords(oldFirstX, oldFirstY, oldLastX, oldLastY, MAX_QUERY_CELLS) &&
-            fitsGridCoords(newFirstX, newFirstY, newLastX, newLastY, MAX_QUERY_CELLS)
-        ) {
-            const safePrevR = Math.max(0, Math.min(prevRadius, prevWidth * 0.5, prevHeight * 0.5));
-            const oldBound = notifyRange + safePrevR;
-            const safeNewR = Math.max(0, Math.min(radius, width * 0.5, height * 0.5));
-            const newBound = notifyRange + safeNewR;
-            const grid = ensureSpatialGrid();
-            grid.forEachInBounds(
-                oldFirstX, oldFirstY, oldLastX, oldLastY,
-                oldLeft, oldTop, oldRight, oldBottom, inspectCandidate,
-                prevLeft + safePrevR, prevTop + safePrevR,
-                prevLeft + prevWidth - safePrevR, prevTop + prevHeight - safePrevR,
-                oldBound * oldBound * (1 + 1e-12),
-            );
-            grid.forEachInBounds(
-                newFirstX, newFirstY, newLastX, newLastY,
-                newLeft, newTop, newRight, newBottom, inspectCandidate,
-                left + safeNewR, top + safeNewR,
-                left + width - safeNewR, top + height - safeNewR,
-                newBound * newBound * (1 + 1e-12),
-            );
-        } else {
-            for (const candidate of participantNodes.values()) inspectCandidate(candidate);
-        }
+        const oldFirstX = Math.floor(oldLeft * INV_GRID_CELL_SIZE);
+        const oldFirstY = Math.floor(oldTop * INV_GRID_CELL_SIZE);
+        const oldLastX = Math.floor(oldRight * INV_GRID_CELL_SIZE);
+        const oldLastY = Math.floor(oldBottom * INV_GRID_CELL_SIZE);
+        const newFirstX = Math.floor(newLeft * INV_GRID_CELL_SIZE);
+        const newFirstY = Math.floor(newTop * INV_GRID_CELL_SIZE);
+        const newLastX = Math.floor(newRight * INV_GRID_CELL_SIZE);
+        const newLastY = Math.floor(newBottom * INV_GRID_CELL_SIZE);
+        const safePrevR = Math.max(0, Math.min(prevRadius, prevWidth * 0.5, prevHeight * 0.5));
+        const oldBound = notifyRange + safePrevR;
+        const safeNewR = Math.max(0, Math.min(radius, width * 0.5, height * 0.5));
+        const newBound = notifyRange + safeNewR;
+        const grid = ensureSpatialGrid();
+        grid.forEachInBounds(
+            oldFirstX, oldFirstY, oldLastX, oldLastY,
+            oldLeft, oldTop, oldRight, oldBottom, inspectCandidate,
+            prevLeft + safePrevR, prevTop + safePrevR,
+            prevLeft + prevWidth - safePrevR, prevTop + prevHeight - safePrevR,
+            oldBound * oldBound * (1 + 1e-12),
+        );
+        grid.forEachInBounds(
+            newFirstX, newFirstY, newLastX, newLastY,
+            newLeft, newTop, newRight, newBottom, inspectCandidate,
+            left + safeNewR, top + safeNewR,
+            left + width - safeNewR, top + height - safeNewR,
+            newBound * newBound * (1 + 1e-12),
+        );
     } else {
         visitCandidates(
             unionLeft - notifyRange, unionTop - notifyRange, unionRight + notifyRange, unionBottom + notifyRange,
@@ -890,8 +1182,16 @@ export function syncCoalescenceGeometry(
         );
     }
 
-    for (let idx = 0; idx < toNotify.length; idx += 1) {
-        toNotify[idx]!.participant.notifyPeerUpdate();
+    if ((toNotify !== null && toNotify.length > 0) || (node.selectedPeers !== null && node.selectedPeers.length > 0)) {
+        advanceClusterWavePhase(node, toNotify, motionImpulse);
+    }
+
+    if (toNotify !== null) {
+        for (let idx = 0; idx < toNotify.length; idx += 1) {
+            const target = toNotify[idx]!;
+            target.snapshotDirty = true;
+            target.participant.notifyPeerUpdate();
+        }
     }
 }
 
@@ -903,6 +1203,16 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
     if (!selfNode || participantNodes.size < 2 || selfNode.width < 2 || selfNode.height < 2) {
         if (selfNode) updateSelectedPeers(selfNode, null);
         return EMPTY_COALESCENCE_SNAPSHOT;
+    }
+
+    if (
+        !selfNode.snapshotDirty &&
+        selfNode.lastSnapshot !== null &&
+        selfNode.lastSnapshotEpoch === currentGeometryEpoch &&
+        (selfNode.selectedPeers === null || selfNode.lastSnapshotWaveEpoch === selfNode.waveEpoch) &&
+        unprobedNodeCount === 0
+    ) {
+        return selfNode.lastSnapshot;
     }
 
     const range = DEFAULT_INTERACTION_RANGE_PX;
@@ -958,7 +1268,7 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
             insertAt = previous;
         }
         if (insertAt === MAX_PEERS_PER_ELEMENT) return;
-        if (element.contains(other.participant.element) || other.participant.element.contains(element)) return;
+        if (isDomAncestorPair(element, other.participant.element)) return;
 
         const limit = Math.min(selectedCount, MAX_PEERS_PER_ELEMENT - 1);
         for (let index = limit; index > insertAt; index -= 1) {
@@ -975,15 +1285,12 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
         const queryTop = selfTop - range;
         const queryRight = selfLeft + selfWidth + range;
         const queryBottom = selfTop + selfHeight + range;
-        const fineFirstX = Math.floor(queryLeft / GRID_CELL_SIZE);
-        const fineFirstY = Math.floor(queryTop / GRID_CELL_SIZE);
-        const fineLastX = Math.floor(queryRight / GRID_CELL_SIZE);
-        const fineLastY = Math.floor(queryBottom / GRID_CELL_SIZE);
+        const fineFirstX = Math.floor(queryLeft * INV_GRID_CELL_SIZE);
+        const fineFirstY = Math.floor(queryTop * INV_GRID_CELL_SIZE);
+        const fineLastX = Math.floor(queryRight * INV_GRID_CELL_SIZE);
+        const fineLastY = Math.floor(queryBottom * INV_GRID_CELL_SIZE);
 
-        if (
-            participantNodes.size >= GRID_MIN_PARTICIPANTS &&
-            fitsGridCoords(fineFirstX, fineFirstY, fineLastX, fineLastY, MAX_QUERY_CELLS)
-        ) {
+        if (participantNodes.size >= GRID_MIN_PARTICIPANTS) {
             const coreMinX = selfLeft + safeSelfRadius;
             const coreMinY = selfTop + safeSelfRadius;
             const coreMaxX = selfLeft + selfWidth - safeSelfRadius;
@@ -1023,6 +1330,10 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
 
         if (selectedCount === 0) {
             updateSelectedPeers(selfNode, null);
+            selfNode.snapshotDirty = false;
+            selfNode.lastSnapshotEpoch = currentGeometryEpoch;
+            selfNode.lastSnapshotWaveEpoch = selfNode.waveEpoch;
+            selfNode.lastSnapshot = EMPTY_COALESCENCE_SNAPSHOT;
             return EMPTY_COALESCENCE_SNAPSHOT;
         }
 
@@ -1037,28 +1348,55 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
             }
         }
         const selected = sameSelection ? null : new Array<InternalNodeState>(selectedCount);
-        const peers = new Array<CoalescencePeer>(selectedCount);
+        const nextSlot: 0 | 1 = selfNode.bufferSlot === 0 ? 1 : 0;
+        selfNode.bufferSlot = nextSlot;
+        let peers = selfNode.peerBuffers[nextSlot];
+        if (!peers) {
+            peers = new Array<MutableCoalescencePeer>(selectedCount);
+            selfNode.peerBuffers[nextSlot] = peers;
+        } else if (peers.length !== selectedCount) {
+            peers.length = selectedCount;
+        }
+        const safeSelfBezel = Math.max(8, selfNode.bezel);
+        const selfWavePhase = selfNode.wavePhase;
         for (let idx = 0; idx < selectedCount; idx += 1) {
             const other = scratchSelectedPeers[idx]!;
             if (selected) selected[idx] = other;
             const halfWidth = other.width * 0.5;
             const halfHeight = other.height * 0.5;
-            const safeSelfBezel = Math.max(8, selfNode.bezel);
             const safePeerBezel = Math.max(8, other.bezel);
             const effectiveMeniscusRadius = evaluateDerjaguinEffectiveRadius(
                 safeSelfBezel,
                 safePeerBezel,
             );
-            peers[idx] = {
-                relCenterX: other.left + halfWidth - selfCenterX,
-                relCenterY: other.top + halfHeight - selfCenterY,
-                halfWidth,
-                halfHeight,
-                radius: Math.min(other.radius, halfWidth, halfHeight),
-                mergeRadius: Math.min(48, Math.max(28, effectiveMeniscusRadius * 2.85)),
-                wavePhase: accumulatedWavePhase + (other.order % 4) * 0.65,
-                priorityWinsTie: selfNode.order < other.order,
-            };
+            const relCenterX = other.left + halfWidth - selfCenterX;
+            const relCenterY = other.top + halfHeight - selfCenterY;
+            const peerRadius = Math.min(other.radius, halfWidth, halfHeight);
+            const mergeRadius = Math.min(48, Math.max(28, effectiveMeniscusRadius * 2.85));
+            const wavePhase = selfWavePhase + (other.order % 4) * 0.65;
+            const priorityWinsTie = selfNode.order < other.order;
+            const existingPeer = peers[idx];
+            if (existingPeer) {
+                existingPeer.relCenterX = relCenterX;
+                existingPeer.relCenterY = relCenterY;
+                existingPeer.halfWidth = halfWidth;
+                existingPeer.halfHeight = halfHeight;
+                existingPeer.radius = peerRadius;
+                existingPeer.mergeRadius = mergeRadius;
+                existingPeer.wavePhase = wavePhase;
+                existingPeer.priorityWinsTie = priorityWinsTie;
+            } else {
+                peers[idx] = {
+                    relCenterX,
+                    relCenterY,
+                    halfWidth,
+                    halfHeight,
+                    radius: peerRadius,
+                    mergeRadius,
+                    wavePhase,
+                    priorityWinsTie,
+                };
+            }
         }
         if (selected) {
             updateSelectedPeers(selfNode, selected);
@@ -1068,11 +1406,21 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
         const quinticFalloff =
             normalizedGap * normalizedGap * normalizedGap * (normalizedGap * (normalizedGap * 6 - 15) + 10);
         const interferenceIntensity = 1 - quinticFalloff;
-        return {
-            peers,
-            interferenceIntensity,
-            requiredBleedPx: Math.min(MAX_CANVAS_BLEED_PX, Math.ceil(12 + interferenceIntensity * 12)),
-        };
+        const requiredBleedPx = Math.min(MAX_CANVAS_BLEED_PX, Math.ceil(12 + interferenceIntensity * 12));
+        let snapshot = selfNode.snapshotBuffers[nextSlot];
+        if (!snapshot) {
+            snapshot = { peers, interferenceIntensity, requiredBleedPx };
+            selfNode.snapshotBuffers[nextSlot] = snapshot;
+        } else {
+            snapshot.peers = peers;
+            snapshot.interferenceIntensity = interferenceIntensity;
+            snapshot.requiredBleedPx = requiredBleedPx;
+        }
+        selfNode.snapshotDirty = false;
+        selfNode.lastSnapshotEpoch = currentGeometryEpoch;
+        selfNode.lastSnapshotWaveEpoch = selfNode.waveEpoch;
+        selfNode.lastSnapshot = snapshot;
+        return snapshot;
     } finally {
         scratchSelectedPeers.fill(null);
     }
@@ -1082,13 +1430,14 @@ export function resetCoalescenceForTesting(): void {
     participantNodes.clear();
     spatialGrid = null;
     scratchSelectedPeers.fill(null);
+    scratchUnreadNodes.length = 0;
     clearAstarHeap();
     nextParticipantOrder = 1;
     currentNotifyEpoch = 0;
     currentQueryEpoch = 0;
+    currentGeometryEpoch = 1;
+    unprobedNodeCount = 0;
     lastAstarExpandedCells = 0;
     lastAstarPrunedCells = 0;
     lastAstarEvaluatedNodes = 0;
-    lastWaveClockMs = 0;
-    accumulatedWavePhase = 0;
 }

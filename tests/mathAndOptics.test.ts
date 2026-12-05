@@ -3,6 +3,7 @@ import {
     GLASS_PRESETS,
     SCHOTT_BK7_SELLMEIER,
     SCHOTT_SF11_SELLMEIER,
+    buildDuffyOpticalLut,
     buildOpticalLut,
     computeRelativeLuminance,
     computeWcagContrastRatio,
@@ -27,7 +28,18 @@ import {
     resolveSurfaceId,
     solveRefractionRay,
 } from "../src/index.js";
-import { resetOpticalLutCacheForTesting, resolveGlassMedium } from "../src/core/optics.js";
+import {
+    OPTICAL_LUT_SIZE,
+    WEBGL_OPTICAL_LUT_HEIGHT_SCALE,
+    WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE,
+    buildSeparableGaussianKernel,
+    buildWebglOpticalLut,
+    evaluateSvgSurfaceTerms,
+    resetOpticalLutCacheForTesting,
+    resolveGlassMedium,
+    resolveSvgPeakDisplacement,
+} from "../src/core/optics.js";
+import { parseCssColorToRgbaReadonly } from "../src/core/cssColor.js";
 import {
     buildSpringPropagator,
     createInteractiveSpring,
@@ -350,7 +362,6 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
     });
 
     it("satisfies extreme overdamped stability, Rayleigh dissipation, Airy thin-film theorems, and Young-Laplace capillary law", () => {
-        // Extreme overdamped regime where naive -gamma + sqrt(gamma^2 - k) suffers catastrophic cancellation.
         const extremeOverdamped = { stiffness: 1, gamma: 1e5, settleDisplacement: 0, settleVelocity: 0 };
         const p1 = buildSpringPropagator(10, extremeOverdamped);
         const p2 = buildSpringPropagator(20, extremeOverdamped);
@@ -363,7 +374,6 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
         expect(p2.c00 * p1.c00 + p2.c01 * p1.c10).toBeCloseTo(pSum.c00, 14);
         expect(p1.c11).toBeLessThan(0);
 
-        // Rayleigh dissipation function: dE/dt = -2 * gamma * v^2 matches finite-difference dE/dt.
         const springParams = { stiffness: 380, gamma: 6.75 };
         const x0 = 0.8;
         const v0 = -4.2;
@@ -380,8 +390,6 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
         expect(rayleighRate).toBeLessThan(0);
         expect(dEdtNumeric).toBeCloseTo(rayleighRate, 4);
 
-        // Airy / Fabry-Perot thin-film interference theorems:
-        // 1. Quarter-wave anti-reflection (AR) coating: n1 = sqrt(n0 * n2), d = lambda_e / (4 * n1) -> R(lambda_e) = 0.
         const nSubstrate = 1.52;
         const nArFilm = Math.sqrt(1.0 * nSubstrate);
         const quarterWaveGreenNm = 546.074 / (4 * nArFilm);
@@ -391,21 +399,17 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
         expect(arSample.greenReflectance + arSample.transmittanceRgb[1]).toBeCloseTo(1, 12);
         expect(arSample.blueReflectance + arSample.transmittanceRgb[2]).toBeCloseTo(1, 12);
 
-        // 2. Half-wave absentee-layer theorem: d = lambda_e / (2 * n1) -> R(lambda_e) equals bare air-substrate Fresnel reflectance.
         const halfWaveGreenNm = 546.074 / (2 * 1.38);
         const absentee = evaluateThinFilmInterference(halfWaveGreenNm, 1.0, 1.38, nSubstrate, 1.0);
         const bareFresnel = evaluateFresnelReflectance(1.0, nSubstrate);
         expect(absentee.greenReflectance).toBeCloseTo(bareFresnel.reflectance, 12);
 
-        // Young-Laplace capillary pressure & Derjaguin effective curvature radius:
         expect(evaluateDerjaguinEffectiveRadius(12, 12)).toBeCloseTo(12, 12);
         expect(evaluateDerjaguinEffectiveRadius(12, 24)).toBeCloseTo(16, 12);
         expect(evaluateYoungLaplacePressure(0.01, 0.01, 0.0728)).toBeCloseTo(2 * 0.0728 / 0.01, 10);
         expect(evaluateYoungLaplacePressure(0.01, Infinity, 0.0728)).toBeCloseTo(0.0728 / 0.01, 10);
-        // Minimal catenoid saddle meniscus (R1 = -R2) has zero net Laplace pressure jump.
         expect(evaluateYoungLaplacePressure(0.02, -0.02, 0.0728)).toBeCloseTo(0, 12);
 
-        // 3-term Sellmeier dispersion vs Schott datasheet values (N-BK7 & N-SF11):
         const bk7Nd = evaluateSellmeierIndex(587.5618, SCHOTT_BK7_SELLMEIER);
         const bk7Nf = evaluateSellmeierIndex(486.1327, SCHOTT_BK7_SELLMEIER);
         const bk7Nc = evaluateSellmeierIndex(656.2725, SCHOTT_BK7_SELLMEIER);
@@ -418,16 +422,149 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
         expect(sf11Nd).toBeCloseTo(1.7847, 4);
         expect((sf11Nd - 1) / (sf11Nf - sf11Nc)).toBeCloseTo(25.68, 2);
 
-        // Bouguer-Beer-Lambert refracted optical path transmittance:
         const sigma: readonly [number, number, number] = [0.2, 0.05, 0.01];
         const tNormal = evaluateBeerLambertTransmittance(sigma, 2.0, 1.0, 1.52);
         const tOblique = evaluateBeerLambertTransmittance(sigma, 2.0, 0.5, 1.52);
         expect(tNormal[0]).toBeCloseTo(Math.exp(-0.4), 12);
         expect(tOblique[0]).toBeLessThan(tNormal[0]);
-        // Multiplicative semigroup property T(d1 + d2) = T(d1) * T(d2)
         const tHalf = evaluateBeerLambertTransmittance(sigma, 1.0, 0.5, 1.52);
         expect(tHalf[0] * tHalf[0]).toBeCloseTo(tOblique[0], 12);
         expect(tHalf[1] * tHalf[1]).toBeCloseTo(tOblique[1], 12);
         expect(tHalf[2] * tHalf[2]).toBeCloseTo(tOblique[2], 12);
+    });
+
+    it("parses extended CSS Color 4 named colors and maintains true LRU promotion", () => {
+        const chartreuse = parseCssColorToRgba("#123456");
+        expect(chartreuse).not.toBeNull();
+        expect(parseCssColorToRgba("chartreuse")).toEqual([127 / 255, 1, 0, 1]);
+        expect(parseCssColorToRgba("papayawhip")).toEqual([1, 239 / 255, 213 / 255, 1]);
+        expect(parseCssColorToRgba("saddlebrown")).toEqual([139 / 255, 69 / 255, 19 / 255, 1]);
+        expect(parseCssColorToRgba("mediumaquamarine")).toEqual([102 / 255, 205 / 255, 170 / 255, 1]);
+
+        const hotRef = parseCssColorToRgbaReadonly("rgb(12, 34, 56)");
+        for (let idx = 0; idx < 240; idx++) {
+            parseCssColorToRgbaReadonly(`rgb(${idx}, ${(idx * 3) & 255}, 11)`);
+        }
+        expect(parseCssColorToRgbaReadonly("rgb(12, 34, 56)")).toBe(hotRef);
+        for (let idx = 0; idx < 30; idx++) {
+            parseCssColorToRgbaReadonly(`rgb(10, 20, ${idx})`);
+        }
+        expect(parseCssColorToRgbaReadonly("rgb(12, 34, 56)")).toBe(hotRef);
+    });
+
+    it("improves outer-rim optical LUT interpolation accuracy via Duffy quadratic regularization", () => {
+        const uniformLut = buildOpticalLut("convex_circle", 1.85, 256);
+        const duffyLut = buildDuffyOpticalLut("convex_circle", 1.85, 256);
+        expect(duffyLut.length).toBe(256 * 4);
+        expect(buildDuffyOpticalLut("convex_circle", 1.85, 256)).toBe(duffyLut);
+
+        const sampleLinear = (lut: Uint8Array, u: number) => {
+            const fIdx = Math.min(254.9999, Math.max(0, u * 255));
+            const i0 = Math.floor(fIdx);
+            const frac = fIdx - i0;
+            const n0 = decodeSignedLutWord(lut, i0 * 4);
+            const n1 = decodeSignedLutWord(lut, (i0 + 1) * 4);
+            const d0 = decodeSignedLutWord(lut, i0 * 4 + 2);
+            const d1 = decodeSignedLutWord(lut, (i0 + 1) * 4 + 2);
+            return [n0 + (n1 - n0) * frac, d0 + (d1 - d0) * frac] as const;
+        };
+
+        const testDepth = 0.002;
+        const [exactXy, exactDisp] = evaluateOpticalProfile(testDepth, "convex_circle", 1.85);
+        const [uniformXy, uniformDisp] = sampleLinear(uniformLut, testDepth);
+        const [duffyXy, duffyDisp] = sampleLinear(duffyLut, Math.sqrt(testDepth));
+
+        const uniformErr = Math.hypot(uniformXy - exactXy, uniformDisp - exactDisp);
+        const duffyErr = Math.hypot(duffyXy - exactXy, duffyDisp - exactDisp);
+        expect(duffyErr).toBeLessThan(0.0005);
+        expect(duffyErr).toBeLessThan(uniformErr * 0.1);
+    });
+
+    it("solves maximum-entropy separable Gaussian kernels with exact second-moment variance across all sigma scales", () => {
+        for (const sigma of [0.15, 0.35, 0.5, 0.75, 0.85, 1.0, 1.4, 1.65, 2.0, 2.55, 2.8, 3.2]) {
+            const kernel = buildSeparableGaussianKernel(sigma);
+            const pairs = [
+                [kernel.offset1, kernel.weight1, 1],
+                [kernel.offset2, kernel.weight2, 3],
+                [kernel.offset3, kernel.weight3, 5],
+                [kernel.offset4, kernel.weight4, 7],
+            ] as const;
+            let weightSum = kernel.centerWeight;
+            let discreteVariance = 0;
+            for (const [offset, weight, innerTap] of pairs) {
+                if (weight <= 0) continue;
+                weightSum += 2 * weight;
+                const outerFrac = Math.min(1, Math.max(0, offset - innerTap));
+                const outerTap = innerTap + 1;
+                discreteVariance +=
+                    2 * weight * ((1 - outerFrac) * innerTap * innerTap + outerFrac * outerTap * outerTap);
+            }
+            expect(weightSum).toBeCloseTo(1, 10);
+            const targetVariance = sigma * sigma;
+            expect(Math.abs(discreteVariance - targetVariance) / targetVariance).toBeLessThan(1e-6);
+        }
+    });
+
+    it("packs 2-row Duffy WebGL optical LUTs matching analytical surface optics and 512-point peak parity", () => {
+        const surfaces = ["convex_squircle", "convex_circle", "linear", "lip", "concave"] as const;
+        for (const surface of surfaces) {
+            const lut = buildWebglOpticalLut(surface, 1.85, OPTICAL_LUT_SIZE);
+            expect(lut.length).toBe(OPTICAL_LUT_SIZE * 8);
+            expect(buildWebglOpticalLut(surface, 1.85, OPTICAL_LUT_SIZE)).toBe(lut);
+
+            const row1Offset = OPTICAL_LUT_SIZE * 4;
+            for (const depth of [0.004, 0.05, 0.25, 0.65, 0.92]) {
+                const fIdx = Math.sqrt(depth) * (OPTICAL_LUT_SIZE - 1);
+                const i0 = Math.min(Math.floor(fIdx), OPTICAL_LUT_SIZE - 2);
+                const frac = fIdx - i0;
+                const lerpWord = (baseByte: number) => {
+                    const v0 = decodeSignedLutWord(lut, baseByte);
+                    const v1 = decodeSignedLutWord(lut, baseByte + 4);
+                    return v0 + (v1 - v0) * frac;
+                };
+                const xyMag = lerpWord(i0 * 4);
+                const unitTan = lerpWord(i0 * 4 + 2) * WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE;
+                const height = lerpWord(row1Offset + i0 * 4) * WEBGL_OPTICAL_LUT_HEIGHT_SCALE;
+                const [exactXy] = evaluateOpticalProfile(depth, surface, 1.85);
+                const exactTerms = evaluateSvgSurfaceTerms(depth, surface, 1.85);
+                expect(Math.abs(xyMag - exactXy)).toBeLessThan(2e-4);
+                expect(Math.abs(unitTan - exactTerms.unitTan)).toBeLessThan(2e-3);
+                expect(Math.abs(height - exactTerms.height)).toBeLessThan(1e-3);
+            }
+
+            const peak = resolveSvgPeakDisplacement(surface, 24, 4, 2.15);
+            let exact512Peak = 0;
+            for (let step = 0; step < 512; step += 1) {
+                const duffyS = step / 511;
+                const terms = evaluateSvgSurfaceTerms(duffyS * duffyS, surface, 2.15);
+                const disp = Math.abs((24 * terms.height + 4) * terms.unitTan);
+                if (disp > exact512Peak) exact512Peak = disp;
+            }
+            expect(Math.abs(peak - exact512Peak) / exact512Peak).toBeLessThan(1e-5);
+        }
+    });
+
+    it("caches scale-invariant peak envelopes accurately across varying bezel and edgeBlur scales", () => {
+        const combinations = [
+            ["convex_squircle", 8, 0],
+            ["convex_squircle", 28, 3],
+            ["convex_squircle", 16, 8],
+            ["lip", 20, 5],
+            ["concave", 14, 2],
+        ] as const;
+        for (const [surface, bezel, edgeBlur] of combinations) {
+            const first = resolveSvgPeakDisplacement(surface, bezel, edgeBlur, 1.65);
+            const second = resolveSvgPeakDisplacement(surface, bezel, edgeBlur, 1.65);
+            expect(second).toBe(first);
+
+            let refPeak = 0;
+            for (let step = 0; step < 512; step += 1) {
+                const duffyS = step / 511;
+                const terms = evaluateSvgSurfaceTerms(duffyS * duffyS, surface, 1.65);
+                const disp = Math.abs((bezel * terms.height + edgeBlur) * terms.unitTan);
+                if (disp > refPeak) refPeak = disp;
+            }
+            expect(Math.abs(first - refPeak) / refPeak).toBeLessThan(1e-5);
+        }
     });
 });
