@@ -6,6 +6,8 @@ import {
     getWasmDisplacementBmp,
     initWasmSimdModule,
     isWasmReady,
+    markDisplacementBlobUrlDecoded,
+    onWasmReady,
     releaseCachedDisplacementBlobUrl,
     resetWasmModuleForTesting,
 } from "../src/core/wasm.js";
@@ -259,5 +261,227 @@ describe("WASM displacement generator", () => {
         expect(isWasmReady()).toBe(false);
         initWasmSimdModule();
         expect(isWasmReady()).toBe(true);
+    });
+
+    it("resets decoded state whenever a cached blob URL is revoked and recreated", () => {
+        initWasmSimdModule();
+        clearDisplacementCache();
+
+        const originalCreateObjectUrl = URL.createObjectURL;
+        const originalRevokeObjectUrl = URL.revokeObjectURL;
+        let urlCounter = 0;
+        URL.createObjectURL = vi.fn(() => `blob:decoded-test/${++urlCounter}`);
+        URL.revokeObjectURL = vi.fn();
+
+        try {
+            const releasedResult = getWasmDisplacementBmp(70, 32, 14, 10, 42, 1.0, 2.0, "convex_squircle", false, false);
+            expect(releasedResult).not.toBeNull();
+            const firstLease = acquireCachedDisplacementBlobUrl(releasedResult!.blob);
+            expect(firstLease.createdNew).toBe(true);
+            expect(firstLease.decoded).toBe(false);
+
+            markDisplacementBlobUrlDecoded(firstLease.blobUrl);
+            const secondLease = acquireCachedDisplacementBlobUrl(releasedResult!.blob);
+            expect(secondLease.createdNew).toBe(false);
+            expect(secondLease.decoded).toBe(true);
+
+            for (let index = 0; index < 65; index++) {
+                getWasmDisplacementBmp(72 + index * 2, 32, 12, 10, 40, 1.0, 1.5, "convex_circle", false, false);
+            }
+            expect(releaseCachedDisplacementBlobUrl(firstLease.blobUrl)).toBe(false);
+            expect(releaseCachedDisplacementBlobUrl(secondLease.blobUrl)).toBe(true);
+
+            const afterReleaseLease = acquireCachedDisplacementBlobUrl(releasedResult!.blob);
+            expect(afterReleaseLease.createdNew).toBe(true);
+            expect(afterReleaseLease.blobUrl).not.toBe(firstLease.blobUrl);
+            expect(afterReleaseLease.decoded).toBe(false);
+            releaseCachedDisplacementBlobUrl(afterReleaseLease.blobUrl);
+
+            clearDisplacementCache();
+            const evictedResult = getWasmDisplacementBmp(74, 34, 14, 10, 42, 1.0, 2.0, "convex_squircle", false, false);
+            expect(evictedResult).not.toBeNull();
+            const unreferencedLease = acquireCachedDisplacementBlobUrl(evictedResult!.blob);
+            markDisplacementBlobUrlDecoded(unreferencedLease.blobUrl);
+            expect(releaseCachedDisplacementBlobUrl(unreferencedLease.blobUrl)).toBe(false);
+
+            for (let index = 0; index < 65; index++) {
+                getWasmDisplacementBmp(76 + index * 2, 34, 12, 10, 40, 1.0, 1.5, "convex_circle", false, false);
+            }
+            const afterEvictionLease = acquireCachedDisplacementBlobUrl(evictedResult!.blob);
+            expect(afterEvictionLease.createdNew).toBe(true);
+            expect(afterEvictionLease.blobUrl).not.toBe(unreferencedLease.blobUrl);
+            expect(afterEvictionLease.decoded).toBe(false);
+
+            markDisplacementBlobUrlDecoded(afterEvictionLease.blobUrl);
+            clearDisplacementCache();
+            const afterClearLease = acquireCachedDisplacementBlobUrl(evictedResult!.blob);
+            expect(afterClearLease.createdNew).toBe(true);
+            expect(afterClearLease.decoded).toBe(false);
+        } finally {
+            clearDisplacementCache();
+            URL.createObjectURL = originalCreateObjectUrl;
+            URL.revokeObjectURL = originalRevokeObjectUrl;
+        }
+    });
+
+    it("clears pending onWasmReady callbacks and ignores subsequent registrations after permanent sync failure", () => {
+        resetWasmModuleForTesting();
+        const originalWebAssembly = globalThis.WebAssembly;
+
+        try {
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: undefined,
+            });
+
+            const beforeFailure = vi.fn();
+            const afterFailure = vi.fn();
+
+            onWasmReady(beforeFailure);
+            initWasmSimdModule();
+            const unsubscribeAfterFailure = onWasmReady(afterFailure);
+            unsubscribeAfterFailure();
+
+            expect(isWasmReady()).toBe(false);
+            expect(beforeFailure).not.toHaveBeenCalled();
+            expect(afterFailure).not.toHaveBeenCalled();
+        } finally {
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: originalWebAssembly,
+            });
+            resetWasmModuleForTesting();
+        }
+    });
+
+    it("clears pending callbacks on async rejection and guards async resolution/rejection across resets", async () => {
+        resetWasmModuleForTesting();
+        const originalWebAssembly = globalThis.WebAssembly;
+        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+        try {
+            const createDeferred = () => {
+                let resolvePromise!: (value: WebAssembly.WebAssemblyInstantiatedSource) => void;
+                let rejectPromise!: (reason?: unknown) => void;
+                const promise = new Promise<WebAssembly.WebAssemblyInstantiatedSource>((resolve, reject) => {
+                    resolvePromise = resolve;
+                    rejectPromise = reject;
+                });
+                return { promise, resolvePromise, rejectPromise };
+            };
+
+            const rejectedDeferred = createDeferred();
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: {
+                    Module: function FailingModule() {
+                        throw new Error("sync compile blocked");
+                    },
+                    Instance: originalWebAssembly.Instance,
+                    instantiate: vi.fn(() => rejectedDeferred.promise),
+                },
+            });
+
+            const beforeReject = vi.fn();
+            onWasmReady(beforeReject);
+            initWasmSimdModule();
+
+            rejectedDeferred.rejectPromise(new Error("async instantiate failed"));
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(isWasmReady()).toBe(false);
+            expect(beforeReject).not.toHaveBeenCalled();
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+
+            const afterReject = vi.fn();
+            const unsubscribe = onWasmReady(afterReject);
+            unsubscribe();
+            expect(afterReject).not.toHaveBeenCalled();
+
+            resetWasmModuleForTesting();
+            const staleResolveDeferred = createDeferred();
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: {
+                    Module: function FailingModule() {
+                        throw new Error("sync compile blocked");
+                    },
+                    Instance: originalWebAssembly.Instance,
+                    instantiate: vi.fn(() => staleResolveDeferred.promise),
+                },
+            });
+
+            initWasmSimdModule();
+            resetWasmModuleForTesting();
+
+            const postResetCallback = vi.fn();
+            onWasmReady(postResetCallback);
+
+            const fakeInstance = {
+                exports: {
+                    memory: new originalWebAssembly.Memory({ initial: 2 }),
+                    initTables: vi.fn(),
+                    generateDisplacementBmp: vi.fn(),
+                    generateDirectionalDisplacementBmp: vi.fn(),
+                },
+            } as unknown as WebAssembly.Instance;
+
+            staleResolveDeferred.resolvePromise({
+                module: {} as WebAssembly.Module,
+                instance: fakeInstance,
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(isWasmReady()).toBe(false);
+            expect(postResetCallback).not.toHaveBeenCalled();
+
+            resetWasmModuleForTesting();
+            const staleRejectDeferred = createDeferred();
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: {
+                    Module: function FailingModule() {
+                        throw new Error("sync compile blocked");
+                    },
+                    Instance: originalWebAssembly.Instance,
+                    instantiate: vi.fn(() => staleRejectDeferred.promise),
+                },
+            });
+
+            initWasmSimdModule();
+            resetWasmModuleForTesting();
+
+            staleRejectDeferred.rejectPromise(new Error("stale rejection"));
+            await Promise.resolve();
+            await Promise.resolve();
+
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: originalWebAssembly,
+            });
+
+            const recoveredCallback = vi.fn();
+            onWasmReady(recoveredCallback);
+            initWasmSimdModule();
+
+            expect(isWasmReady()).toBe(true);
+            expect(recoveredCallback).toHaveBeenCalledTimes(1);
+        } finally {
+            warnSpy.mockRestore();
+            Object.defineProperty(globalThis, "WebAssembly", {
+                configurable: true,
+                writable: true,
+                value: originalWebAssembly,
+            });
+            resetWasmModuleForTesting();
+        }
     });
 });

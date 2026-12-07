@@ -169,6 +169,16 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
     } = params;
     const stiffness = Number.isFinite(rawStiffness) ? Math.max(0, rawStiffness) : 0;
     const gamma = Number.isFinite(rawGamma) ? Math.max(0, rawGamma) : 0;
+    if (Number.isFinite(safeDt) && safeDt === 0) {
+        return {
+            c00: 1,
+            c01: 0,
+            c10: 0,
+            c11: 1,
+            settleDisplacement,
+            settleVelocity,
+        };
+    }
     const dt = Number.isFinite(safeDt) && safeDt > 0 ? safeDt : 0.016;
     const discriminant = stiffness - gamma * gamma;
     const phaseSquared = discriminant * dt * dt;
@@ -186,6 +196,16 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
         const decay = Math.exp(-gamma * dt);
         const omegaD = Math.sqrt(discriminant);
         const phase = omegaD * dt;
+        if (decay === 0 || !Number.isFinite(phase)) {
+            return {
+                c00: 0,
+                c01: 0,
+                c10: 0,
+                c11: 0,
+                settleDisplacement,
+                settleVelocity,
+            };
+        }
         decayC0 = decay * Math.cos(phase);
         decayDtC1 = (decay * Math.sin(phase)) / omegaD;
     } else {
@@ -218,7 +238,7 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
 }
 
 export function getCachedSpringPropagator(dtSeconds: number, params: DampedSpringParams): SpringPropagator {
-    const safeDt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0.016;
+    const safeDt = Number.isFinite(dtSeconds) && dtSeconds >= 0 ? (dtSeconds === 0 ? 0 : dtSeconds) : 0.016;
     const settleDisp = params.settleDisplacement ?? SETTLE_DISPLACEMENT;
     const settleVel = params.settleVelocity ?? SETTLE_VELOCITY;
     const bucket = Math.round(safeDt * 2000);
@@ -373,51 +393,67 @@ const activeSpringDrivers = new Set<(dtBucket: number) => boolean>();
 let sharedSpringRafId: number | null = null;
 let sharedSpringLastTime = 0;
 let sharedSpringRafCtor: typeof requestAnimationFrame | null = null;
+let sharedSpringBurstStart = true;
+let inSpringTick = false;
 
 function runSharedSpringCoordinatorTick(now: number): void {
     sharedSpringRafId = null;
     if (activeSpringDrivers.size === 0) {
         sharedSpringLastTime = 0;
+        sharedSpringBurstStart = true;
         return;
     }
-    const isBurstStart = sharedSpringLastTime <= 0;
+    const isBurstStart = sharedSpringBurstStart;
+    sharedSpringBurstStart = false;
     recordActiveRenderFrame(now, isBurstStart);
     const dtMs = sharedSpringLastTime > 0 ? Math.max(1, now - sharedSpringLastTime) : 16;
     sharedSpringLastTime = now;
     const dtBucket = resolveQuantizedDtBucket(dtMs);
 
-    const drivers = activeSpringDrivers.size === 1 ? null : Array.from(activeSpringDrivers);
-    if (drivers === null) {
-        for (const stepDriver of activeSpringDrivers) {
-            if (!stepDriver(dtBucket)) {
-                activeSpringDrivers.delete(stepDriver);
+    inSpringTick = true;
+    try {
+        if (activeSpringDrivers.size === 1) {
+            const singleDriver = activeSpringDrivers.values().next().value;
+            if (singleDriver && !singleDriver(dtBucket)) {
+                activeSpringDrivers.delete(singleDriver);
+            }
+        } else {
+            const drivers = Array.from(activeSpringDrivers);
+            for (let index = 0; index < drivers.length; index++) {
+                const stepDriver = drivers[index]!;
+                if (!activeSpringDrivers.has(stepDriver)) continue;
+                if (!stepDriver(dtBucket)) {
+                    activeSpringDrivers.delete(stepDriver);
+                }
             }
         }
-    } else {
-        for (let index = 0; index < drivers.length; index++) {
-            const stepDriver = drivers[index]!;
-            if (!activeSpringDrivers.has(stepDriver)) continue;
-            if (!stepDriver(dtBucket)) {
-                activeSpringDrivers.delete(stepDriver);
-            }
-        }
+    } finally {
+        inSpringTick = false;
     }
 
     if (activeSpringDrivers.size > 0 && typeof requestAnimationFrame === "function") {
-        sharedSpringRafCtor = requestAnimationFrame;
-        sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+        if (sharedSpringRafId === null) {
+            sharedSpringRafCtor = requestAnimationFrame;
+            sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+        }
     } else {
         sharedSpringLastTime = 0;
         sharedSpringRafCtor = null;
+        sharedSpringBurstStart = true;
     }
 }
 
 function registerSharedSpringDriver(stepDriver: (dtBucket: number) => boolean): void {
+    const wasIdle = activeSpringDrivers.size === 0 && !inSpringTick;
     activeSpringDrivers.add(stepDriver);
+    if (inSpringTick) return;
     if (typeof requestAnimationFrame !== "function") return;
     if (sharedSpringRafId === null || sharedSpringRafCtor !== requestAnimationFrame) {
         if (sharedSpringRafId !== null && typeof cancelAnimationFrame === "function") {
             cancelAnimationFrame(sharedSpringRafId);
+        }
+        if (wasIdle || sharedSpringRafId === null) {
+            sharedSpringBurstStart = true;
         }
         sharedSpringLastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
         sharedSpringRafCtor = requestAnimationFrame;
@@ -434,6 +470,7 @@ function unregisterSharedSpringDriver(stepDriver: (dtBucket: number) => boolean)
         sharedSpringRafId = null;
         sharedSpringLastTime = 0;
         sharedSpringRafCtor = null;
+        sharedSpringBurstStart = true;
     }
 }
 
@@ -610,7 +647,7 @@ export function createInteractiveSpring(
             resetSettledState();
             onRest();
         }
-        return false;
+        return running;
     };
 
     const stopLoop = () => {

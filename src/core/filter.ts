@@ -38,7 +38,7 @@ export interface FilterArchetype {
     debugStr: string;
     decoded: boolean;
     preloadPromise: Promise<void> | null;
-    finishPreload?: (reuseImage: boolean) => void;
+    finishPreload?: (completed: boolean, reuseImage: boolean) => void;
     refCount: number;
     evicted: boolean;
 }
@@ -83,7 +83,7 @@ export interface SharedFilterRecord {
     readyPromise: Promise<void> | null;
     preloadImage: HTMLImageElement | null;
     preloadTimerId: ReturnType<typeof setTimeout> | null;
-    finishPreload?: (reuseImage: boolean) => void;
+    finishPreload?: (completed: boolean, reuseImage: boolean) => void;
     actualW: number;
     actualH: number;
     lastFeW: number;
@@ -490,7 +490,9 @@ export function startMapPreload(
     if (record.readyPromise) return record.readyPromise;
     if (archetype && archetype.preloadPromise) {
         record.readyPromise = archetype.preloadPromise.then(() => {
-            record.ready = true;
+            if (archetype.decoded) {
+                record.ready = true;
+            }
         });
         return record.readyPromise;
     }
@@ -510,7 +512,7 @@ export function startMapPreload(
     img.decoding = "async";
     record.preloadImage = img;
     const preloadPromise = new Promise<void>((resolve) => {
-        const finish = (reuseImage: boolean) => {
+        const finish = (completed: boolean, reuseImage: boolean) => {
             if (record.finishPreload !== finish && (!archetype || archetype.finishPreload !== finish)) return;
             if (record.finishPreload === finish) record.finishPreload = undefined;
             if (archetype && archetype.finishPreload === finish) archetype.finishPreload = undefined;
@@ -522,14 +524,19 @@ export function startMapPreload(
                 freePreloadImages.push(img);
             }
             record.preloadTimerId = null;
-            record.ready = true;
-            if (archetype) archetype.decoded = true;
-            markDisplacementBlobUrlDecoded(blobUrl);
+            if (completed) {
+                record.ready = true;
+                if (archetype) archetype.decoded = true;
+                markDisplacementBlobUrlDecoded(blobUrl);
+            } else {
+                record.readyPromise = null;
+                if (archetype) archetype.preloadPromise = null;
+            }
             record.preloadImage = null;
             resolve();
         };
 
-        const settle = () => finish(true);
+        const settle = () => finish(true, true);
         record.finishPreload = finish;
         if (archetype) archetype.finishPreload = finish;
         record.preloadTimerId = setTimeout(settle, MAP_PRELOAD_TIMEOUT_MS);
@@ -726,10 +733,10 @@ export function acquireSharedFilter(
         lruUnusedFilterKeys.delete(resolvedSharedKey);
         existingRecord.refCount++;
         existingRecord.lastUsed = now;
-        if (existingRecord.node && !existingRecord.node.parentNode && svgDefs) {
+        if (existingRecord.node && !existingRecord.node.isConnected && existingRecord.node.parentNode !== svgDefs && svgDefs) {
             svgDefs.appendChild(existingRecord.node);
         }
-        if (existingRecord.nodeT1 && !existingRecord.nodeT1.parentNode && svgDefs) {
+        if (existingRecord.nodeT1 && !existingRecord.nodeT1.isConnected && existingRecord.nodeT1.parentNode !== svgDefs && svgDefs) {
             svgDefs.appendChild(existingRecord.nodeT1);
         }
         return existingRecord;
@@ -979,9 +986,9 @@ export function disposeSharedFilter(key: string, immediate = false): void {
     if (!record) return;
 
     if (!record.archetype) {
-        record.finishPreload?.(!immediate);
+        record.finishPreload?.(false, !immediate);
     } else if (record.archetype.refCount <= 1) {
-        (record.archetype.finishPreload ?? record.finishPreload)?.(!immediate);
+        (record.archetype.finishPreload ?? record.finishPreload)?.(false, !immediate);
     }
 
     const node = record.node;

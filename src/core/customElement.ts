@@ -38,6 +38,8 @@ const SHORT_TO_DATA_ATTR: ReadonlyArray<readonly [string, string]> = [
     ["draggable", "data-lg-draggable"],
     ["drag-bounds", "data-lg-drag-bounds"],
     ["coalesce", "data-lg-coalesce"],
+    ["inject-styles", "data-lg-inject-styles"],
+    ["style-nonce", "data-lg-style-nonce"],
 ];
 
 const CONTROLLER_RUNTIME_ATTRS = new Set([
@@ -53,6 +55,27 @@ const CONTROLLER_RUNTIME_ATTRS = new Set([
     "data-lg-webgl-scene",
 ]);
 
+const AUTHOR_SNAPSHOT_RUNTIME_ATTRS: ReadonlyArray<string> = [
+    "data-lg-pill",
+    "data-lg-corner-style",
+    "data-lg-draggable",
+    "data-lg-theme",
+    "data-lg-engine",
+    "data-lg-surface",
+];
+
+const VALID_CUSTOM_ELEMENT_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
+const RESERVED_CUSTOM_ELEMENT_NAMES = new Set([
+    "annotation-xml",
+    "color-profile",
+    "font-face",
+    "font-face-src",
+    "font-face-uri",
+    "font-face-format",
+    "font-face-name",
+    "missing-glyph",
+]);
+
 const OBSERVED_ATTRIBUTES: string[] = [];
 const DATA_TO_SHORT_ATTR = new Map<string, string>();
 for (let index = 0; index < SHORT_TO_DATA_ATTR.length; index++) {
@@ -64,7 +87,10 @@ for (let index = 0; index < SHORT_TO_DATA_ATTR.length; index++) {
     }
 }
 
-function readCustomElementGlassOptions(element: HTMLElement): LiquidGlassOptions {
+function readCustomElementGlassOptions(
+    element: HTMLElement,
+    authorRuntimeAttrs?: ReadonlyMap<string, string>,
+): LiquidGlassOptions {
     const attributeReader: Pick<Element, "getAttribute"> = {
         getAttribute(dataName: string): string | null {
             const shortName = DATA_TO_SHORT_ATTR.get(dataName);
@@ -73,7 +99,7 @@ function readCustomElementGlassOptions(element: HTMLElement): LiquidGlassOptions
                 if (shortVal !== null) return shortVal;
             }
             if (CONTROLLER_RUNTIME_ATTRS.has(dataName)) {
-                return null;
+                return authorRuntimeAttrs?.get(dataName) ?? null;
             }
             return element.getAttribute(dataName);
         },
@@ -132,7 +158,9 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         typeof window === "undefined" ||
         typeof HTMLElement === "undefined" ||
         typeof customElements === "undefined" ||
-        !tagName.includes("-")
+        typeof tagName !== "string" ||
+        !VALID_CUSTOM_ELEMENT_NAME_RE.test(tagName) ||
+        RESERVED_CUSTOM_ELEMENT_NAMES.has(tagName)
     ) {
         return false;
     }
@@ -145,6 +173,8 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         private instance: LiquidGlassInstance | null = null;
         private lastOptions: LiquidGlassOptions = {};
         private isSyncing = false;
+        private appliedInlineDisplay = false;
+        private initialAuthorRuntimeAttrs = new Map<string, string>();
 
         static get observedAttributes(): string[] {
             return OBSERVED_ATTRIBUTES;
@@ -155,15 +185,35 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         }
 
         connectedCallback(): void {
-            if (!this.style.display) {
-                this.style.display = "block";
+            if (!this.instance) {
+                for (let index = 0; index < AUTHOR_SNAPSHOT_RUNTIME_ATTRS.length; index++) {
+                    const attrName = AUTHOR_SNAPSHOT_RUNTIME_ATTRS[index]!;
+                    const attrValue = this.getAttribute(attrName);
+                    if (attrValue !== null) {
+                        this.initialAuthorRuntimeAttrs.set(attrName, attrValue);
+                    }
+                }
             }
-            const nextOptions = readCustomElementGlassOptions(this);
-            this.lastOptions = nextOptions;
+            const hostWindow =
+                this.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
+            if (
+                this.tagName.toUpperCase() !== "LIQUID-GLASS" &&
+                !this.hidden &&
+                !this.style.display &&
+                hostWindow?.getComputedStyle?.(this).display === "inline"
+            ) {
+                this.style.display = "block";
+                this.appliedInlineDisplay = true;
+            }
+            const nextOptions = readCustomElementGlassOptions(this, this.initialAuthorRuntimeAttrs);
             this.isSyncing = true;
             try {
-                this.instance?.destroy();
+                const previousInstance = this.instance;
+                this.instance = null;
+                this.lastOptions = {};
+                previousInstance?.destroy();
                 this.instance = createLiquidGlass(this, nextOptions);
+                this.lastOptions = nextOptions;
             } finally {
                 this.isSyncing = false;
             }
@@ -172,8 +222,16 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         disconnectedCallback(): void {
             this.isSyncing = true;
             try {
-                this.instance?.destroy();
+                const previousInstance = this.instance;
+                this.instance = null;
+                previousInstance?.destroy();
             } finally {
+                if (this.appliedInlineDisplay) {
+                    if (this.style.display === "block") {
+                        this.style.removeProperty("display");
+                    }
+                    this.appliedInlineDisplay = false;
+                }
                 this.isSyncing = false;
                 this.instance = null;
                 this.lastOptions = {};
@@ -186,7 +244,7 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
             newValue: string | null,
         ): void {
             if (this.isSyncing || oldValue === newValue || !this.instance) return;
-            const nextOptions = readCustomElementGlassOptions(this);
+            const nextOptions = readCustomElementGlassOptions(this, this.initialAuthorRuntimeAttrs);
             const patch = computeMergedOptionPatch(this.lastOptions, nextOptions);
             this.lastOptions = nextOptions;
             if (Object.keys(patch).length === 0) return;

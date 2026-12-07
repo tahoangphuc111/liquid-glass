@@ -20,19 +20,24 @@ export function resolveGlassMedium(
     opacity: number,
     thickness: number,
 ): GlassMediumCoefficients {
-    const alpha = Math.min(0.85, Math.max(0, opacity));
+    const safeRed = Number.isFinite(red) ? Math.min(1, Math.max(0, red)) : 1;
+    const safeGreen = Number.isFinite(green) ? Math.min(1, Math.max(0, green)) : 1;
+    const safeBlue = Number.isFinite(blue) ? Math.min(1, Math.max(0, blue)) : 1;
+    const safeOpacity = Number.isFinite(opacity) ? opacity : 0;
+    const safeThickness = Number.isFinite(thickness) ? thickness : 0;
+    const alpha = Math.min(0.85, Math.max(0, safeOpacity));
     if (alpha === 0) return [1, 1, 1, 0];
-    const chroma = Math.max(red, green, blue) - Math.min(red, green, blue);
+    const chroma = Math.max(safeRed, safeGreen, safeBlue) - Math.min(safeRed, safeGreen, safeBlue);
     const absorptionWeight = Math.min(0.85, chroma * 1.1);
     const frostedGain = (1 - alpha) * (1 - absorptionWeight);
     const tintWeight = alpha * (1 - absorptionWeight);
     if (absorptionWeight === 0) return [frostedGain, frostedGain, frostedGain, tintWeight];
 
-    const opticalDepth = -alpha * (0.75 + Math.min(160, Math.max(0, thickness)) * 0.014);
+    const opticalDepth = -alpha * (0.75 + Math.min(160, Math.max(0, safeThickness)) * 0.014);
     return [
-        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - red)),
-        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - green)),
-        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - blue)),
+        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - safeRed)),
+        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - safeGreen)),
+        frostedGain + absorptionWeight * Math.exp(opticalDepth * (1 - safeBlue)),
         tintWeight,
     ];
 }
@@ -75,7 +80,8 @@ function evaluateSurfaceGeometrySample(
     depth: number,
     surface: GlassSurface,
 ): { height: number; sinI: number; cosI: number; taperMask: number; tilt: number; xy: number } {
-    const x = Math.min(0.999, Math.max(0.001, depth));
+    const clampedDepth = Number.isFinite(depth) ? Math.min(1, Math.max(0, depth)) : 0;
+    const x = Math.min(0.999, Math.max(0.001, clampedDepth));
     const u = 1 - x;
     const u2 = u * u;
     const oneMinusU2 = Math.max(1e-6, x * (2 - x));
@@ -102,9 +108,9 @@ function evaluateSurfaceGeometrySample(
         height = 0.30 * circleHeight + 0.70 * squircleHeight;
         slope = u * (0.30 / circleHeight + (0.70 * u2) / (squircleRoot * squircleHeight));
     }
-    const fade = Math.min(1, Math.max(0, (depth - 0.90) * 10));
+    const fade = Math.min(1, Math.max(0, (clampedDepth - 0.90) * 10));
     const taperMask = 1 - fade * fade * (3 - 2 * fade);
-    const denom = 1 + depth * (0.725 + 0.21 * depth);
+    const denom = 1 + clampedDepth * (0.725 + 0.21 * clampedDepth);
     const tilt = taperMask / (denom * denom);
 
     const invNorm = 1 / Math.sqrt(1 + slope * slope);

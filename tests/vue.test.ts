@@ -1,15 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
-import { defineComponent, h, nextTick, ref } from "vue";
+import { defineComponent, h, nextTick, onMounted, reactive, ref } from "vue";
 import {
     LiquidGlass,
     LiquidGlassPlugin,
     LiquidGlassProvider,
     LiquidGlassSlider,
     LiquidGlassSwitch,
+    requestDeviceTiltPermission,
+    useGlassSlider,
+    useGlassSwitch,
     useLiquidGlass,
+    type GlassRefractionDirection,
+    type GlassSwitchOrientation,
+    type LiquidGlassInstance,
+    type LiquidGlassSwitchLayerOptions,
 } from "../src/vue/index.js";
-import { destroyLiquidGlass } from "../src/index.js";
+import { GlassWebglRenderer, destroyLiquidGlass } from "../src/index.js";
+import * as coreObserver from "../src/core/observer.js";
+import { registerGlassRuntimeClassSync } from "../src/core/runtimeClasses.js";
 import * as sceneCapture from "../src/core/sceneCapture.js";
 
 function setForcedChromium(value: boolean | undefined): void {
@@ -319,5 +328,421 @@ describe("Vue 3 bindings", () => {
         expect(qualityGetter?.()).not.toHaveProperty("sharpness");
 
         wrapper.unmount();
+    });
+
+    it("resyncs runtime classes on dynamic :class changes in Vue LiquidGlass and LiquidGlassSwitch", async () => {
+        const Host = defineComponent({
+            setup() {
+                const extraClass = ref("state-a");
+                return { extraClass };
+            },
+            render() {
+                return h("div", [
+                    h(LiquidGlass, { engine: "css", class: this.extraClass, "data-test": "dyn-glass" }, () => "Glass"),
+                    h(LiquidGlassSwitch, {
+                        engine: "css",
+                        class: this.extraClass,
+                        "data-test": "dyn-switch",
+                        items: [
+                            { value: "one", label: "One" },
+                            { value: "two", label: "Two" },
+                        ],
+                    }),
+                ]);
+            },
+        });
+
+        const wrapper = mount(Host);
+        const glassEl = wrapper.find("[data-test='dyn-glass']").element as HTMLElement;
+        const switchEl = wrapper.find("[data-test='dyn-switch']").element as HTMLElement;
+        const unregGlass = registerGlassRuntimeClassSync(glassEl, () => glassEl.classList.add("lg-on"));
+        const unregSwitch = registerGlassRuntimeClassSync(switchEl, () => switchEl.classList.add("lg-on"));
+        glassEl.classList.add("lg-on");
+        switchEl.classList.add("lg-on");
+
+        wrapper.vm.extraClass = "state-b";
+        await nextTick();
+        expect(glassEl.classList.contains("state-b")).toBe(true);
+        expect(glassEl.classList.contains("lg-on")).toBe(true);
+        expect(switchEl.classList.contains("state-b")).toBe(true);
+        expect(switchEl.classList.contains("lg-on")).toBe(true);
+
+        unregGlass();
+        unregSwitch();
+        wrapper.unmount();
+    });
+
+    it("preserves uncontrolled Vue LiquidGlassSlider value across prop updates, forwards attrs to input, routes style to host, and handles dragBounds prop", async () => {
+        const focusSpy = vi.fn();
+        const Host = defineComponent({
+            setup() {
+                const blur = ref(2);
+                const extraClass = ref("slider-a");
+                return { blur, extraClass, focusSpy };
+            },
+            render() {
+                return h(LiquidGlassSlider, {
+                    engine: "css",
+                    blur: this.blur,
+                    min: 0,
+                    max: 100,
+                    dragBounds: "parent",
+                    id: "vol-slider",
+                    name: "volume",
+                    dir: "rtl",
+                    "aria-label": "Volume",
+                    "data-testid": "vue-slider-input",
+                    class: this.extraClass,
+                    style: { width: "260px", "--lg-slider-fill-bg": "lime" },
+                    onFocus: this.focusSpy,
+                });
+            },
+        });
+
+        const wrapper = mount(Host);
+        const inputEl = wrapper.find("input[type='range']").element as HTMLInputElement;
+        const hostEl = wrapper.find(".lg-slider-host").element as HTMLElement;
+
+        expect(inputEl.id).toBe("vol-slider");
+        expect(inputEl.name).toBe("volume");
+        expect(inputEl.getAttribute("aria-label")).toBe("Volume");
+        expect(inputEl.getAttribute("data-testid")).toBe("vue-slider-input");
+        expect(inputEl.getAttribute("dir")).toBe("rtl");
+        expect(inputEl.hasAttribute("drag-bounds")).toBe(false);
+        expect(inputEl.hasAttribute("dragbounds")).toBe(false);
+        expect(inputEl.classList.contains("lg-slider-native")).toBe(true);
+        expect(inputEl.classList.contains("slider-a")).toBe(true);
+        expect(hostEl.style.display).toBe("block");
+        expect(hostEl.style.width).toBe("260px");
+        expect(hostEl.style.getPropertyValue("--lg-slider-fill-bg")).toBe("lime");
+
+        inputEl.dispatchEvent(new FocusEvent("focus"));
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+
+        inputEl.value = "78";
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        expect(inputEl.value).toBe("78");
+
+        wrapper.vm.blur = 8;
+        wrapper.vm.extraClass = "slider-b";
+        await nextTick();
+        expect(inputEl.value).toBe("78");
+        expect(inputEl.classList.contains("lg-slider-native")).toBe(true);
+        expect(inputEl.classList.contains("slider-b")).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("reconciles controlled Vue slider and switch when parent rejects updates, and syncs refresh() and slot children updates", async () => {
+        const sliderChanges: number[] = [];
+        const switchChanges: string[] = [];
+
+        const Host = defineComponent({
+            setup() {
+                const sliderInputRef = ref<HTMLInputElement | null>(null);
+                const directSlider = useGlassSlider(sliderInputRef, { engine: "css" });
+                const slotTabs = ref(["one", "two"]);
+                const activeSlotTab = ref("one");
+                return { sliderInputRef, directSlider, slotTabs, activeSlotTab };
+            },
+            render() {
+                return h("div", [
+                    h(LiquidGlassSlider, {
+                        engine: "css",
+                        modelValue: 40,
+                        min: 0,
+                        max: 100,
+                        onChange: (nextVal: number) => sliderChanges.push(nextVal),
+                    }),
+                    h(LiquidGlassSwitch, {
+                        engine: "css",
+                        modelValue: "home",
+                        dragBounds: "parent",
+                        "data-test": "controlled-vue-switch",
+                        items: [
+                            { value: "home", label: "Home" },
+                            { value: "about", label: "About" },
+                        ],
+                        onChange: (nextVal: string) => switchChanges.push(nextVal),
+                    }),
+                    h("input", {
+                        ref: "sliderInputRef",
+                        type: "range",
+                        min: 0,
+                        max: 100,
+                        value: 15,
+                        "data-test": "direct-vue-slider",
+                    }),
+                    h(
+                        LiquidGlassSwitch,
+                        {
+                            engine: "css",
+                            modelValue: this.activeSlotTab,
+                            "onUpdate:modelValue": (nextVal: string) => {
+                                this.activeSlotTab = nextVal;
+                            },
+                            "data-test": "slot-vue-switch",
+                        },
+                        {
+                            default: () =>
+                                this.slotTabs.map((tab) =>
+                                    h(
+                                        "button",
+                                        {
+                                            key: tab,
+                                            type: "button",
+                                            class: "lg-switch-item",
+                                            "data-switch-value": tab,
+                                            role: "tab",
+                                        },
+                                        tab,
+                                    ),
+                                ),
+                        },
+                    ),
+                ]);
+            },
+        });
+
+        const wrapper = mount(Host);
+        const controlledRange = wrapper.find(".lg-slider-host input[type='range']").element as HTMLInputElement;
+        const sliderEl = controlledRange.closest(".lg-slider") as HTMLElement;
+        controlledRange.value = "90";
+        controlledRange.dispatchEvent(new Event("input", { bubbles: true }));
+        await Promise.resolve();
+        await nextTick();
+        expect(sliderChanges).toEqual([90]);
+        expect(controlledRange.value).toBe("40");
+        expect(sliderEl.style.getPropertyValue("--lg-slider-progress")).toBe("0.4000");
+
+        const controlledSwitch = wrapper.find("[data-test='controlled-vue-switch']");
+        expect(controlledSwitch.attributes("drag-bounds")).toBeUndefined();
+        const tabs = controlledSwitch.findAll("[role='tab']");
+        await tabs[1]!.trigger("click");
+        await Promise.resolve();
+        await nextTick();
+        expect(switchChanges).toEqual(["about"]);
+        expect(tabs[0]!.classes()).toContain("active");
+        expect(tabs[1]!.classes()).not.toContain("active");
+
+        const directInput = wrapper.find("[data-test='direct-vue-slider']").element as HTMLInputElement;
+        directInput.value = "73";
+        wrapper.vm.directSlider.refresh();
+        expect(wrapper.vm.directSlider.value.value).toBe(73);
+
+        wrapper.vm.slotTabs = ["one", "two", "three"];
+        wrapper.vm.activeSlotTab = "three";
+        await nextTick();
+        const slotTabs = wrapper.find("[data-test='slot-vue-switch']").findAll("[role='tab']");
+        expect(slotTabs).toHaveLength(3);
+        await slotTabs[2]!.trigger("click");
+        expect(wrapper.vm.activeSlotTab).toBe("three");
+        await slotTabs[0]!.trigger("click");
+        expect(wrapper.vm.activeSlotTab).toBe("one");
+        await slotTabs[2]!.trigger("click");
+        expect(wrapper.vm.activeSlotTab).toBe("three");
+        wrapper.unmount();
+    });
+
+    it("detects in-place reactive mutations of lightTilt, trackOptions, gliderOptions, and recreates switch on gliderElement change", async () => {
+        const gliderA = document.createElement("span");
+        const gliderB = document.createElement("span");
+
+        const Host = defineComponent({
+            setup() {
+                const glassRef = ref<HTMLElement | null>(null);
+                const switchRef = ref<HTMLElement | null>(null);
+                const glassOptions = reactive({
+                    engine: "css" as const,
+                    lightTilt: { horizontal: 0.1, vertical: 0 },
+                });
+                const switchOptions = reactive({
+                    engine: "css" as const,
+                    defaultValue: "a",
+                    gliderElement: gliderA as HTMLElement | null,
+                    trackOptions: { blur: 2, lightTilt: { horizontal: 0.1, vertical: 0 } },
+                    gliderOptions: { highlight: 0.3 },
+                });
+                useLiquidGlass(glassRef, glassOptions);
+                useGlassSwitch(switchRef, switchOptions);
+                return { glassRef, switchRef, glassOptions, switchOptions };
+            },
+            render() {
+                return h("div", [
+                    h("div", { ref: "glassRef", "data-test": "reactive-glass" }, "Glass"),
+                    h("nav", { ref: "switchRef", class: "lg-switch", "data-test": "reactive-switch" }, [
+                        h("button", { type: "button", class: "lg-switch-item", "data-switch-value": "a" }, "A"),
+                        h("button", { type: "button", class: "lg-switch-item", "data-switch-value": "b" }, "B"),
+                    ]),
+                ]);
+            },
+        });
+
+        const wrapper = mount(Host);
+        const glassEl = wrapper.find("[data-test='reactive-glass']").element as HTMLElement;
+        const switchEl = wrapper.find("[data-test='reactive-switch']").element as HTMLElement;
+        const initialAngle = glassEl.style.getPropertyValue("--lg-light-angle");
+
+        wrapper.vm.glassOptions.lightTilt.horizontal = 0.85;
+        await nextTick();
+        expect(glassEl.style.getPropertyValue("--lg-light-angle")).not.toBe(initialAngle);
+
+        wrapper.vm.switchOptions.trackOptions.blur = 10;
+        await nextTick();
+        expect(switchEl.style.getPropertyValue("--lg-filter")).toContain("35.0px");
+
+        expect(gliderA.classList.contains("lg-switch-glider")).toBe(true);
+        wrapper.vm.switchOptions.gliderElement = gliderB;
+        await nextTick();
+        expect(gliderB.classList.contains("lg-switch-glider")).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("supports Vue LiquidGlassProvider sceneRef without remounting subtree, gates battery subscription & scene capture, and forwards provider defaults", async () => {
+        const batterySpy = vi.spyOn(coreObserver, "subscribeBatteryChanges");
+        const acquireSpy = vi.spyOn(sceneCapture, "acquireSharedSceneCapture").mockImplementation((source) => ({
+            source,
+            canvas: null,
+            subscribe: () => () => {},
+            scheduleCapture: vi.fn(),
+            setActive: vi.fn(),
+            destroy: vi.fn(),
+        }));
+        vi.spyOn(coreObserver, "canUseWebglRefraction").mockReturnValue(true);
+
+        const mountSpy = vi.fn();
+        const Child = defineComponent({
+            setup() {
+                onMounted(mountSpy);
+                return () => h("span", { "data-test": "stable-child" }, "Child");
+            },
+        });
+
+        const sceneRef = ref<HTMLElement | null>(null);
+        const externalEl = document.body.appendChild(document.createElement("section"));
+
+        const provider = mount(LiquidGlassProvider, {
+            props: { sceneRef, captureScene: "always" },
+            slots: { default: () => h(Child) },
+        });
+        expect(batterySpy).not.toHaveBeenCalled();
+        const initialChildNode = provider.find("[data-test='stable-child']").element;
+        expect(mountSpy).toHaveBeenCalledTimes(1);
+
+        sceneRef.value = externalEl;
+        await nextTick();
+        expect(provider.find("[data-test='stable-child']").element).toBe(initialChildNode);
+        expect(mountSpy).toHaveBeenCalledTimes(1);
+        expect(acquireSpy).toHaveBeenCalledTimes(1);
+        expect(acquireSpy.mock.calls[0]?.[0]).toBe(externalEl);
+        provider.unmount();
+        externalEl.remove();
+
+        batterySpy.mockClear();
+        const autoBatteryProvider = mount(LiquidGlassProvider, {
+            props: { captureScene: "auto" },
+            slots: { default: () => h("span", "Plain child") },
+        });
+        expect(batterySpy).toHaveBeenCalledTimes(1);
+        autoBatteryProvider.unmount();
+
+        acquireSpy.mockClear();
+        const defaultEngineSpy = vi.fn();
+        const defaultSceneEl = document.body.appendChild(document.createElement("div"));
+        vi.spyOn(defaultSceneEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 180));
+        const defaultCanvas = document.createElement("canvas");
+        defaultCanvas.width = 64;
+        defaultCanvas.height = 64;
+        const setSceneCanvasSpy = vi.fn();
+        vi.spyOn(GlassWebglRenderer, "create").mockReturnValue({
+            hasSceneTexture: true,
+            render: vi.fn(),
+            setSceneCanvas: setSceneCanvasSpy,
+            dispose: vi.fn(),
+        } as unknown as GlassWebglRenderer);
+        setForcedChromium(true);
+
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+        try {
+            const defaultsHost = mount(
+                {
+                    render() {
+                        return h(
+                            LiquidGlassProvider,
+                            {
+                                captureScene: "auto",
+                                defaults: {
+                                    onEngineChange: defaultEngineSpy,
+                                    sceneElement: defaultSceneEl,
+                                    sceneCanvas: defaultCanvas,
+                                },
+                            },
+                            {
+                                default: () =>
+                                    h(
+                                        LiquidGlass,
+                                        { engine: "webgl", "data-test": "vue-webgl-defaults" },
+                                        () => "Glass",
+                                    ),
+                            },
+                        );
+                    },
+                },
+                { attachTo: document.body },
+            );
+            const defaultsEl = defaultsHost.find("[data-test='vue-webgl-defaults']").element as HTMLElement;
+            vi.spyOn(defaultsEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 120, 48));
+            while (rafQueue.length > 0) rafQueue.shift()!(16);
+
+            expect(acquireSpy).not.toHaveBeenCalled();
+            expect(setSceneCanvasSpy).toHaveBeenCalledWith(defaultCanvas);
+            expect(defaultEngineSpy).toHaveBeenCalledWith("webgl");
+            defaultsHost.unmount();
+
+            acquireSpy.mockClear();
+            const layerWebglHost = mount({
+                render() {
+                    return h(
+                        LiquidGlassProvider,
+                        { captureScene: "auto", class: "vue-layer-webgl-provider" },
+                        {
+                            default: () =>
+                                h(LiquidGlassSwitch, {
+                                    engine: "css",
+                                    trackOptions: { engine: "webgl" },
+                                    items: [
+                                        { value: "a", label: "A" },
+                                        { value: "b", label: "B" },
+                                    ],
+                                }),
+                        },
+                    );
+                },
+            });
+            await nextTick();
+            const vueProviderWrapper = layerWebglHost.find(".vue-layer-webgl-provider").element;
+            expect(
+                acquireSpy.mock.calls.some(([sourceEl]) => sourceEl === vueProviderWrapper),
+            ).toBe(true);
+            layerWebglHost.unmount();
+        } finally {
+            defaultSceneEl.remove();
+            vi.unstubAllGlobals();
+        }
+
+        const direction: GlassRefractionDirection = "vertical";
+        const switchOrientation: GlassSwitchOrientation = "horizontal";
+        const layerOpts: LiquidGlassSwitchLayerOptions = { blur: 6 };
+        const instanceRef: LiquidGlassInstance | null = null;
+        expect(direction).toBe("vertical");
+        expect(switchOrientation).toBe("horizontal");
+        expect(layerOpts.blur).toBe(6);
+        expect(instanceRef).toBeNull();
+        expect(typeof requestDeviceTiltPermission).toBe("function");
     });
 });

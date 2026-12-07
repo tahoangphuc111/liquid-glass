@@ -2,6 +2,19 @@
 
 All notable changes to `@tahoangphuc111/liquid-glass` are documented in this file.
 
+## [0.6.1] - 2026-12-07
+
+### Added
+- Built-in stylesheet auto-injection (`ensureGlassStyles`, `configureGlassStyles`, `removeGlassStyles`, `LIQUID_GLASS_STYLES`, `buildGlassCssStyle`) with CSP nonce and Shadow DOM support, plus inline `css`/`style`/`className` overrides in `glassEffect`.
+- `sceneRef` prop on Vue `LiquidGlassProvider`, `refreshMotion` optional method on `LiquidGlassInstance`, and full type/helper re-export parity (`requestDeviceTiltPermission`, `GlassRefractionDirection`, `GlassSwitchOrientation`, `LiquidGlassSwitchLayerOptions`, `LiquidGlassInstance`) across React, Next.js, and Vue adapters.
+
+### Fixed
+- **WebGL & Rendering**: Fixed `OpticalTransferCache` FBO re-attachment after eviction/invalidation, HiDPI Canvas 2D `box-shadow` scaling, cross-origin/tainted scene capture safety, WebGL interior vibrancy uniform sync, odd-pixel normal seams, high-sharpness blur FBO sizing, CSS Color 4 / gradient / object-position / ancestor backdrop capture, `spring.ts` coordinator re-entrancy & burst jank detection, `coalescence.ts` incremental drift & double-buffer aliasing, and SVG `<filter>` cache reconnection / preload abort handling.
+- **Core, Styles & `glassEffect`**: Fixed `data-lg-preset` override precedence, `injectStyles: false` / nonce / Shadow DOM isolation on `wasm-svg`, WebGL `ResizeObserver` ordering & cleanup, SVG fallback recovery after shrinking, `--lg-radius` preservation, hardware `minQualityTier` floor, declarative `data-lg-*` restoration on `destroy()`, `glassEffect` TypeScript overloads and style override ordering, `forced-colors: active` handling, `lightTilt` SSR angle parity, cross-realm (`iframe`) support, and numeric bounds clamping.
+- **Widgets & Custom Elements**: Fixed empty-anchor `rAF` loops, mid-drag state/keyboard transitions, post-drag click suppression, WAI-ARIA role/attribute compliance, Shadow DOM `form.reset()` in sliders, valueless HTML boolean attributes, `<liquid-glass>` default display styling without clobbering author classes or `[hidden]`, and custom element tag validation.
+- **React, Next.js & Vue 3**: Preserved core runtime DOM classes across dynamic `className`/`:class` updates, emitted `"use client";` on React split chunks with exact source map line shifting, fixed uncontrolled Vue slider value reset, Vue slider `inheritAttrs` & `$attrs` routing, controlled state resync on rejected updates, forwarded ref callback stability, Vue `flush: "post"` watchers & nested reactive mutations, `LiquidGlassProvider` defaults merging, and Next.js route hydration/history guards.
+- **WASM & Tooling**: Reset decoded flags on revoked displacement blob URLs, prevented `wasmReadyCallbacks` leaks on permanent failure, added async reset epoch guards, made `scripts/build-wasm.mjs` deterministic/non-mutating in `--check` mode, aligned Vitest/tsup CSS compaction, and updated playground & API documentation.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

@@ -1,16 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createRef, useRef, useState } from "react";
+import { createRef, useRef, useState, type CSSProperties } from "react";
 import {
     LiquidGlass,
     LiquidGlassProvider,
     LiquidGlassSlider,
     LiquidGlassSwitch,
+    requestDeviceTiltPermission,
     useGlassSlider,
+    useGlassSwitch,
     useLiquidGlass,
+    useLiquidGlassContext,
+    type GlassRefractionDirection,
+    type GlassSwitchOrientation,
+    type LiquidGlassInstance,
+    type LiquidGlassSwitchLayerOptions,
 } from "../src/react/index.js";
 import { GlassWebglRenderer, destroyLiquidGlass } from "../src/index.js";
+import * as coreObserver from "../src/core/observer.js";
+import { registerGlassRuntimeClassSync } from "../src/core/runtimeClasses.js";
 import * as sceneCapture from "../src/core/sceneCapture.js";
+import * as coreSwitch from "../src/core/switch.js";
 
 function setForcedChromium(value: boolean | undefined): void {
     const win = window as unknown as { __LG_FORCE_CHROMIUM__?: boolean };
@@ -340,5 +350,441 @@ describe("React bindings", () => {
         );
         expect(scheduleCapture).toHaveBeenCalledTimes(1);
         expect(qualityGetter?.()).not.toHaveProperty("sharpness");
+    });
+
+    it("resyncs runtime classes on dynamic className changes and keeps lg-slider-native on LiquidGlassSlider", () => {
+        const glassView = render(
+            <LiquidGlass engine="css" className="state-a" data-testid="dynamic-glass">
+                Glass
+            </LiquidGlass>,
+        );
+        const glassEl = screen.getByTestId("dynamic-glass");
+        const unregisterGlassSync = registerGlassRuntimeClassSync(glassEl, () => {
+            glassEl.classList.add("lg-on", "lg-hollow");
+        });
+        glassEl.classList.add("lg-on", "lg-hollow");
+
+        glassView.rerender(
+            <LiquidGlass engine="css" className="state-b" data-testid="dynamic-glass">
+                Glass
+            </LiquidGlass>,
+        );
+        expect(glassEl.classList.contains("state-b")).toBe(true);
+        expect(glassEl.classList.contains("lg-on")).toBe(true);
+        expect(glassEl.classList.contains("lg-hollow")).toBe(true);
+        unregisterGlassSync();
+        glassView.unmount();
+
+        const switchView = render(
+            <LiquidGlassSwitch
+                engine="css"
+                className="tabs-a"
+                data-testid="dynamic-switch"
+                items={[
+                    { value: "one", label: "One" },
+                    { value: "two", label: "Two" },
+                ]}
+            />,
+        );
+        const switchEl = screen.getByTestId("dynamic-switch");
+        const unregisterSwitchSync = registerGlassRuntimeClassSync(switchEl, () => {
+            switchEl.classList.add("lg-on", "is-dragging");
+        });
+        switchEl.classList.add("lg-on", "is-dragging");
+
+        switchView.rerender(
+            <LiquidGlassSwitch
+                engine="css"
+                className="tabs-b"
+                data-testid="dynamic-switch"
+                items={[
+                    { value: "one", label: "One" },
+                    { value: "two", label: "Two" },
+                ]}
+            />,
+        );
+        expect(switchEl.classList.contains("tabs-b")).toBe(true);
+        expect(switchEl.classList.contains("lg-on")).toBe(true);
+        expect(switchEl.classList.contains("is-dragging")).toBe(true);
+        unregisterSwitchSync();
+        switchView.unmount();
+
+        const sliderView = render(
+            <LiquidGlassSlider
+                engine="css"
+                data-testid="styled-slider"
+                className="custom-a"
+                style={{ width: "240px", "--lg-slider-fill-bg": "cyan" } as CSSProperties}
+                min={0}
+                max={100}
+                defaultValue={40}
+            />,
+        );
+        const sliderInput = screen.getByTestId("styled-slider") as HTMLInputElement;
+        const sliderHost = sliderInput.closest(".lg-slider-host") as HTMLElement;
+        expect(sliderInput.classList.contains("lg-slider-native")).toBe(true);
+        expect(sliderInput.classList.contains("custom-a")).toBe(true);
+        expect(sliderHost.style.display).toBe("block");
+        expect(sliderHost.style.width).toBe("240px");
+        expect(sliderHost.style.getPropertyValue("--lg-slider-fill-bg")).toBe("cyan");
+        expect(sliderInput.style.width).toBe("");
+
+        sliderView.rerender(
+            <LiquidGlassSlider
+                engine="css"
+                data-testid="styled-slider"
+                className="custom-b"
+                min={0}
+                max={100}
+                defaultValue={40}
+            />,
+        );
+        expect(sliderInput.classList.contains("lg-slider-native")).toBe(true);
+        expect(sliderInput.classList.contains("custom-b")).toBe(true);
+        expect(sliderHost.style.display).toBe("contents");
+    });
+
+    it("does not detach/re-attach forwarded refs across re-renders and invokes React 19 ref cleanup on unmount", () => {
+        const glassCleanup = vi.fn();
+        const glassRef = vi.fn(() => glassCleanup);
+        const sliderCleanup = vi.fn();
+        const sliderRef = vi.fn(() => sliderCleanup);
+        const switchCleanup = vi.fn();
+        const switchRef = vi.fn(() => switchCleanup);
+
+        function Harness({ tick }: { tick: number }) {
+            return (
+                <div>
+                    <LiquidGlass ref={glassRef} engine="css" blur={tick}>
+                        Card {tick}
+                    </LiquidGlass>
+                    <LiquidGlassSlider ref={sliderRef} engine="css" blur={tick} min={0} max={100} defaultValue={20} />
+                    <LiquidGlassSwitch
+                        ref={switchRef}
+                        engine="css"
+                        blur={tick}
+                        items={[
+                            { value: "a", label: "A" },
+                            { value: "b", label: "B" },
+                        ]}
+                    />
+                </div>
+            );
+        }
+
+        const view = render(<Harness tick={1} />);
+        expect(glassRef).toHaveBeenCalledTimes(1);
+        expect(sliderRef).toHaveBeenCalledTimes(1);
+        expect(switchRef).toHaveBeenCalledTimes(1);
+
+        view.rerender(<Harness tick={2} />);
+        view.rerender(<Harness tick={3} />);
+        expect(glassRef).toHaveBeenCalledTimes(1);
+        expect(sliderRef).toHaveBeenCalledTimes(1);
+        expect(switchRef).toHaveBeenCalledTimes(1);
+        expect(glassCleanup).not.toHaveBeenCalled();
+        expect(sliderCleanup).not.toHaveBeenCalled();
+        expect(switchCleanup).not.toHaveBeenCalled();
+
+        view.unmount();
+        expect(glassCleanup).toHaveBeenCalledTimes(1);
+        expect(sliderCleanup).toHaveBeenCalledTimes(1);
+        expect(switchCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    it("reconciles controlled slider and switch state when parent rejects or clamps updates", async () => {
+        const sliderChanges: number[] = [];
+        const switchChanges: string[] = [];
+
+        function ControlledHarness() {
+            const [clampedValue, setClampedValue] = useState(50);
+            const switchRef = useRef<HTMLElement | null>(null);
+            const switchState = useGlassSwitch(switchRef, {
+                engine: "css",
+                value: "home",
+                onChange: (nextValue) => {
+                    switchChanges.push(nextValue);
+                },
+            });
+
+            return (
+                <div>
+                    <LiquidGlassSlider
+                        data-testid="controlled-slider"
+                        engine="css"
+                        min={0}
+                        max={100}
+                        value={clampedValue}
+                        onChange={(nextValue) => {
+                            sliderChanges.push(nextValue);
+                            setClampedValue(Math.min(nextValue, 50));
+                        }}
+                    />
+                    <nav ref={switchRef} className="lg-switch">
+                        <button type="button" className="lg-switch-item" data-switch-value="home" role="tab">
+                            Home
+                        </button>
+                        <button type="button" className="lg-switch-item" data-switch-value="search" role="tab">
+                            Search
+                        </button>
+                    </nav>
+                    <span data-testid="switch-val">{switchState.value}</span>
+                    <span data-testid="switch-idx">{switchState.activeIndex}</span>
+                </div>
+            );
+        }
+
+        render(<ControlledHarness />);
+        const sliderInput = screen.getByTestId("controlled-slider") as HTMLInputElement;
+        const sliderWrapper = sliderInput.closest(".lg-slider") as HTMLElement;
+
+        await act(async () => {
+            sliderInput.value = "85";
+            sliderInput.dispatchEvent(new Event("input", { bubbles: true }));
+            await Promise.resolve();
+        });
+
+        expect(sliderChanges).toEqual([85]);
+        expect(sliderInput.value).toBe("50");
+        expect(sliderWrapper.style.getPropertyValue("--lg-slider-progress")).toBe("0.5000");
+
+        const homeTab = screen.getByRole("tab", { name: "Home" });
+        const searchTab = screen.getByRole("tab", { name: "Search" });
+        await act(async () => {
+            fireEvent.click(searchTab);
+            await Promise.resolve();
+        });
+
+        expect(switchChanges).toEqual(["search"]);
+        expect(homeTab.classList.contains("active")).toBe(true);
+        expect(searchTab.classList.contains("active")).toBe(false);
+        expect(screen.getByTestId("switch-val").textContent).toBe("home");
+        expect(screen.getByTestId("switch-idx").textContent).toBe("0");
+    });
+
+    it("syncs returned values on refresh(), recreates switch on gliderElement changes, and avoids thrashing on inline options/items", () => {
+        const updateSpyByTestId = new Map<string, ReturnType<typeof vi.spyOn>>();
+        const refreshSpyByTestId = new Map<string, ReturnType<typeof vi.spyOn>>();
+        const realCreateSwitch = coreSwitch.createGlassSwitch;
+        vi.spyOn(coreSwitch, "createGlassSwitch").mockImplementation((el, opts) => {
+            const inst = realCreateSwitch(el, opts);
+            const testId = el.getAttribute("data-testid") ?? "";
+            updateSpyByTestId.set(testId, vi.spyOn(inst, "update"));
+            refreshSpyByTestId.set(testId, vi.spyOn(inst, "refresh"));
+            return inst;
+        });
+
+        const gliderA = document.createElement("span");
+        const gliderB = document.createElement("span");
+
+        function SwitchHarness({
+            tick,
+            glider,
+            trackBlur,
+        }: {
+            tick: number;
+            glider: HTMLElement;
+            trackBlur: number;
+        }) {
+            const inputRef = useRef<HTMLInputElement | null>(null);
+            const sliderHook = useGlassSlider(inputRef, { engine: "css" });
+            const switchRef = useRef<HTMLElement | null>(null);
+            const switchHook = useGlassSwitch(switchRef, {
+                engine: "css",
+                defaultValue: "alpha",
+                gliderElement: glider,
+                trackOptions: { blur: trackBlur, lightTilt: { horizontal: 0.2, vertical: 0.1 } },
+                gliderOptions: { highlight: 0.7 },
+                dragBounds: { minX: -20, maxX: 20 },
+                onDragChange: () => {},
+            });
+
+            return (
+                <div>
+                    <input ref={inputRef} data-testid="refresh-slider" type="range" min={0} max={100} defaultValue={15} />
+                    <button
+                        type="button"
+                        onClick={() => {
+                            if (inputRef.current) inputRef.current.value = "66";
+                            sliderHook.refresh();
+                        }}
+                    >
+                        refresh-slider
+                    </button>
+                    <span data-testid="refresh-slider-val">{sliderHook.value}</span>
+                    <nav ref={switchRef} data-testid="hook-switch" className="lg-switch">
+                        <button type="button" className="lg-switch-item" data-switch-value="alpha" role="tab">
+                            Alpha
+                        </button>
+                        <button type="button" className="lg-switch-item" data-switch-value="beta" role="tab">
+                            Beta
+                        </button>
+                    </nav>
+                    <button type="button" onClick={() => switchHook.refresh()}>
+                        refresh-switch
+                    </button>
+                    <span data-testid="refresh-switch-val">{switchHook.value}</span>
+                    <LiquidGlassSwitch
+                        engine="css"
+                        data-testid="comp-switch"
+                        data-tick={tick}
+                        items={[
+                            { value: "home", label: "Home" },
+                            { value: "docs", label: "Docs" },
+                        ]}
+                    />
+                </div>
+            );
+        }
+
+        const view = render(<SwitchHarness tick={1} glider={gliderA} trackBlur={4} />);
+        expect(gliderA.classList.contains("lg-switch-glider")).toBe(true);
+        const hookUpdateSpy = updateSpyByTestId.get("hook-switch")!;
+        const compRefreshSpy = refreshSpyByTestId.get("comp-switch")!;
+        hookUpdateSpy.mockClear();
+        compRefreshSpy.mockClear();
+
+        view.rerender(<SwitchHarness tick={2} glider={gliderA} trackBlur={4} />);
+        expect(hookUpdateSpy).not.toHaveBeenCalled();
+        expect(compRefreshSpy).not.toHaveBeenCalled();
+
+        view.rerender(<SwitchHarness tick={3} glider={gliderA} trackBlur={10} />);
+        expect(hookUpdateSpy).toHaveBeenCalledTimes(1);
+
+        view.rerender(<SwitchHarness tick={4} glider={gliderB} trackBlur={10} />);
+        expect(gliderB.classList.contains("lg-switch-glider")).toBe(true);
+
+        act(() => screen.getByRole("button", { name: "refresh-slider" }).click());
+        expect(screen.getByTestId("refresh-slider-val").textContent).toBe("66");
+    });
+
+    it("stabilizes dragBounds and checks hasOwnProperty in LiquidGlassProvider, honors provider callback/scene defaults, and gates requestSceneCapture properly", () => {
+        const seenDefaults: Array<unknown> = [];
+        function DefaultsObserver() {
+            const ctx = useLiquidGlassContext();
+            seenDefaults.push(ctx?.defaults);
+            return null;
+        }
+
+        const providerView = render(
+            <LiquidGlassProvider captureScene="never" defaults={{ dragBounds: { minX: -10, maxX: 10 } }}>
+                <DefaultsObserver />
+            </LiquidGlassProvider>,
+        );
+        providerView.rerender(
+            <LiquidGlassProvider captureScene="never" defaults={{ dragBounds: { minX: -10, maxX: 10 } }}>
+                <DefaultsObserver />
+            </LiquidGlassProvider>,
+        );
+        expect(seenDefaults[0]).toBe(seenDefaults[1]);
+
+        providerView.rerender(
+            <LiquidGlassProvider captureScene="never" defaults={{ blur: undefined }}>
+                <DefaultsObserver />
+            </LiquidGlassProvider>,
+        );
+        const afterBlurUndefined = seenDefaults[seenDefaults.length - 1];
+        providerView.rerender(
+            <LiquidGlassProvider captureScene="never" defaults={{ radius: undefined }}>
+                <DefaultsObserver />
+            </LiquidGlassProvider>,
+        );
+        expect(seenDefaults[seenDefaults.length - 1]).not.toBe(afterBlurUndefined);
+        providerView.unmount();
+
+        const defaultEngineSpy = vi.fn();
+        const defaultDragSpy = vi.fn();
+        const defaultSceneEl = document.body.appendChild(document.createElement("div"));
+        vi.spyOn(defaultSceneEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 180));
+        const defaultCanvas = document.createElement("canvas");
+        defaultCanvas.width = 64;
+        defaultCanvas.height = 64;
+        const setSceneCanvasSpy = vi.fn();
+        vi.spyOn(GlassWebglRenderer, "create").mockReturnValue({
+            hasSceneTexture: true,
+            render: vi.fn(),
+            setSceneCanvas: setSceneCanvasSpy,
+            dispose: vi.fn(),
+        } as unknown as GlassWebglRenderer);
+        const acquireSpy = vi.spyOn(sceneCapture, "acquireSharedSceneCapture").mockImplementation((sourceEl) => ({
+            canvas: null,
+            source: sourceEl,
+            subscribe: () => () => {},
+            scheduleCapture: vi.fn(),
+            setActive: vi.fn(),
+            destroy: vi.fn(),
+        }));
+        vi.spyOn(coreObserver, "canUseWebglRefraction").mockReturnValue(true);
+        setForcedChromium(true);
+
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+        try {
+            const explicitSceneView = render(
+                <LiquidGlassProvider
+                    captureScene="auto"
+                    defaults={{
+                        onEngineChange: defaultEngineSpy,
+                        onDragChange: defaultDragSpy,
+                        sceneElement: defaultSceneEl,
+                        sceneCanvas: defaultCanvas,
+                    }}
+                >
+                    <LiquidGlass as="button" pill engine="webgl" draggable="free" data-testid="defaults-glass">
+                        Defaults
+                    </LiquidGlass>
+                </LiquidGlassProvider>,
+            );
+            const dragEl = screen.getByTestId("defaults-glass");
+            vi.spyOn(dragEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 120, 48));
+            while (rafQueue.length > 0) rafQueue.shift()!(16);
+
+            expect(acquireSpy).not.toHaveBeenCalled();
+            expect(setSceneCanvasSpy).toHaveBeenCalledWith(defaultCanvas);
+            expect(defaultEngineSpy).toHaveBeenCalledWith("webgl");
+
+            dragEl.dispatchEvent(new MouseEvent("pointerdown", { clientX: 10, clientY: 10, bubbles: true }));
+            dragEl.dispatchEvent(new MouseEvent("pointermove", { clientX: 30, clientY: 20, bubbles: true }));
+            dragEl.dispatchEvent(new MouseEvent("pointerup", { clientX: 30, clientY: 20, bubbles: true }));
+            expect(defaultDragSpy).toHaveBeenCalled();
+            explicitSceneView.unmount();
+
+            acquireSpy.mockClear();
+            const layerWebglView = render(
+                <LiquidGlassProvider captureScene="auto" className="layer-webgl-provider">
+                    <LiquidGlassSwitch
+                        engine="css"
+                        gliderOptions={{ engine: "webgl" }}
+                        items={[
+                            { value: "a", label: "A" },
+                            { value: "b", label: "B" },
+                        ]}
+                    />
+                </LiquidGlassProvider>,
+            );
+            const providerWrapper = layerWebglView.container.querySelector(".layer-webgl-provider");
+            expect(
+                acquireSpy.mock.calls.some(([sourceEl]) => sourceEl === providerWrapper),
+            ).toBe(true);
+            layerWebglView.unmount();
+        } finally {
+            defaultSceneEl.remove();
+            vi.unstubAllGlobals();
+        }
+
+        const direction: GlassRefractionDirection = "horizontal";
+        const switchOrientation: GlassSwitchOrientation = "vertical";
+        const layerOpts: LiquidGlassSwitchLayerOptions = { blur: 4 };
+        const instanceRef: LiquidGlassInstance | null = null;
+        expect(direction).toBe("horizontal");
+        expect(switchOrientation).toBe("vertical");
+        expect(layerOpts.blur).toBe(4);
+        expect(instanceRef).toBeNull();
+        expect(typeof requestDeviceTiltPermission).toBe("function");
     });
 });

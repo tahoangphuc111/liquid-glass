@@ -19,8 +19,19 @@ export {
 export { useLiquidGlass, type UseVueLiquidGlassResult } from "./useLiquidGlass.js";
 export { useGlassSwitch, type UseVueGlassSwitchResult } from "./useGlassSwitch.js";
 export { useGlassSlider, type UseVueGlassSliderResult } from "./useGlassSlider.js";
+export { requestDeviceTiltPermission } from "../core/controller.js";
+export {
+    LIQUID_GLASS_STYLES,
+    buildGlassCssStyle,
+    configureGlassStyles,
+    ensureGlassStyles,
+    getGlassStylesConfig,
+    removeGlassStyles,
+} from "../core/styles.js";
 export type {
+    EnsureGlassStylesOptions,
     GlassCornerStyle,
+    GlassCssProperties,
     GlassDragBounds,
     GlassDragMode,
     GlassEngine,
@@ -29,9 +40,14 @@ export type {
     GlassLightTiltMode,
     GlassOrientation,
     GlassPreset,
+    GlassRefractionDirection,
+    GlassStyleOptions,
     GlassSurface,
+    GlassSwitchOrientation,
     GlassTheme,
+    LiquidGlassInstance,
     LiquidGlassOptions,
+    LiquidGlassSwitchLayerOptions,
     LiquidGlassSwitchOptions,
     LiquidGlassSwitchInstance,
     LiquidGlassSliderOptions,

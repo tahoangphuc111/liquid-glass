@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,10 +20,16 @@ const distWasmPath = path.join(distWasmDir, "liquid_glass_wasm.wasm");
 const tsWasmPath = path.join(rootDir, "src", "core", "wasm.ts");
 
 const checkOnly = process.argv.includes("--check");
+const optimizeWithWasmOpt = process.argv.includes("--optimize");
 
 function hasCommand(command) {
-    const result = spawnSync("which", [command], { encoding: "utf8" });
-    return result.status === 0;
+    const lookupBin = process.platform === "win32" ? "where" : "which";
+    const lookupResult = spawnSync(lookupBin, [command], { encoding: "utf8" });
+    if (!lookupResult.error) {
+        return lookupResult.status === 0;
+    }
+    const probeResult = spawnSync(command, ["--version"], { encoding: "utf8" });
+    return !probeResult.error && probeResult.status === 0;
 }
 
 function resolveRustToolchain() {
@@ -139,17 +146,45 @@ function main() {
         throw new Error(`Expected compiled binary at ${rawWasmPath}`);
     }
 
-    fs.mkdirSync(distWasmDir, { recursive: true });
-    fs.copyFileSync(rawWasmPath, distWasmPath);
-
-    if (hasCommand("wasm-opt")) {
-        console.log("[build:wasm] Optimizing with wasm-opt -Oz --enable-simd...");
-        execFileSync("wasm-opt", ["-Oz", "--enable-simd", distWasmPath, "-o", distWasmPath], {
-            stdio: "inherit",
-        });
+    if (optimizeWithWasmOpt && !hasCommand("wasm-opt")) {
+        console.error(
+            "[build:wasm] `--optimize` was requested, but `wasm-opt` was not found on PATH.",
+        );
+        process.exit(1);
     }
 
-    const wasmBytes = fs.readFileSync(distWasmPath);
+    let wasmBytes;
+    if (checkOnly) {
+        if (optimizeWithWasmOpt) {
+            const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "liquid-glass-wasm-"));
+            const tempWasmPath = path.join(tempDir, "liquid_glass_wasm.wasm");
+            try {
+                console.log("[build:wasm] Optimizing with wasm-opt -Oz --enable-simd...");
+                execFileSync(
+                    "wasm-opt",
+                    ["-Oz", "--enable-simd", rawWasmPath, "-o", tempWasmPath],
+                    { stdio: "inherit" },
+                );
+                wasmBytes = fs.readFileSync(tempWasmPath);
+            } finally {
+                fs.rmSync(tempDir, { recursive: true, force: true });
+            }
+        } else {
+            wasmBytes = fs.readFileSync(rawWasmPath);
+        }
+    } else {
+        fs.mkdirSync(distWasmDir, { recursive: true });
+        if (optimizeWithWasmOpt) {
+            console.log("[build:wasm] Optimizing with wasm-opt -Oz --enable-simd...");
+            execFileSync("wasm-opt", ["-Oz", "--enable-simd", rawWasmPath, "-o", distWasmPath], {
+                stdio: "inherit",
+            });
+        } else {
+            fs.copyFileSync(rawWasmPath, distWasmPath);
+        }
+        wasmBytes = fs.readFileSync(distWasmPath);
+    }
+
     verifyWasmBinary(wasmBytes);
 
     const base64 = wasmBytes.toString("base64");

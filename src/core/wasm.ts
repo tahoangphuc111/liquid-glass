@@ -38,6 +38,8 @@ let wasmBmpU8View: Uint8Array | null = null;
 let wasmMaxDisplacementOffset = 0x00020;
 let wasmReady = false;
 let wasmInitAttempted = false;
+let wasmInitFailed = false;
+let wasmInitEpoch = 0;
 
 const wasmReadyCallbacks: Array<() => void> = [];
 
@@ -91,6 +93,7 @@ function evictDisplacementCacheIfNeeded(): void {
             displacementByUrl.delete(entry.blobUrl);
             revokeBlobUrlSafely(entry.blobUrl);
             entry.blobUrl = null;
+            entry.decoded = false;
             onBlobUrlEvicted?.();
         }
     }
@@ -110,8 +113,9 @@ export function acquireCachedDisplacementBlobUrl(blob: Blob): {
         const blobUrl = URL.createObjectURL(blob);
         entry.blobUrl = blobUrl;
         entry.blobUrlRefCount = 1;
+        entry.decoded = false;
         displacementByUrl.set(blobUrl, entry);
-        return { blobUrl, createdNew: true, decoded: entry.decoded };
+        return { blobUrl, createdNew: true, decoded: false };
     }
     return { blobUrl: URL.createObjectURL(blob), createdNew: true, decoded: false };
 }
@@ -138,6 +142,7 @@ export function releaseCachedDisplacementBlobUrl(blobUrl: string | null | undefi
         displacementByUrl.delete(blobUrl);
         revokeBlobUrlSafely(blobUrl);
         entry.blobUrl = null;
+        entry.decoded = false;
         return true;
     }
     return false;
@@ -149,19 +154,22 @@ export function clearDisplacementCache(): number {
         if (entry.blobUrl) {
             displacementByUrl.delete(entry.blobUrl);
             revokeBlobUrlSafely(entry.blobUrl);
-            onBlobUrlEvicted?.();
             entry.blobUrl = null;
+            entry.decoded = false;
+            onBlobUrlEvicted?.();
             revokedCount++;
         }
+        entry.decoded = false;
         entry.blobUrlRefCount = 0;
         entry.evicted = true;
     }
     displacementCache.clear();
     for (const [url, entry] of displacementByUrl) {
         revokeBlobUrlSafely(url);
-        onBlobUrlEvicted?.();
         entry.blobUrl = null;
+        entry.decoded = false;
         entry.blobUrlRefCount = 0;
+        onBlobUrlEvicted?.();
         revokedCount++;
     }
     displacementByUrl.clear();
@@ -193,6 +201,9 @@ export function onWasmReady(callback: () => void): () => void {
         callback();
         return () => {};
     }
+    if (wasmInitFailed) {
+        return () => {};
+    }
     wasmReadyCallbacks.push(callback);
     return () => {
         const index = wasmReadyCallbacks.indexOf(callback);
@@ -200,6 +211,11 @@ export function onWasmReady(callback: () => void): () => void {
             wasmReadyCallbacks.splice(index, 1);
         }
     };
+}
+
+function markWasmInitFailed(): void {
+    wasmInitFailed = true;
+    wasmReadyCallbacks.length = 0;
 }
 
 function notifyWasmReady(): void {
@@ -253,12 +269,17 @@ function bindWasmInstance(instance: WebAssembly.Instance): void {
 export function initWasmSimdModule(): void {
     if (wasmReady || wasmInitAttempted) return;
     wasmInitAttempted = true;
+    const initEpoch = wasmInitEpoch;
     try {
         if (typeof WebAssembly !== "object" || typeof WebAssembly.Module !== "function") {
+            markWasmInitFailed();
             return;
         }
         const bytes = decodeBase64ToUint8(WASM_SIMD_BASE64);
-        if (!bytes) return;
+        if (!bytes) {
+            markWasmInitFailed();
+            return;
+        }
 
         const wasmBufferSource = (
             bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
@@ -272,10 +293,12 @@ export function initWasmSimdModule(): void {
             bindWasmInstance(instance);
         } catch {
             if (typeof WebAssembly.instantiate !== "function") {
+                markWasmInitFailed();
                 return;
             }
             WebAssembly.instantiate(wasmBufferSource)
                 .then((result) => {
+                    if (initEpoch !== wasmInitEpoch) return;
                     const instance =
                         "instance" in result
                             ? (result as { instance: WebAssembly.Instance }).instance
@@ -283,10 +306,15 @@ export function initWasmSimdModule(): void {
                     bindWasmInstance(instance);
                 })
                 .catch((error) => {
+                    if (initEpoch !== wasmInitEpoch) return;
+                    markWasmInitFailed();
                     console.warn("[LiquidGlass] WASM async instantiation failed:", error);
                 });
         }
     } catch {
+        if (initEpoch === wasmInitEpoch) {
+            markWasmInitFailed();
+        }
     }
 }
 
@@ -399,11 +427,13 @@ export function revokeBlobUrlSafely(url: string | null | undefined): void {
 }
 
 export function resetWasmModuleForTesting(): void {
+    wasmInitEpoch += 1;
     wasmExports = null;
     wasmF32View = null;
     wasmBmpU8View = null;
     wasmReady = false;
     wasmInitAttempted = false;
+    wasmInitFailed = false;
     wasmReadyCallbacks.length = 0;
     clearDisplacementCache();
 }

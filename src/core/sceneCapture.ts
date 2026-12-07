@@ -12,13 +12,15 @@ import type { SceneCaptureController } from "./types.js";
 
 const MODERN_COLOR_PREFIX_PATTERN = /^(?:oklch|oklab|lch|lab|hwb|color-mix|color)\(/i;
 const CSS_BLUR_FILTER_PATTERN = /blur\(\s*([\d.]+)px\s*\)/i;
-const CSS_DEG_PATTERN = /^(-?[\d.]+)deg$/;
-const CSS_RAD_PATTERN = /^(-?[\d.]+)rad$/;
-const CSS_GRAD_PATTERN = /^(-?[\d.]+)grad$/;
-const CSS_TURN_PATTERN = /^(-?[\d.]+)turn$/;
+const CSS_DEG_PATTERN = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)deg$/;
+const CSS_RAD_PATTERN = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)rad$/;
+const CSS_GRAD_PATTERN = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)grad$/;
+const CSS_TURN_PATTERN = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)turn$/;
 const CSS_COLOR_FUNC_NAME_PATTERN = /^(?:color-mix|rgba?|hsla?|hwb|oklch|oklab|lch|lab|color)$/i;
 const SIMPLE_COLOR_STOP_PATTERN = /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})(.*)$/;
-const STOP_POSITION_TOKENS_PATTERN = /-?[\d.]+(?:%|px|deg|rad|grad|turn)/gi;
+const STOP_POSITION_TOKENS_PATTERN = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|px|deg|rad|grad|turn)/gi;
+const GRADIENT_COLOR_SPACE_SUFFIX_PATTERN = /\s+in\s+.*$/i;
+const GRADIENT_ONLY_COLOR_SPACE_PATTERN = /^\s*in\s+\S+/i;
 const CSS_URL_PATTERN = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)/i;
 const BOX_SHADOW_LENGTH_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px)?$/i;
 const RGB_FALLBACK_PATTERN = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i;
@@ -159,37 +161,56 @@ function extractFunctionInner(source: string, fnName: string): { isRepeating: bo
     };
 }
 
-function parseCssGradientAngle(token: string): { dx: number; dy: number } | null {
+interface ParsedGradientDirection {
+    readonly dx: number;
+    readonly dy: number;
+    readonly cornerSignX: -1 | 0 | 1;
+    readonly cornerSignY: -1 | 0 | 1;
+}
+
+function parseCssGradientAngle(token: string): ParsedGradientDirection | null {
     const normalized = token.trim().toLowerCase();
     const degMatch = CSS_DEG_PATTERN.exec(normalized);
     if (degMatch) {
         const rad = (Number.parseFloat(degMatch[1]!) * Math.PI) / 180;
-        return { dx: Math.sin(rad), dy: -Math.cos(rad) };
+        return { dx: Math.sin(rad), dy: -Math.cos(rad), cornerSignX: 0, cornerSignY: 0 };
     }
     const radMatch = CSS_RAD_PATTERN.exec(normalized);
     if (radMatch) {
         const rad = Number.parseFloat(radMatch[1]!);
-        return { dx: Math.sin(rad), dy: -Math.cos(rad) };
+        return { dx: Math.sin(rad), dy: -Math.cos(rad), cornerSignX: 0, cornerSignY: 0 };
     }
     const gradMatch = CSS_GRAD_PATTERN.exec(normalized);
     if (gradMatch) {
         const rad = (Number.parseFloat(gradMatch[1]!) * Math.PI) / 200;
-        return { dx: Math.sin(rad), dy: -Math.cos(rad) };
+        return { dx: Math.sin(rad), dy: -Math.cos(rad), cornerSignX: 0, cornerSignY: 0 };
     }
     const turnMatch = CSS_TURN_PATTERN.exec(normalized);
     if (turnMatch) {
         const rad = Number.parseFloat(turnMatch[1]!) * Math.PI * 2;
-        return { dx: Math.sin(rad), dy: -Math.cos(rad) };
+        return { dx: Math.sin(rad), dy: -Math.cos(rad), cornerSignX: 0, cornerSignY: 0 };
     }
     if (!normalized.startsWith("to ")) return null;
-    let dx = 0;
-    let dy = 0;
-    if (normalized.includes("left")) dx = -1;
-    else if (normalized.includes("right")) dx = 1;
-    if (normalized.includes("top")) dy = -1;
-    else if (normalized.includes("bottom")) dy = 1;
-    const mag = Math.hypot(dx, dy);
-    return mag > 0 ? { dx: dx / mag, dy: dy / mag } : null;
+    const keywords = normalized.slice(3).trim().split(/\s+/);
+    if (keywords.length === 0 || keywords.length > 2) return null;
+    let signX: -1 | 0 | 1 = 0;
+    let signY: -1 | 0 | 1 = 0;
+    for (let index = 0; index < keywords.length; index++) {
+        const keyword = keywords[index]!;
+        if (keyword === "left" && signX === 0) signX = -1;
+        else if (keyword === "right" && signX === 0) signX = 1;
+        else if (keyword === "top" && signY === 0) signY = -1;
+        else if (keyword === "bottom" && signY === 0) signY = 1;
+        else return null;
+    }
+    const mag = Math.hypot(signX, signY);
+    if (mag === 0) return null;
+    return {
+        dx: signX / mag,
+        dy: signY / mag,
+        cornerSignX: signX !== 0 && signY !== 0 ? signX : 0,
+        cornerSignY: signX !== 0 && signY !== 0 ? signY : 0,
+    };
 }
 
 function parseCssAngleRadians(token: string): number | null {
@@ -510,8 +531,27 @@ interface CompiledLinearGradient {
     readonly isRepeating: boolean;
     readonly dx: number;
     readonly dy: number;
+    readonly cornerSignX: -1 | 0 | 1;
+    readonly cornerSignY: -1 | 0 | 1;
     readonly tokens: readonly ParsedStopToken[];
     readonly preResolvedFractions: readonly number[] | null;
+}
+
+function resolveLinearGradientDirection(
+    compiled: CompiledLinearGradient,
+    width: number,
+    height: number,
+): { dx: number; dy: number } {
+    if (compiled.cornerSignX !== 0 && compiled.cornerSignY !== 0) {
+        const diag = Math.hypot(width, height);
+        if (diag > 0) {
+            return {
+                dx: (compiled.cornerSignX * height) / diag,
+                dy: (compiled.cornerSignY * width) / diag,
+            };
+        }
+    }
+    return { dx: compiled.dx, dy: compiled.dy };
 }
 
 type CompiledGradientAxisPos =
@@ -545,7 +585,7 @@ function resolveCompiledGradientAxisCenter(
     if (!compiledPos) return origin + size * 0.5;
     if (compiledPos.kind === "frac") return origin + size * compiledPos.value;
     if (compiledPos.kind === "px") return origin + compiledPos.value;
-    return origin + size * parseObjectPositionFraction(compiledPos.token, size, 0);
+    return origin + resolveObjectPositionOffsetPx(compiledPos.token, size, 0);
 }
 
 interface CompiledRadialGradient {
@@ -646,16 +686,23 @@ function getCompiledLinearGradient(backgroundImage: string): CompiledLinearGradi
     if (parsed) {
         const args = splitTopLevelArgs(parsed.inner);
         if (args.length >= 2) {
-            const angleVec = parseCssGradientAngle(args[0]!);
+            const firstArg = args[0]!;
+            const isColorSpaceOnly = GRADIENT_ONLY_COLOR_SPACE_PATTERN.test(firstArg);
+            const strippedFirstArg = firstArg.replace(GRADIENT_COLOR_SPACE_SUFFIX_PATTERN, "").trim();
+            const angleVec = isColorSpaceOnly ? null : parseCssGradientAngle(strippedFirstArg);
             const dx = angleVec ? angleVec.dx : 0;
             const dy = angleVec ? angleVec.dy : 1;
-            const stopArgs = angleVec ? args.slice(1) : args;
+            const cornerSignX = angleVec ? angleVec.cornerSignX : 0;
+            const cornerSignY = angleVec ? angleVec.cornerSignY : 0;
+            const stopArgs = isColorSpaceOnly || angleVec ? args.slice(1) : args;
             const tokens = getCachedStopTokens(`l:${stopArgs.join("|")}`, stopArgs, false);
             if (tokens.length >= 2) {
                 compiled = {
                     isRepeating: parsed.isRepeating,
                     dx,
                     dy,
+                    cornerSignX,
+                    cornerSignY,
                     tokens,
                     preResolvedFractions: preResolveUnitFractions(tokens, parsed.isRepeating),
                 };
@@ -674,15 +721,19 @@ function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradi
     if (parsed) {
         const args = splitTopLevelArgs(parsed.inner);
         if (args.length >= 2) {
-            const firstIsShape = /\b(circle|ellipse|at|closest|farthest)\b/i.test(args[0]!);
+            const firstArg = args[0]!;
+            const isColorSpaceOnly = GRADIENT_ONLY_COLOR_SPACE_PATTERN.test(firstArg);
+            const strippedFirstArg = firstArg.replace(GRADIENT_COLOR_SPACE_SUFFIX_PATTERN, "").trim();
+            const firstIsShape =
+                isColorSpaceOnly || /\b(circle|ellipse|at|closest|farthest)\b/i.test(strippedFirstArg);
             const stopArgs = firstIsShape ? args.slice(1) : args;
             let atXToken: string | null = null;
             let atYToken: string | null = null;
             let sizeKeyword: CompiledRadialGradient["sizeKeyword"] = "farthest-corner";
-            if (firstIsShape) {
-                const shapeSpec = args[0]!;
+            if (firstIsShape && !isColorSpaceOnly) {
+                const shapeSpec = strippedFirstArg;
                 const atMatch = shapeSpec.match(
-                    /\bat\s+(-?[\d.]+%|-?[\d.]+px|left|right|center)(?:\s+(-?[\d.]+%|-?[\d.]+px|top|bottom|center))?/i,
+                    /\bat\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|px)|left|right|center)(?:\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|px)|top|bottom|center))?/i,
                 );
                 if (atMatch) {
                     atXToken = atMatch[1]!;
@@ -725,18 +776,24 @@ function getCompiledConicGradient(backgroundImage: string): CompiledConicGradien
             let atYToken: string | null = null;
             let stopArgs = args;
             const firstArg = args[0]!;
-            if (/^\s*(from\b|at\b)/i.test(firstArg)) {
-                const fromMatch = firstArg.match(/\bfrom\s+(-?[\d.]+(?:deg|rad|grad|turn))/i);
-                if (fromMatch) {
-                    const parsedAngle = parseCssAngleRadians(fromMatch[1]!);
-                    if (parsedAngle !== null) startAngleRad = parsedAngle - Math.PI * 0.5;
-                }
-                const atMatch = firstArg.match(
-                    /\bat\s+(-?[\d.]+%|-?[\d.]+px|left|right|center)(?:\s+(-?[\d.]+%|-?[\d.]+px|top|bottom|center))?/i,
-                );
-                if (atMatch) {
-                    atXToken = atMatch[1]!;
-                    atYToken = atMatch[2] ?? "center";
+            const isColorSpaceOnly = GRADIENT_ONLY_COLOR_SPACE_PATTERN.test(firstArg);
+            const strippedFirstArg = firstArg.replace(GRADIENT_COLOR_SPACE_SUFFIX_PATTERN, "").trim();
+            if (isColorSpaceOnly || /^\s*(from\b|at\b)/i.test(strippedFirstArg)) {
+                if (!isColorSpaceOnly) {
+                    const fromMatch = strippedFirstArg.match(
+                        /\bfrom\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:deg|rad|grad|turn))/i,
+                    );
+                    if (fromMatch) {
+                        const parsedAngle = parseCssAngleRadians(fromMatch[1]!);
+                        if (parsedAngle !== null) startAngleRad = parsedAngle - Math.PI * 0.5;
+                    }
+                    const atMatch = strippedFirstArg.match(
+                        /\bat\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|px)|left|right|center)(?:\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:%|px)|top|bottom|center))?/i,
+                    );
+                    if (atMatch) {
+                        atXToken = atMatch[1]!;
+                        atYToken = atMatch[2] ?? "center";
+                    }
                 }
                 stopArgs = args.slice(1);
             }
@@ -769,14 +826,15 @@ function drawLinearGradientBox(
     const compiled = getCompiledLinearGradient(backgroundImage);
     if (!compiled) return false;
 
-    const lineLen = Math.max(1, Math.abs(width * compiled.dx) + Math.abs(height * compiled.dy));
+    const { dx, dy } = resolveLinearGradientDirection(compiled, width, height);
+    const lineLen = Math.max(1, Math.abs(width * dx) + Math.abs(height * dy));
     const halfLen = lineLen * 0.5;
     const cx = x + width * 0.5;
     const cy = y + height * 0.5;
-    const x0 = cx - compiled.dx * halfLen;
-    const y0 = cy - compiled.dy * halfLen;
-    const x1 = cx + compiled.dx * halfLen;
-    const y1 = cy + compiled.dy * halfLen;
+    const x0 = cx - dx * halfLen;
+    const y0 = cy - dy * halfLen;
+    const x1 = cx + dx * halfLen;
+    const y1 = cy + dy * halfLen;
 
     const gradient = ctx.createLinearGradient(x0, y0, x1, y1);
     if (
@@ -912,31 +970,111 @@ function pickCssLayerValue(raw: string | undefined, layerIndex: number, fallback
     return parts[layerIndex % parts.length] || fallback;
 }
 
-function drawBackgroundUrlLayer(
-    ctx: CanvasRenderingContext2D,
-    layer: string,
-    style: CSSStyleDeclaration | null,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    radius: CornerRadii,
-    onAsyncAssetReady?: () => void,
-    layerIndex = 0,
-): boolean {
-    if (typeof Image === "undefined" || typeof ctx.drawImage !== "function") return false;
-    const imageUrl = extractCssUrl(layer);
-    if (!imageUrl) return false;
-    const baseUrl = (ctx.canvas?.ownerDocument ?? document).baseURI;
-    const cacheKey = `${baseUrl}\n${imageUrl}`;
+function getDocumentOrigin(doc: Document | null): string | null {
+    const windowOrigin = doc?.defaultView?.location?.origin;
+    if (windowOrigin && windowOrigin !== "null") return windowOrigin;
+    const baseUri = doc?.baseURI;
+    if (baseUri && typeof URL === "function") {
+        try {
+            const parsedBase = new URL(baseUri);
+            if (parsedBase.origin && parsedBase.origin !== "null") {
+                return parsedBase.origin;
+            }
+        } catch {
+        }
+    }
+    return null;
+}
 
+function isCrossOriginMediaUrl(rawUrl: string, doc: Document | null): boolean {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith("data:") || lower.startsWith("blob:")) {
+        return false;
+    }
+    if (typeof URL !== "function") return false;
+    const baseUri = doc?.baseURI || doc?.defaultView?.location?.href;
+    let parsed: URL;
+    try {
+        parsed = baseUri ? new URL(trimmed, baseUri) : new URL(trimmed);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return false;
+    }
+    const documentOrigin = getDocumentOrigin(doc);
+    if (!documentOrigin) return true;
+    return parsed.origin !== documentOrigin;
+}
+
+function hasCorsAttribute(media: HTMLImageElement | HTMLVideoElement): boolean {
+    if (media.crossOrigin) return true;
+    return typeof media.hasAttribute === "function" && media.hasAttribute("crossorigin");
+}
+
+let taintProbeCanvas: HTMLCanvasElement | null = null;
+let taintProbeCtx: CanvasRenderingContext2D | null = null;
+
+function isCanvasOriginClean(
+    sourceCanvas: HTMLCanvasElement,
+    targetCtx: CanvasRenderingContext2D,
+    doc: Document | null,
+): boolean {
+    if (typeof targetCtx.getImageData !== "function") return true;
+    const targetDoc = sourceCanvas.ownerDocument ?? doc ?? (typeof document !== "undefined" ? document : null);
+    if (!targetDoc) return true;
+    let probeCanvas = taintProbeCanvas;
+    let probeCtx = taintProbeCtx;
+    if (!probeCanvas || !probeCtx || probeCanvas.ownerDocument !== targetDoc) {
+        probeCanvas = targetDoc.createElement("canvas");
+        probeCanvas.width = 1;
+        probeCanvas.height = 1;
+        probeCtx = probeCanvas.getContext?.("2d", { willReadFrequently: true }) ?? null;
+        if (probeCtx && probeCtx !== targetCtx && typeof probeCtx.getImageData === "function") {
+            taintProbeCanvas = probeCanvas;
+            taintProbeCtx = probeCtx;
+        }
+    }
+    if (
+        !probeCtx ||
+        probeCtx === targetCtx ||
+        typeof probeCtx.drawImage !== "function" ||
+        typeof probeCtx.getImageData !== "function"
+    ) {
+        return true;
+    }
+    try {
+        probeCtx.clearRect?.(0, 0, 1, 1);
+        probeCtx.drawImage(sourceCanvas, 0, 0, 1, 1, 0, 0, 1, 1);
+        probeCtx.getImageData(0, 0, 1, 1);
+        return true;
+    } catch {
+        if (taintProbeCanvas === probeCanvas) {
+            taintProbeCanvas.width = 0;
+            taintProbeCanvas.height = 0;
+            taintProbeCanvas = null;
+            taintProbeCtx = null;
+        }
+        return false;
+    }
+}
+
+function resolveCorsSafeImage(
+    imageUrl: string,
+    baseUrl: string,
+    onAsyncAssetReady?: () => void,
+): HTMLImageElement | null {
+    if (typeof Image === "undefined" || typeof URL !== "function") return null;
+    const cacheKey = `${baseUrl}\n${imageUrl}`;
     let entry = backgroundUrlCache.get(cacheKey);
     if (!entry) {
         let url: URL;
         try {
             url = new URL(imageUrl, baseUrl);
         } catch {
-            return false;
+            return null;
         }
         const createdEntry: BackgroundUrlCacheEntry = {
             image: null,
@@ -985,10 +1123,29 @@ function drawBackgroundUrlLayer(
     }
 
     if (entry.status !== "ready" || !entry.image) {
-        return false;
+        return null;
     }
+    return entry.image;
+}
 
-    const img = entry.image;
+function drawBackgroundUrlLayer(
+    ctx: CanvasRenderingContext2D,
+    layer: string,
+    style: CSSStyleDeclaration | null,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: CornerRadii,
+    onAsyncAssetReady?: () => void,
+    layerIndex = 0,
+): boolean {
+    if (typeof Image === "undefined" || typeof ctx.drawImage !== "function") return false;
+    const imageUrl = extractCssUrl(layer);
+    if (!imageUrl) return false;
+    const baseUrl = (ctx.canvas?.ownerDocument ?? document).baseURI;
+    const img = resolveCorsSafeImage(imageUrl, baseUrl, onAsyncAssetReady);
+    if (!img) return false;
     const natW = img.naturalWidth;
     const natH = img.naturalHeight;
     if (natW <= 0 || natH <= 0 || width <= 0 || height <= 0) return false;
@@ -1038,10 +1195,8 @@ function drawBackgroundUrlLayer(
         }
     }
 
-    const posFracX = parseObjectPositionFraction(bgPosParts[0] ?? "50%", width, drawW);
-    const posFracY = parseObjectPositionFraction(bgPosParts[1] ?? bgPosParts[0] ?? "50%", height, drawH);
-    const drawX = x + (width - drawW) * posFracX;
-    const drawY = y + (height - drawH) * posFracY;
+    const drawX = x + resolveObjectPositionOffsetPx(bgPosParts[0] ?? "50%", width, drawW);
+    const drawY = y + resolveObjectPositionOffsetPx(bgPosParts[1] ?? bgPosParts[0] ?? "50%", height, drawH);
 
     if (typeof ctx.save === "function" && typeof ctx.restore === "function" && typeof ctx.clip === "function") {
         ctx.save();
@@ -1109,31 +1264,36 @@ function getTextBounds(rects: DOMRectList): TextBounds | undefined {
     return { left, top, width: right - left, height: bottom - top };
 }
 
+function isTextBackgroundClip(style: CSSStyleDeclaration): boolean {
+    return (
+        style.backgroundClip === "text" ||
+        (style as CSSStyleDeclaration & { webkitBackgroundClip?: string }).webkitBackgroundClip === "text"
+    );
+}
+
 function resolveTextFill(
     ctx: CanvasRenderingContext2D,
     style: CSSStyleDeclaration,
     rect: TextBounds,
     sourceRect: DOMRect,
 ): string | CanvasGradient {
-    const clip =
-        style.backgroundClip ||
-        (style as CSSStyleDeclaration & { webkitBackgroundClip?: string }).webkitBackgroundClip;
-    if (clip === "text" && style.backgroundImage.includes("linear-gradient(")) {
+    if (isTextBackgroundClip(style) && style.backgroundImage.includes("linear-gradient(")) {
         const compiled = getCompiledLinearGradient(style.backgroundImage);
         if (compiled) {
             const left = rect.left - sourceRect.left;
             const top = rect.top - sourceRect.top;
             const width = rect.width;
             const height = rect.height;
-            const lineLen = Math.max(1, Math.abs(width * compiled.dx) + Math.abs(height * compiled.dy));
+            const { dx, dy } = resolveLinearGradientDirection(compiled, width, height);
+            const lineLen = Math.max(1, Math.abs(width * dx) + Math.abs(height * dy));
             const halfLen = lineLen * 0.5;
             const cx = left + width * 0.5;
             const cy = top + height * 0.5;
             const gradient = ctx.createLinearGradient(
-                cx - compiled.dx * halfLen,
-                cy - compiled.dy * halfLen,
-                cx + compiled.dx * halfLen,
-                cy + compiled.dy * halfLen,
+                cx - dx * halfLen,
+                cy - dy * halfLen,
+                cx + dx * halfLen,
+                cy + dy * halfLen,
             );
             if (
                 applyCompiledGradientStops(
@@ -1295,8 +1455,11 @@ function drawBoxShadows(
     heightPx: number,
     radiusPx: CornerRadii,
     insetPass: boolean,
+    scaleX = 1,
+    scaleY = 1,
 ): void {
     if (typeof ctx.save !== "function" || typeof ctx.restore !== "function") return;
+    const blurScale = Math.sqrt(scaleX * scaleY);
     for (let index = shadows.length - 1; index >= 0; index--) {
         const shadow = shadows[index];
         if (shadow.inset !== insetPass) continue;
@@ -1320,9 +1483,9 @@ function drawBoxShadows(
             const spreadRadius = offsetCornerRadii(radiusPx, shadow.spread);
             const farOffset = Math.max(widthPx, heightPx, 4096) + 1024;
             ctx.shadowColor = shadow.color;
-            ctx.shadowBlur = shadow.blur;
-            ctx.shadowOffsetX = shadow.offsetX - farOffset;
-            ctx.shadowOffsetY = shadow.offsetY;
+            ctx.shadowBlur = shadow.blur * blurScale;
+            ctx.shadowOffsetX = (shadow.offsetX - farOffset) * scaleX;
+            ctx.shadowOffsetY = shadow.offsetY * scaleY;
             ctx.fillStyle = shadow.color;
             fillRoundedOrRect(
                 ctx,
@@ -1368,9 +1531,9 @@ function drawBoxShadows(
                 }
             }
             ctx.shadowColor = shadow.color;
-            ctx.shadowBlur = shadow.blur;
-            ctx.shadowOffsetX = shadow.offsetX;
-            ctx.shadowOffsetY = shadow.offsetY;
+            ctx.shadowBlur = shadow.blur * blurScale;
+            ctx.shadowOffsetX = shadow.offsetX * scaleX;
+            ctx.shadowOffsetY = shadow.offsetY * scaleY;
             ctx.fillStyle = shadow.color;
             ctx.fill("evenodd");
         }
@@ -1502,20 +1665,21 @@ function drawElementBorder(
     drawSide(leftW, leftStyle, leftColor, leftPx + leftW * 0.5, topPx, leftPx + leftW * 0.5, topPx + heightPx);
 }
 
-function parseObjectPositionFraction(token: string, axisSize: number, contentSize: number): number {
+function resolveObjectPositionOffsetPx(token: string, axisSize: number, contentSize: number): number {
     const trimmed = token.trim().toLowerCase();
+    const freeSpace = axisSize - contentSize;
     if (trimmed === "left" || trimmed === "top") return 0;
-    if (trimmed === "right" || trimmed === "bottom") return 1;
-    if (trimmed === "center" || !trimmed) return 0.5;
+    if (trimmed === "right" || trimmed === "bottom") return freeSpace;
+    if (trimmed === "center" || !trimmed) return freeSpace * 0.5;
     if (trimmed.endsWith("%")) {
         const pct = Number.parseFloat(trimmed);
-        return Number.isFinite(pct) ? pct / 100 : 0.5;
+        return Number.isFinite(pct) ? freeSpace * (pct / 100) : freeSpace * 0.5;
     }
-    if (trimmed.endsWith("px") && axisSize !== contentSize) {
+    if (trimmed.endsWith("px") || trimmed === "0") {
         const px = Number.parseFloat(trimmed);
-        return Number.isFinite(px) ? px / (axisSize - contentSize) : 0.5;
+        return Number.isFinite(px) ? px : freeSpace * 0.5;
     }
-    return 0.5;
+    return freeSpace * 0.5;
 }
 
 function drawMediaElementFitted(
@@ -1563,10 +1727,8 @@ function drawMediaElementFitted(
         }
     }
 
-    const fracX = parseObjectPositionFraction(posParts[0] ?? "50%", drawW, renderedW);
-    const fracY = parseObjectPositionFraction(posParts[1] ?? posParts[0] ?? "50%", drawH, renderedH);
-    const offsetLeft = (drawW - renderedW) * fracX;
-    const offsetTop = (drawH - renderedH) * fracY;
+    const offsetLeft = resolveObjectPositionOffsetPx(posParts[0] ?? "50%", drawW, renderedW);
+    const offsetTop = resolveObjectPositionOffsetPx(posParts[1] ?? posParts[0] ?? "50%", drawH, renderedH);
 
     if (typeof ctx.beginPath === "function" && typeof ctx.rect === "function" && typeof ctx.clip === "function") {
         ctx.beginPath();
@@ -1626,7 +1788,10 @@ function drawInlineSvgElement(
         existing.themeEpoch === themeEpoch
     ) {
         if (existing.status === "ready" && existing.image) {
-            ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            try {
+                ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            } catch {
+            }
         } else if (existing.status === "loading" && onAsyncReady) {
             existing.listeners.add(onAsyncReady);
         }
@@ -1638,7 +1803,10 @@ function drawInlineSvgElement(
     if (existing && rawKey !== null && existing.rawKey === rawKey && (!useObservedSvgDirty || existing.themeEpoch === themeEpoch)) {
         dirtySvgs.delete(svgEl);
         if (existing.status === "ready" && existing.image) {
-            ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            try {
+                ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            } catch {
+            }
         } else if (existing.status === "loading" && onAsyncReady) {
             existing.listeners.add(onAsyncReady);
         }
@@ -1671,7 +1839,10 @@ function drawInlineSvgElement(
         existing.color = colorStr;
         existing.themeEpoch = themeEpoch;
         if (existing.status === "ready" && existing.image) {
-            ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            try {
+                ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
+            } catch {
+            }
         } else if (existing.status === "loading" && onAsyncReady) {
             existing.listeners.add(onAsyncReady);
         }
@@ -1679,7 +1850,7 @@ function drawInlineSvgElement(
     }
 
     const pooledDecoded = decodedSvgImageCache.get(hash);
-    if (pooledDecoded && pooledDecoded.complete && pooledDecoded.naturalWidth > 0) {
+    if (pooledDecoded && pooledDecoded.complete && pooledDecoded.naturalWidth > 0 && pooledDecoded.naturalHeight > 0) {
         svgRasterCache.set(svgEl, {
             hash,
             rawKey,
@@ -1691,7 +1862,10 @@ function drawInlineSvgElement(
             status: "ready",
             listeners: new Set(),
         });
-        ctx.drawImage(pooledDecoded, leftPx, topPx, widthPx, heightPx);
+        try {
+            ctx.drawImage(pooledDecoded, leftPx, topPx, widthPx, heightPx);
+        } catch {
+        }
         return;
     }
 
@@ -1728,7 +1902,7 @@ function drawInlineSvgElement(
         }
         const pendingListeners = Array.from(entry.listeners);
         entry.listeners.clear();
-        if (success) {
+        if (success && img.naturalWidth > 0 && img.naturalHeight > 0) {
             entry.image = img;
             entry.status = "ready";
             decodedSvgImageCache.set(hash, img);
@@ -1952,7 +2126,12 @@ export function captureDomToCanvas(
     ctx.imageSmoothingQuality = "high";
 
     const rootStyle = window.getComputedStyle(source);
-    const backdropLayers: Array<{ bgColor: string; bgImage: string; style: CSSStyleDeclaration }> = [];
+    const backdropLayers: Array<{
+        element: HTMLElement;
+        bgColor: string;
+        bgImage: string;
+        style: CSSStyleDeclaration;
+    }> = [];
     let cursor: HTMLElement | null = source;
     let foundOpaque = false;
     while (cursor) {
@@ -1965,6 +2144,7 @@ export function captureDomToCanvas(
         const hasBgImage = Boolean(bgImage && bgImage !== "none");
         if (hasBgColor || hasBgImage) {
             backdropLayers.push({
+                element: cursor,
                 bgColor: hasBgColor ? bgColor : "",
                 bgImage: hasBgImage ? bgImage : "",
                 style,
@@ -1987,19 +2167,32 @@ export function captureDomToCanvas(
         ctx.fillRect(0, 0, sourceRect.width, sourceRect.height);
     }
     for (let index = backdropLayers.length - 1; index >= 0; index--) {
-        const layer = backdropLayers[index];
+        const layer = backdropLayers[index]!;
         if (layer.bgColor) {
             ctx.fillStyle = toCanvasCssColor(layer.bgColor);
             ctx.fillRect(0, 0, sourceRect.width, sourceRect.height);
         }
         if (layer.bgImage) {
+            let bgX = 0;
+            let bgY = 0;
+            let bgW = sourceRect.width;
+            let bgH = sourceRect.height;
+            if (layer.element !== source) {
+                const ancestorRect = layer.element.getBoundingClientRect();
+                if (ancestorRect.width > 0 && ancestorRect.height > 0) {
+                    bgX = ancestorRect.left - sourceRect.left;
+                    bgY = ancestorRect.top - sourceRect.top;
+                    bgW = ancestorRect.width;
+                    bgH = ancestorRect.height;
+                }
+            }
             drawBackgroundImageLayers(
                 ctx,
                 layer.bgImage,
-                0,
-                0,
-                sourceRect.width,
-                sourceRect.height,
+                bgX,
+                bgY,
+                bgW,
+                bgH,
                 0,
                 layer.style,
                 onAsyncAssetReady,
@@ -2010,7 +2203,8 @@ export function captureDomToCanvas(
     if (
         backdropOverride?.canvas &&
         backdropOverride.canvas.width > 0 &&
-        backdropOverride.canvas.height > 0
+        backdropOverride.canvas.height > 0 &&
+        isCanvasOriginClean(backdropOverride.canvas, ctx, source.ownerDocument)
     ) {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         const overrideCanvas = backdropOverride.canvas;
@@ -2033,11 +2227,17 @@ export function captureDomToCanvas(
                     const dstY = ((overlapTop - sourceRect.top) / sourceRect.height) * texHeight;
                     const dstW = ((overlapRight - overlapLeft) / sourceRect.width) * texWidth;
                     const dstH = ((overlapBottom - overlapTop) / sourceRect.height) * texHeight;
-                    ctx.drawImage(overrideCanvas, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+                    try {
+                        ctx.drawImage(overrideCanvas, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+                    } catch {
+                    }
                 }
             }
         } else if (!overrideElement) {
-            ctx.drawImage(overrideCanvas, 0, 0, texWidth, texHeight);
+            try {
+                ctx.drawImage(overrideCanvas, 0, 0, texWidth, texHeight);
+            } catch {
+            }
         }
         ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
     }
@@ -2139,10 +2339,7 @@ export function captureDomToCanvas(
             let hasSolidBg = hasSolidColor;
             let hasGradientBg = hasGradientCandidate;
             if (hasSolidColor || hasGradientCandidate) {
-                const clip =
-                    style.backgroundClip ||
-                    (style as CSSStyleDeclaration & { webkitBackgroundClip?: string }).webkitBackgroundClip;
-                if (clip === "text") {
+                if (isTextBackgroundClip(style)) {
                     hasSolidBg = false;
                     hasGradientBg = false;
                 }
@@ -2248,7 +2445,7 @@ export function captureDomToCanvas(
                             ctx.filter = `blur(${blurPx}px)`;
                         }
                         if (hasOuterShadow) {
-                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, false);
+                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, false, scaleX, scaleY);
                         }
                         if (hasSolidBg) {
                             ctx.fillStyle = toCanvasCssColor(bgColor);
@@ -2268,7 +2465,7 @@ export function captureDomToCanvas(
                             );
                         }
                         if (hasInsetShadow) {
-                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, true);
+                            drawBoxShadows(ctx, parsedShadows, left, top, bgRect.width, bgRect.height, cornerRadii, true, scaleX, scaleY);
                         }
                         if (hasBorder) {
                             drawElementBorder(ctx, style, left, top, bgRect.width, bgRect.height, cornerRadii, borderMetrics);
@@ -2345,75 +2542,97 @@ export function captureDomToCanvas(
         }
 
         if (readyMedia) {
-            const natW = readyImg ? readyImg.naturalWidth : readyVideo!.videoWidth;
-            const natH = readyImg ? readyImg.naturalHeight : readyVideo!.videoHeight;
-            const mediaRect = elementRect ??= element.getBoundingClientRect();
-            const mediaLeft = mediaRect.left - sourceRect.left;
-            const mediaTop = mediaRect.top - sourceRect.top;
-            if (
-                intersectsClipBounds(
-                    mediaLeft,
-                    mediaTop,
-                    mediaRect.width,
-                    mediaRect.height,
-                    clipMinX,
-                    clipMinY,
-                    clipMaxX,
-                    clipMaxY,
-                )
-            ) {
-                const baseW = (element as HTMLElement).offsetWidth || mediaRect.width;
-                const baseH = (element as HTMLElement).offsetHeight || mediaRect.height;
-                const cx = mediaLeft + mediaRect.width * 0.5;
-                const cy = mediaTop + mediaRect.height * 0.5;
-                const mediaCornerRadii = parseElementCornerRadii(style, baseW, baseH);
-                const hasMediaCornerRadius =
-                    typeof mediaCornerRadii === "number"
-                        ? mediaCornerRadii > 0.5
-                        : Math.max(
-                              mediaCornerRadii[0],
-                              mediaCornerRadii[1],
-                              mediaCornerRadii[2],
-                              mediaCornerRadii[3],
-                          ) > 0.5;
-                ctx.save();
-                ctx.globalAlpha = opacity;
-                ctx.translate(cx, cy);
-                const transformStr = style.transform;
-                if (transformStr && transformStr !== "none") {
-                    if (transformStr.startsWith("matrix(") && transformStr.endsWith(")")) {
-                        const comma1 = transformStr.indexOf(",", 7);
-                        const comma2 = comma1 >= 0 ? transformStr.indexOf(",", comma1 + 1) : -1;
-                        const comma3 = comma2 >= 0 ? transformStr.indexOf(",", comma2 + 1) : -1;
-                        const comma4 = comma3 >= 0 ? transformStr.indexOf(",", comma3 + 1) : -1;
-                        if (comma4 >= 0) {
-                            const ma = Number.parseFloat(transformStr.slice(7, comma1));
-                            const mb = Number.parseFloat(transformStr.slice(comma1 + 1, comma2));
-                            const mc = Number.parseFloat(transformStr.slice(comma2 + 1, comma3));
-                            const md = Number.parseFloat(transformStr.slice(comma3 + 1, comma4));
-                            if (Number.isFinite(ma) && Number.isFinite(mb) && Number.isFinite(mc) && Number.isFinite(md)) {
-                                ctx.transform(ma, mb, mc, md, 0, 0);
+            let drawMediaTarget: HTMLImageElement | HTMLVideoElement | null = readyMedia;
+            if (readyImg) {
+                const mediaUrl = readyImg.currentSrc || readyImg.src || "";
+                if (!hasCorsAttribute(readyImg) && isCrossOriginMediaUrl(mediaUrl, source.ownerDocument)) {
+                    const baseUrl = (canvas.ownerDocument ?? source.ownerDocument ?? document).baseURI;
+                    drawMediaTarget = resolveCorsSafeImage(mediaUrl, baseUrl, onAsyncAssetReady);
+                }
+            } else if (readyVideo) {
+                const mediaUrl = readyVideo.currentSrc || readyVideo.src || "";
+                if (!hasCorsAttribute(readyVideo) && isCrossOriginMediaUrl(mediaUrl, source.ownerDocument)) {
+                    drawMediaTarget = null;
+                }
+            }
+            if (drawMediaTarget) {
+                const natW = readyImg ? (drawMediaTarget as HTMLImageElement).naturalWidth : readyVideo!.videoWidth;
+                const natH = readyImg ? (drawMediaTarget as HTMLImageElement).naturalHeight : readyVideo!.videoHeight;
+                const mediaRect = elementRect ??= element.getBoundingClientRect();
+                const mediaLeft = mediaRect.left - sourceRect.left;
+                const mediaTop = mediaRect.top - sourceRect.top;
+                if (
+                    natW > 0 &&
+                    natH > 0 &&
+                    intersectsClipBounds(
+                        mediaLeft,
+                        mediaTop,
+                        mediaRect.width,
+                        mediaRect.height,
+                        clipMinX,
+                        clipMinY,
+                        clipMaxX,
+                        clipMaxY,
+                    )
+                ) {
+                    const transformStr = style.transform;
+                    const hasOwnTransform = Boolean(transformStr && transformStr !== "none");
+                    const baseW = hasOwnTransform
+                        ? ((element as HTMLElement).offsetWidth || mediaRect.width)
+                        : mediaRect.width;
+                    const baseH = hasOwnTransform
+                        ? ((element as HTMLElement).offsetHeight || mediaRect.height)
+                        : mediaRect.height;
+                    const cx = mediaLeft + mediaRect.width * 0.5;
+                    const cy = mediaTop + mediaRect.height * 0.5;
+                    const mediaCornerRadii = parseElementCornerRadii(style, baseW, baseH);
+                    const hasMediaCornerRadius =
+                        typeof mediaCornerRadii === "number"
+                            ? mediaCornerRadii > 0.5
+                            : Math.max(
+                                  mediaCornerRadii[0],
+                                  mediaCornerRadii[1],
+                                  mediaCornerRadii[2],
+                                  mediaCornerRadii[3],
+                              ) > 0.5;
+                    ctx.save();
+                    ctx.globalAlpha = opacity;
+                    ctx.translate(cx, cy);
+                    if (hasOwnTransform) {
+                        if (transformStr.startsWith("matrix(") && transformStr.endsWith(")")) {
+                            const comma1 = transformStr.indexOf(",", 7);
+                            const comma2 = comma1 >= 0 ? transformStr.indexOf(",", comma1 + 1) : -1;
+                            const comma3 = comma2 >= 0 ? transformStr.indexOf(",", comma2 + 1) : -1;
+                            const comma4 = comma3 >= 0 ? transformStr.indexOf(",", comma3 + 1) : -1;
+                            if (comma4 >= 0) {
+                                const ma = Number.parseFloat(transformStr.slice(7, comma1));
+                                const mb = Number.parseFloat(transformStr.slice(comma1 + 1, comma2));
+                                const mc = Number.parseFloat(transformStr.slice(comma2 + 1, comma3));
+                                const md = Number.parseFloat(transformStr.slice(comma3 + 1, comma4));
+                                if (Number.isFinite(ma) && Number.isFinite(mb) && Number.isFinite(mc) && Number.isFinite(md)) {
+                                    ctx.transform(ma, mb, mc, md, 0, 0);
+                                }
+                            }
+                        } else if (typeof DOMMatrixReadOnly === "function") {
+                            try {
+                                const matrix = new DOMMatrixReadOnly(transformStr);
+                                ctx.transform(matrix.a, matrix.b, matrix.c, matrix.d, 0, 0);
+                            } catch {
                             }
                         }
-                    } else if (typeof DOMMatrixReadOnly === "function") {
-                        try {
-                            const matrix = new DOMMatrixReadOnly(transformStr);
-                            ctx.transform(matrix.a, matrix.b, matrix.c, matrix.d, 0, 0);
-                        } catch {
-                        }
                     }
+                    if (
+                        hasMediaCornerRadius &&
+                        traceRoundedOrRectPath(ctx, -baseW * 0.5, -baseH * 0.5, baseW, baseH, mediaCornerRadii)
+                    ) {
+                        ctx.clip();
+                    }
+                    try {
+                        drawMediaElementFitted(ctx, drawMediaTarget, natW, natH, style, baseW, baseH);
+                    } catch {
+                    }
+                    ctx.restore();
                 }
-                if (
-                    hasMediaCornerRadius &&
-                    traceRoundedOrRectPath(ctx, -baseW * 0.5, -baseH * 0.5, baseW, baseH, mediaCornerRadii)
-                ) {
-                    ctx.clip();
-                }
-                try {
-                    drawMediaElementFitted(ctx, element as HTMLImageElement | HTMLVideoElement, natW, natH, style, baseW, baseH);
-                } catch {
-                }
-                ctx.restore();
             }
         } else if (isInlineSvg) {
             const svgRect = elementRect ??= element.getBoundingClientRect();
@@ -2466,7 +2685,8 @@ export function captureDomToCanvas(
                         clipMinY,
                         clipMaxX,
                         clipMaxY,
-                    )
+                    ) &&
+                    isCanvasOriginClean(element, ctx, source.ownerDocument)
                 ) {
                     ctx.save();
                     ctx.globalAlpha = opacity;
@@ -2606,7 +2826,14 @@ export function captureDomToCanvas(
                     activeTextAlign = "left";
                 }
                 if (!rects || rects.length === 1) {
-                    ctx.fillText(content, textLeft, textTop + textRect.height * 0.5);
+                    elementWhiteSpace ??= style.whiteSpace;
+                    const singleLineContent =
+                        elementWhiteSpace === "pre" ||
+                        elementWhiteSpace === "pre-wrap" ||
+                        elementWhiteSpace === "break-spaces"
+                            ? content
+                            : content.replace(/\s+/g, " ");
+                    ctx.fillText(singleLineContent, textLeft, textTop + textRect.height * 0.5);
                 } else {
                     if (textLayouts === undefined) textLayouts = prepareSceneTextLayouts(canvas, ctx);
                     elementWhiteSpace ??= style.whiteSpace;
@@ -3210,18 +3437,30 @@ export function acquireSharedSceneCapture(
         const quality = activeCaptureQuality(currentEntry.leases);
         currentEntry.controller.setActive?.(quality !== undefined);
         if (!quality) return;
-        const nextScale = quality.pixelRatio ?? 0;
+        const autoRoundedScale = automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE);
         const nextRounded = (quality.radius ?? 0) > 0;
         const nextSharpness = quality.sharpness ?? 0;
+        const effectivePrevScale =
+            currentEntry.lastMaxPixelRatio > 0
+                ? currentEntry.lastMaxPixelRatio
+                : currentEntry.lastHasRounded
+                  ? autoRoundedScale
+                  : 0;
+        const effectiveNextScale =
+            quality.pixelRatio !== undefined
+                ? quality.pixelRatio
+                : nextRounded
+                  ? autoRoundedScale
+                  : 0;
         const upgraded =
             (nextRounded && !currentEntry.lastHasRounded) ||
             nextSharpness > currentEntry.lastMaxSharpness ||
-            nextScale > currentEntry.lastMaxPixelRatio;
+            effectiveNextScale > effectivePrevScale;
         const downgraded =
             !upgraded &&
             (nextRounded !== currentEntry.lastHasRounded ||
                 nextSharpness !== currentEntry.lastMaxSharpness ||
-                nextScale !== currentEntry.lastMaxPixelRatio);
+                effectiveNextScale !== effectivePrevScale);
         if (upgraded || (allowDowngrade && downgraded)) {
             currentEntry.controller.scheduleCapture();
         }

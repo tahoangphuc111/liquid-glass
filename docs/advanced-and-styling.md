@@ -1,6 +1,14 @@
 # Styling & Performance
 
-## CSS Classes and Custom Properties
+## CSS Classes, Automatic Styles, and Accessibility
+
+Base styles are bundled directly in JS and automatically injected into `document.head` (or the target `ShadowRoot`) on first use of `glassEffect()`, `createLiquidGlass()`, `createGlassSwitch()`, `createGlassSlider()`, `initLiquidGlass()`, or framework components.
+
+- **Cascade-safe**: Auto-injected `<style data-lg-styles="core">` is inserted before user stylesheets so custom CSS always wins.
+- **Deduplicated**: If `@tahoangphuc111/liquid-glass/styles.css` is already imported, auto-injection detects `--lg-styles-loaded: 1` and skips creating a duplicate `<style>` tag.
+- **CSP & Opt-out**: Pass `styleNonce` / `injectStyles: false`, set `<meta name="csp-nonce" content="...">`, or call `configureGlassStyles({ autoInject, nonce })`, `ensureGlassStyles(root?, options?)`, and `removeGlassStyles(root?)`.
+- **SSR & Pure CSS**: Use `LIQUID_GLASS_STYLES` for server-rendered `<style>` tags or `buildGlassCssStyle(options)` / `glassEffect.css(options)` for inline CSS objects.
+- **Accessibility**: Built-in support for `:focus-visible` (light & dark themes), `prefers-reduced-transparency: reduce`, `prefers-contrast: more`, `forced-colors: active` (Windows High Contrast), and `prefers-reduced-motion: reduce`.
 
 `@tahoangphuc111/liquid-glass/styles.css` defines base classes for surfaces, switches, and sliders:
 
@@ -13,9 +21,10 @@
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `--lg-radius` | `18px` | Element border radius when `pill` is `false` |
-| `--lg-rim-width` | `0.45px` | Edge highlight thickness on CSS/SVG surfaces |
+| `--lg-rim-width` | `0.75px` | Edge highlight thickness on CSS/SVG surfaces |
 | `--lg-rim-opacity` | `1` (scaled by `highlight`) | Edge highlight opacity |
-| `--lg-bg` / `--lg-tint` | `rgba(255, 255, 255, 0.11..0.14)` | Surface tint color |
+| `--lg-bg` | `rgba(255, 255, 255, 0.05)` (light) / `rgba(28, 28, 30, 0.34)` (dark) | Surface tint color on `wasm-svg` surfaces |
+| `--lg-tint` | `rgba(255, 255, 255, 0.09)` (light) / `rgba(28, 28, 30, 0.42)` (dark) | Surface tint color on CSS / pre-hydration surfaces |
 | `--lg-switch-ink` | `rgba(255, 255, 255, 0.72)` | Inactive switch item text and icon color |
 | `--lg-switch-active-ink` | `#007aff` | Active text/icon tint inside the sliding lens |
 | `--lg-slider-height` | `34px` | Slider height |
@@ -50,4 +59,4 @@ The library initializes WASM when it selects the SVG engine or receives a displa
 
 When the browser reports 4 GB of RAM or less, or omits the estimate, managed surfaces share two active WebGL slots. Additional surfaces use the CSS fallback. Each WebGL drawing buffer is limited to 1,048,576 pixels. Background captures and scene uploads fit within 1024 × 1024 pixels, including explicit `pixelRatio` requests. The optical transfer cache has an 8 MiB global budget and the displacement bitmap cache has a 4 MiB eviction target.
 
-Automatic WebGL resolution follows the surface radius. Square surfaces render at 0.25× CSS resolution. Rounded surfaces use the display pixel ratio clamped to 1.5×–2.5×. Set `pixelRatio` to override the automatic scale within the device's pixel budget. Background imagery is sized independently of the curved outline.
+Automatic WebGL resolution follows the surface radius. Square surfaces render at 0.125× CSS resolution. Rounded surfaces use the display pixel ratio clamped to 2×–3× (or 1×–1.5× on devices with 4 GB RAM or less, or 2 CPU cores or fewer). Set `pixelRatio` to override the automatic scale within the device's pixel budget. Background imagery is sized independently of the curved outline.

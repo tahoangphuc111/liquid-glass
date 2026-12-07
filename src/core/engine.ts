@@ -6,12 +6,14 @@ import {
     formatCssFallbackFilter,
     formatGlassCoreFilter,
     formatGlassFilterStyle,
+    mergeGlassOptions,
     parseCssCornerRadiusPx,
     parseElementGlassAttributes,
     pickMapScale,
     resolveEffectiveChromaticAberration,
-    resolveGlassConfig,
+    resolveGlassConfigFromEffective,
     resolveGlassSharpness,
+    resolvePresetOptions,
     resolveSharpnessPixelRatio,
 } from "./config.js";
 import {
@@ -42,15 +44,16 @@ import {
     subscribeBatteryChanges,
 } from "./observer.js";
 import {
-    applyQualityTier,
     downgradeLiquidGlass,
     isGlassDowngraded,
     qualityDowngrades,
     qualityTier,
     qualityUpgrades,
+    setMinimumQualityTier,
     setTierChangeCallback,
 } from "./telemetry.js";
 import { resolveRefractionBezel } from "./refractionBounds.js";
+import { ensureGlassStyles } from "./styles.js";
 import type { GlassConfig, GlassSurface, LiquidGlassStats } from "./types.js";
 import { clearDisplacementCache, isWasmReady, onWasmReady, releaseCachedDisplacementBlobUrl } from "./wasm.js";
 
@@ -88,7 +91,20 @@ export const dirtyElements = new Set<HTMLElement>();
 const observedElements = new Set<HTMLElement>();
 const managedElements = new Map<HTMLElement, GlassConfig>();
 const controllerOwnedElements = new WeakSet<HTMLElement>();
+const svgDowngradeListeners = new Set<() => void>();
 let activeGlobalConfigs: GlassConfig[] = [DEFAULT_GLASS_CONFIG];
+
+export function onSvgEngineDowngrade(listener: () => void): () => void {
+    svgDowngradeListeners.add(listener);
+    return () => {
+        svgDowngradeListeners.delete(listener);
+    };
+}
+
+export function isSvgElementActive(element: HTMLElement): boolean {
+    const state = elementStateMap.get(element);
+    return Boolean(state && (activeElements.has(element) || state.sharedKey !== null));
+}
 
 let currentTotalDeviceArea = 0;
 let lastKnownDpr = 1;
@@ -265,7 +281,9 @@ export function detachElementFilter(element: HTMLElement, state: ElementGlassSta
     element.classList.remove("lg-on", "lg-hollow");
     element.style.removeProperty("--lg-filter");
     element.style.removeProperty("--lg-bezel");
-    element.style.removeProperty("--lg-radius");
+    if (!controllerOwnedElements.has(element)) {
+        element.style.removeProperty("--lg-radius");
+    }
     element.style.removeProperty("--lg-inner-radius");
     element.style.removeProperty("--lg-core-filter");
     state.appliedFilterVal = null;
@@ -273,6 +291,8 @@ export function detachElementFilter(element: HTMLElement, state: ElementGlassSta
     state.appliedRadius = null;
     state.appliedInnerRadius = null;
     state.appliedCoreFilter = null;
+    state.lastW = 0;
+    state.lastH = 0;
     state.isHollow = false;
     activeElements.delete(element);
 }
@@ -312,6 +332,8 @@ export function applyCssFallback(
         state.appliedFilterVal = null;
         activeElements.delete(element);
     } else {
+        state.lastW = 0;
+        state.lastH = 0;
         const filter = formatCssFallbackFilter(
             state.config.saturation,
             state.config.blur === DEFAULT_GLASS_CONFIG.blur ? undefined : state.config.blur,
@@ -406,7 +428,7 @@ export function registerManagedElement(
     element: HTMLElement,
     config: GlassConfig,
 ): void {
-    initLiquidGlass();
+    initLiquidGlassInternal(undefined, false);
     managedElements.set(element, config);
     const existingState = elementStateMap.get(element);
     if (
@@ -488,16 +510,18 @@ function commitFilter(
     if (!element.classList.contains("lg-on")) {
         element.classList.add("lg-on");
     }
-    if (state.config.pill) {
-        if (state.appliedRadius !== null) {
-            element.style.removeProperty("--lg-radius");
-            state.appliedRadius = null;
-        }
-    } else {
-        const radiusVal = `${Number(meta.radius.toFixed(2))}px`;
-        if (state.appliedRadius !== radiusVal) {
-            element.style.setProperty("--lg-radius", radiusVal);
-            state.appliedRadius = radiusVal;
+    if (!controllerOwnedElements.has(element)) {
+        if (state.config.pill) {
+            if (state.appliedRadius !== null) {
+                element.style.removeProperty("--lg-radius");
+                state.appliedRadius = null;
+            }
+        } else {
+            const radiusVal = `${Number(meta.radius.toFixed(2))}px`;
+            if (state.appliedRadius !== radiusVal) {
+                element.style.setProperty("--lg-radius", radiusVal);
+                state.appliedRadius = radiusVal;
+            }
         }
     }
     if (meta.hasCore) {
@@ -921,7 +945,9 @@ function resolveConfigWithElementAttributes(element: HTMLElement, baseConfig: Gl
     if (!attrOverrides) {
         return baseConfig;
     }
-    const resolved = resolveGlassConfig({
+    const resolvedAttrs = resolvePresetOptions(attrOverrides);
+    const { preset: _ignoredPreset, ...attrFields } = resolvedAttrs;
+    const baseFields = {
         surface: baseConfig.surface,
         thickness: baseConfig.thickness,
         bezel: baseConfig.bezel,
@@ -943,8 +969,9 @@ function resolveConfigWithElementAttributes(element: HTMLElement, baseConfig: Gl
         alwaysOn: baseConfig.alwaysOn,
         chromaticAberration: baseConfig.chromaticAberration,
         abbeNumber: baseConfig.abbeNumber,
-        ...attrOverrides,
-    });
+    };
+    const mergedOptions = mergeGlassOptions(baseFields, attrFields);
+    const resolved = resolveGlassConfigFromEffective(mergedOptions);
     return {
         ...baseConfig,
         ...resolved,
@@ -1115,7 +1142,14 @@ export function scheduleRebuildLiquidGlass(entries?: ResizeObserverEntry[] | Eve
                 const w = Math.round(box?.inlineSize ?? entry.contentRect.width) || targetElement.offsetWidth;
                 const h = Math.round(box?.blockSize ?? entry.contentRect.height) || targetElement.offsetHeight;
 
-                if (!state.pendingFilter && state.lastW > 0 && w === state.lastW && h === state.lastH) continue;
+                if (
+                    !state.pendingFilter &&
+                    state.lastW > 0 &&
+                    w === state.lastW &&
+                    h === state.lastH &&
+                    (state.rejectionReason === "too_small" ||
+                        (state.rejectionReason === null && state.sharedKey !== null))
+                ) continue;
 
                 state.observedW = w;
                 state.observedH = h;
@@ -1162,9 +1196,11 @@ function detectDevicePerformance(): void {
     const isSaveData = Boolean(nav.connection && nav.connection.saveData);
 
     if ((concurrency <= 2 && memory <= 2) || isSaveData) {
-        applyQualityTier(2);
+        setMinimumQualityTier(2);
     } else if (concurrency <= 4 && memory <= 4) {
-        applyQualityTier(1);
+        setMinimumQualityTier(1);
+    } else {
+        setMinimumQualityTier(0);
     }
 }
 
@@ -1185,10 +1221,22 @@ export function downgradeLiquidGlassToCss(): void {
         backdropRefreshRafId = null;
     }
 
+    if (typeof window !== "undefined") {
+        window.removeEventListener("resize", scheduleRebuildLiquidGlass);
+    }
+
     sharedResizeObserver?.disconnect();
     sharedResizeObserver = null;
     sharedIntersectionObserver?.disconnect();
     sharedIntersectionObserver = null;
+
+    for (const listener of Array.from(svgDowngradeListeners)) {
+        if (!svgDowngradeListeners.has(listener)) continue;
+        try {
+            listener();
+        } catch {
+        }
+    }
 }
 
 function ensureObserversInitialized(): void {
@@ -1282,10 +1330,16 @@ function bindGlobalEngineCallbacks(): void {
     });
 }
 
-export function initLiquidGlass(configs: GlassConfig[] = activeGlobalConfigs): void {
+function initLiquidGlassInternal(
+    configs: GlassConfig[] = activeGlobalConfigs,
+    shouldInjectStyles = true,
+): void {
     const configsChanged = configs !== activeGlobalConfigs;
     activeGlobalConfigs = configs;
     if (typeof window === "undefined" || typeof document === "undefined") return;
+    if (shouldInjectStyles) {
+        ensureGlassStyles(document);
+    }
     if (isEngineInitialized) {
         if (configsChanged) rebuildAllLiquidGlassFilters();
         return;
@@ -1305,11 +1359,13 @@ export function initLiquidGlass(configs: GlassConfig[] = activeGlobalConfigs): v
             mobileOrTouchQuery,
             reducedTransparencyQuery,
             highContrastQuery,
+            forcedColorsQuery,
         } = getMediaQueries();
         reducedMotionQuery?.addEventListener?.("change", onMediaQueryChange);
         mobileOrTouchQuery?.addEventListener?.("change", onMediaQueryChange);
         reducedTransparencyQuery?.addEventListener?.("change", onMediaQueryChange);
         highContrastQuery?.addEventListener?.("change", onMediaQueryChange);
+        forcedColorsQuery?.addEventListener?.("change", onMediaQueryChange);
         document.addEventListener("visibilitychange", handleVisibilityChange, { passive: true });
         window.addEventListener("pageshow", handlePageShow, { passive: true });
         window.addEventListener("pagehide", handlePageHide, { passive: true });
@@ -1327,8 +1383,13 @@ export function initLiquidGlass(configs: GlassConfig[] = activeGlobalConfigs): v
     rebuildAllLiquidGlassFilters(activeGlobalConfigs);
 }
 
+export function initLiquidGlass(configs: GlassConfig[] = activeGlobalConfigs): void {
+    initLiquidGlassInternal(configs, true);
+}
+
 export function destroyLiquidGlass(): void {
     isEngineInitialized = false;
+    setMinimumQualityTier(0);
     unsubEngineWasmReady?.();
     unsubEngineWasmReady = null;
     unsubscribeEngineBattery?.();
@@ -1343,11 +1404,13 @@ export function destroyLiquidGlass(): void {
             mobileOrTouchQuery,
             reducedTransparencyQuery,
             highContrastQuery,
+            forcedColorsQuery,
         } = getMediaQueries();
         reducedMotionQuery?.removeEventListener?.("change", onMediaQueryChange);
         mobileOrTouchQuery?.removeEventListener?.("change", onMediaQueryChange);
         reducedTransparencyQuery?.removeEventListener?.("change", onMediaQueryChange);
         highContrastQuery?.removeEventListener?.("change", onMediaQueryChange);
+        forcedColorsQuery?.removeEventListener?.("change", onMediaQueryChange);
         document.removeEventListener("visibilitychange", handleVisibilityChange);
         window.removeEventListener("pageshow", handlePageShow);
         window.removeEventListener("pagehide", handlePageHide);

@@ -111,6 +111,8 @@ export interface LiquidGlassOptions {
     coalesce?: boolean;
     sceneElement?: HTMLElement | null;
     sceneCanvas?: HTMLCanvasElement | null;
+    injectStyles?: boolean;
+    styleNonce?: string;
     onEngineChange?: (engine: GlassEngine) => void;
 }
 
@@ -119,6 +121,7 @@ export interface LiquidGlassInstance {
     readonly engine: GlassEngine;
     update(options: Partial<LiquidGlassOptions>): void;
     refresh(): void;
+    refreshMotion?(sceneChanged?: boolean): void;
     setLightTilt?(horizontal: number, vertical: number): void;
     setDragOffset?(offsetX: number, offsetY: number, animate?: boolean): void;
     setSceneCanvas(canvas: HTMLCanvasElement | null, sceneElement?: HTMLElement | null): void;
@@ -170,6 +173,74 @@ export interface LiquidGlassStats {
     upgrades: number;
     activeElements: number;
     wasmReady: boolean;
+}
+
+export interface GlassStyleOptions {
+    autoInject?: boolean;
+    nonce?: string;
+}
+
+export interface EnsureGlassStylesOptions {
+    force?: boolean;
+    nonce?: string;
+}
+
+export type GlassCssCustomProperties = Record<`--${string}`, string | number | undefined | null>;
+
+export type GlassCssStyleObject = Record<string, string | number | undefined | null>;
+
+export type GlassCssInput = string | GlassCssStyleObject | null;
+
+export interface GlassCssProperties {
+    position: "relative";
+    overflow: "hidden";
+    isolation: "isolate";
+    backgroundClip: "padding-box";
+    WebkitBackgroundClip: "padding-box";
+    borderRadius: string;
+    backgroundColor: string;
+    backgroundImage: string;
+    backdropFilter: string;
+    WebkitBackdropFilter: string;
+    boxShadow: string;
+    "--lg-radius": string;
+    "--lg-filter": string;
+    "--lg-tint": string;
+    "--lg-rim-opacity": string;
+    "--lg-light-angle"?: string;
+    [property: `--${string}`]: string | undefined;
+}
+
+export interface GlassEffectStyleExtras {
+    css?: GlassCssInput;
+    className?: string | readonly string[] | null;
+}
+
+export interface GlassEffectOptions extends LiquidGlassOptions, GlassEffectStyleExtras {}
+
+export interface GlassEffectSwitchOptions extends LiquidGlassSwitchOptions, GlassEffectStyleExtras {}
+
+export interface GlassEffectSliderOptions extends LiquidGlassSliderOptions, GlassEffectStyleExtras {}
+
+export interface GlassEffectInstance extends LiquidGlassInstance {
+    update(options: Partial<GlassEffectOptions>): void;
+}
+
+export interface GlassEffectSwitchInstance extends LiquidGlassSwitchInstance {
+    update(options: Partial<GlassEffectSwitchOptions>): void;
+}
+
+export interface GlassEffectSliderInstance extends LiquidGlassSliderInstance {
+    update(options: Partial<GlassEffectSliderOptions>): void;
+}
+
+export interface GlassEffectGroupOptions extends GlassEffectOptions {
+    observe?: boolean;
+    root?: Document | ShadowRoot | HTMLElement | null;
+}
+
+export interface GlassEffectAutoOptions extends GlassEffectGroupOptions {
+    selector?: string;
 }
 
 export interface SceneCaptureController {

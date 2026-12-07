@@ -2,9 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     GLASS_PRESETS,
     MAP_PRELOAD_TIMEOUT_MS,
+    STYLE_ELEMENT_ATTRIBUTE,
+    STYLE_ELEMENT_VALUE,
     type LiquidGlassCustomElement,
     createLiquidGlass,
     destroyLiquidGlass,
+    downgradeLiquidGlassToCss,
     getLiquidGlassStats,
     initLiquidGlass,
     initWasmSimdModule,
@@ -16,26 +19,42 @@ import {
     resolveGlassConfig,
     resolveGlassEngine,
 } from "../src/index.js";
-import { disconnectLoafTelemetry, initLoafTelemetry } from "../src/core/telemetry.js";
-import { dirtyElements, elementStateMap, flushDirtyElements } from "../src/core/engine.js";
+import {
+    dirtyElements,
+    elementStateMap,
+    flushDirtyElements,
+    isSvgElementActive,
+    scheduleRebuildLiquidGlass,
+} from "../src/core/engine.js";
 import {
     attachGlobalListeners,
     detachGlobalListeners,
+    isConstrainedDevice,
+    isDocumentIdle,
     observeSharedElementResize,
     resetObserverForTesting,
+    subscribeBatteryChanges,
 } from "../src/core/observer.js";
+import { resyncGlassRuntimeClasses } from "../src/core/runtimeClasses.js";
 import {
     createInteractiveSpring,
     quantizeSpringDtSeconds,
     stepDampedSpring,
     stepSpring,
 } from "../src/core/spring.js";
+import { resetGlassStylesForTesting } from "../src/core/styles.js";
 import {
+    addTierChangeListener,
+    applyQualityTier,
+    disconnectLoafTelemetry,
     downgradeLiquidGlass,
+    initLoafTelemetry,
     isGlassDowngraded,
     qualityTier,
+    recordActiveRenderFrame,
     recordJankFrame,
     resetTelemetryForTesting,
+    setMinimumQualityTier,
 } from "../src/core/telemetry.js";
 
 function setForcedChromium(value: boolean | undefined): void {
@@ -1243,7 +1262,9 @@ describe("LiquidGlass controller and engine selection", () => {
             blur: 2,
             chromaticAberration: 0.2,
         });
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await vi.waitFor(() => {
+            expect(el.style.getPropertyValue("--lg-filter")).toMatch(/url\(#[^)]+\)$/);
+        });
 
         const initialFilterVal = el.style.getPropertyValue("--lg-filter");
         const initialFilterId = initialFilterVal.match(/url\(#([^)]+)\)/)?.[1];
@@ -1309,5 +1330,619 @@ describe("LiquidGlass controller and engine selection", () => {
             chromaticAberration: true,
             pill: true,
         });
+    });
+
+    it("applies data-lg-preset defaults in initLiquidGlass without baseConfig overwriting preset values", async () => {
+        vi.useFakeTimers();
+        initWasmSimdModule();
+        setForcedChromium(true);
+        let blobIdx = 0;
+        vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:lg-preset-${++blobIdx}`);
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+        const frostedEl = document.body.appendChild(document.createElement("div"));
+        frostedEl.setAttribute("data-liquid-glass", "");
+        frostedEl.setAttribute("data-lg-preset", "frosted");
+        Object.defineProperties(frostedEl, {
+            offsetWidth: { value: 180, configurable: true },
+            offsetHeight: { value: 60, configurable: true },
+        });
+
+        initLiquidGlass();
+        await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS + 60);
+
+        const state = elementStateMap.get(frostedEl);
+        expect(state?.config.blur).toBe(GLASS_PRESETS.frosted.blur);
+        expect(state?.config.thickness).toBe(GLASS_PRESETS.frosted.thickness);
+        expect(state?.config.ior).toBe(GLASS_PRESETS.frosted.ior);
+        expect(frostedEl.style.getPropertyValue("--lg-filter")).toContain("blur(14px)");
+    });
+
+    it("respects injectStyles: false, styleNonce, and Shadow DOM isolation when mounting wasm-svg controllers", () => {
+        initWasmSimdModule();
+        setForcedChromium(true);
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:lg-svg-styles");
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+        resetGlassStylesForTesting();
+        const styleSelector = `style[${STYLE_ELEMENT_ATTRIBUTE}="${STYLE_ELEMENT_VALUE}"]`;
+
+        const el = document.body.appendChild(document.createElement("div"));
+        Object.defineProperties(el, {
+            offsetWidth: { value: 160, configurable: true },
+            offsetHeight: { value: 50, configurable: true },
+        });
+        const noInject = createLiquidGlass(el, { engine: "wasm-svg", injectStyles: false });
+        expect(noInject.engine).toBe("wasm-svg");
+        expect(document.head.querySelector(styleSelector)).toBeNull();
+        noInject.destroy();
+
+        const withNonce = createLiquidGlass(el, { engine: "wasm-svg", styleNonce: "svg-nonce-7" });
+        expect(document.head.querySelector(styleSelector)?.getAttribute("nonce")).toBe("svg-nonce-7");
+        withNonce.destroy();
+        resetGlassStylesForTesting();
+
+        const host = document.body.appendChild(document.createElement("div"));
+        const shadowRoot = host.attachShadow({ mode: "open" });
+        const shadowEl = shadowRoot.appendChild(document.createElement("div"));
+        Object.defineProperties(shadowEl, {
+            offsetWidth: { value: 160, configurable: true },
+            offsetHeight: { value: 50, configurable: true },
+        });
+        const shadowGlass = createLiquidGlass(shadowEl, { engine: "wasm-svg" });
+        expect(document.head.querySelector(styleSelector)).toBeNull();
+        expect(shadowRoot.querySelector(styleSelector)).not.toBeNull();
+        shadowGlass.destroy();
+        resetGlassStylesForTesting();
+    });
+
+    it("rebuilds SVG after shrinking back from over_element_area and preserves controller --lg-radius", async () => {
+        vi.useFakeTimers();
+        initWasmSimdModule();
+        setForcedChromium(true);
+        let blobId = 0;
+        vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:lg-shrink-${++blobId}`);
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+        let width = 180;
+        let height = 60;
+        const el = document.body.appendChild(document.createElement("div"));
+        Object.defineProperties(el, {
+            offsetWidth: { get: () => width, configurable: true },
+            offsetHeight: { get: () => height, configurable: true },
+        });
+
+        const glass = createLiquidGlass(el, { engine: "wasm-svg", radius: 22 });
+        await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS + 60);
+        expect(el.style.getPropertyValue("--lg-filter")).toContain("url(#");
+        expect(el.style.getPropertyValue("--lg-radius")).toBe("22px");
+        expect(isSvgElementActive(el)).toBe(true);
+
+        width = 2000;
+        height = 2000;
+        scheduleRebuildLiquidGlass([
+            {
+                target: el,
+                contentRect: new DOMRect(0, 0, width, height),
+                borderBoxSize: [{ inlineSize: width, blockSize: height }],
+            } as unknown as ResizeObserverEntry,
+        ]);
+        await vi.advanceTimersByTimeAsync(350);
+        expect(elementStateMap.get(el)?.rejectionReason).toBe("over_element_area");
+        expect(el.style.getPropertyValue("--lg-filter")).not.toContain("url(#");
+        expect(el.style.getPropertyValue("--lg-radius")).toBe("22px");
+
+        width = 180;
+        height = 60;
+        scheduleRebuildLiquidGlass([
+            {
+                target: el,
+                contentRect: new DOMRect(0, 0, width, height),
+                borderBoxSize: [{ inlineSize: width, blockSize: height }],
+            } as unknown as ResizeObserverEntry,
+        ]);
+        await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS + 400);
+        expect(elementStateMap.get(el)?.rejectionReason).toBeNull();
+        expect(el.style.getPropertyValue("--lg-filter")).toContain("url(#");
+        expect(el.style.getPropertyValue("--lg-radius")).toBe("22px");
+
+        glass.destroy();
+    });
+
+    it("notifies active wasm-svg controllers on downgradeLiquidGlassToCss and removes fallback resize listener", () => {
+        initWasmSimdModule();
+        setForcedChromium(true);
+        vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:lg-downgrade");
+        vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+        const origResizeObserver = window.ResizeObserver;
+        vi.stubGlobal("ResizeObserver", undefined);
+        const removeWinSpy = vi.spyOn(window, "removeEventListener");
+
+        const el = document.body.appendChild(document.createElement("div"));
+        Object.defineProperties(el, {
+            offsetWidth: { value: 160, configurable: true },
+            offsetHeight: { value: 50, configurable: true },
+        });
+        const engines: string[] = [];
+        const glass = createLiquidGlass(el, {
+            engine: "wasm-svg",
+            onEngineChange: (engine) => engines.push(engine),
+        });
+
+        try {
+            expect(glass.engine).toBe("wasm-svg");
+            downgradeLiquidGlassToCss();
+            expect(glass.engine).toBe("css");
+            expect(el.getAttribute("data-lg-engine")).toBe("css");
+            expect(engines).toEqual(["wasm-svg", "css"]);
+            expect(removeWinSpy).toHaveBeenCalledWith("resize", scheduleRebuildLiquidGlass);
+        } finally {
+            glass.destroy();
+            document.documentElement.classList.remove("low-end-device");
+            vi.stubGlobal("ResizeObserver", origResizeObserver);
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it("enforces telemetry quality floor, guards NaN/bounds, isolates throwing listeners, and falls back when LoAF observe throws", () => {
+        vi.useFakeTimers();
+        resetTelemetryForTesting();
+
+        setMinimumQualityTier(1);
+        expect(qualityTier).toBe(1);
+        recordJankFrame(Number.NaN);
+        recordJankFrame(Number.POSITIVE_INFINITY);
+        expect(qualityTier).toBe(1);
+
+        [100, 200, 300].forEach(recordJankFrame);
+        expect(qualityTier).toBe(2);
+        vi.advanceTimersByTime(10000);
+        expect(qualityTier).toBe(1);
+
+        applyQualityTier(Number.NaN);
+        expect(qualityTier).toBe(1);
+        applyQualityTier(99);
+        expect(qualityTier).toBe(2);
+        applyQualityTier(-5);
+        expect(qualityTier).toBe(0);
+
+        resetTelemetryForTesting();
+        const goodListener = vi.fn();
+        const unsubBad = addTierChangeListener(() => {
+            throw new Error("boom");
+        });
+        const unsubGood = addTierChangeListener(goodListener);
+        [1000, 1100, 1200].forEach(recordJankFrame);
+        expect(qualityTier).toBe(1);
+        expect(goodListener).toHaveBeenCalledWith(1, 0);
+        vi.advanceTimersByTime(3100);
+        expect(qualityTier).toBe(0);
+        unsubBad();
+        unsubGood();
+
+        resetTelemetryForTesting();
+        vi.stubGlobal(
+            "PerformanceObserver",
+            class {
+                static supportedEntryTypes = ["long-animation-frame"];
+                observe() {
+                    throw new Error("unsupported option");
+                }
+                disconnect() {}
+            },
+        );
+        initLoafTelemetry();
+        recordActiveRenderFrame(100, true);
+        recordActiveRenderFrame(160);
+        recordActiveRenderFrame(220);
+        recordActiveRenderFrame(280);
+        expect(qualityTier).toBe(1);
+        disconnectLoafTelemetry();
+        vi.unstubAllGlobals();
+        resetTelemetryForTesting();
+    });
+
+    it("handles forced-colors constraints, clears orphaned lg-idle on detachGlobalListeners, and isolates observer callback errors", async () => {
+        resetObserverForTesting();
+        const origMatchMedia = window.matchMedia;
+        let forcedColorsActive = true;
+        window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+            get matches() {
+                return forcedColorsActive && query === "(forced-colors: active)";
+            },
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+        })) as unknown as typeof window.matchMedia;
+
+        try {
+            expect(isConstrainedDevice()).toBe(true);
+            setForcedChromium(true);
+            expect(resolveGlassEngine("auto", true)).toBe("css");
+
+            attachGlobalListeners();
+            window.dispatchEvent(new Event("blur"));
+            expect(isDocumentIdle).toBe(true);
+            expect(document.documentElement.classList.contains("lg-idle")).toBe(true);
+            detachGlobalListeners();
+            expect(isDocumentIdle).toBe(false);
+            expect(document.documentElement.classList.contains("lg-idle")).toBe(false);
+
+            const resizeCallbacks: ResizeObserverCallback[] = [];
+            vi.stubGlobal(
+                "ResizeObserver",
+                class {
+                    constructor(cb: ResizeObserverCallback) {
+                        resizeCallbacks.push(cb);
+                    }
+                    observe() {}
+                    unobserve() {}
+                    disconnect() {}
+                },
+            );
+            const target = document.body.appendChild(document.createElement("div"));
+            let stopSecond: (() => void) | null = null;
+            const secondSpy = vi.fn();
+            const thirdSpy = vi.fn();
+            const stopFirst = observeSharedElementResize(target, () => {
+                stopSecond?.();
+                throw new Error("resize listener boom");
+            });
+            stopSecond = observeSharedElementResize(target, secondSpy);
+            const stopThird = observeSharedElementResize(target, thirdSpy);
+            resizeCallbacks[0]?.([{ target } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+            expect(secondSpy).not.toHaveBeenCalled();
+            expect(thirdSpy).toHaveBeenCalledTimes(1);
+            stopFirst();
+            stopThird();
+
+            const battery = Object.assign(new EventTarget(), { level: 0.8, charging: false });
+            const nav = navigator as Navigator & { getBattery?: () => Promise<EventTarget> };
+            const originalGetBattery = nav.getBattery;
+            nav.getBattery = async () => battery;
+            let unsubBat2: (() => void) | null = null;
+            const bat2Spy = vi.fn();
+            const bat3Spy = vi.fn();
+            const unsubBat1 = subscribeBatteryChanges(() => {
+                unsubBat2?.();
+                throw new Error("battery boom");
+            });
+            unsubBat2 = subscribeBatteryChanges(bat2Spy);
+            const unsubBat3 = subscribeBatteryChanges(bat3Spy);
+            await Promise.resolve();
+            battery.level = 0.1;
+            battery.dispatchEvent(new Event("levelchange"));
+            expect(bat2Spy).not.toHaveBeenCalled();
+            expect(bat3Spy).toHaveBeenCalledTimes(1);
+            unsubBat1();
+            unsubBat3();
+            if (originalGetBattery) nav.getBattery = originalGetBattery;
+            else delete nav.getBattery;
+        } finally {
+            forcedColorsActive = false;
+            window.matchMedia = origMatchMedia;
+            vi.unstubAllGlobals();
+            resetObserverForTesting();
+        }
+    });
+
+    it("attaches WebGL ResizeObserver when coalesce is false and detaches on engine switch or context loss", () => {
+        setForcedChromium(false);
+        const observed = new Set<Element>();
+        vi.stubGlobal(
+            "ResizeObserver",
+            class {
+                observe(el: Element) {
+                    observed.add(el);
+                }
+                unobserve(el: Element) {
+                    observed.delete(el);
+                }
+                disconnect() {
+                    observed.clear();
+                }
+            },
+        );
+        const mockGl = {
+            MAX_VIEWPORT_DIMS: 0x0d3a,
+            MAX_TEXTURE_SIZE: 0x0d33,
+            TEXTURE_WRAP_S: 0x2802,
+            TEXTURE_WRAP_T: 0x2803,
+            TEXTURE_MIN_FILTER: 0x2801,
+            TEXTURE_MAG_FILTER: 0x2800,
+            CLAMP_TO_EDGE: 0x812f,
+            LINEAR: 0x2601,
+            getParameter: vi.fn((param: number) =>
+                param === 0x0d3a ? new Int32Array([4096, 4096]) : 4096,
+            ),
+            createShader: vi.fn(() => ({})),
+            shaderSource: vi.fn(),
+            compileShader: vi.fn(),
+            getShaderParameter: vi.fn(() => true),
+            createProgram: vi.fn(() => ({})),
+            attachShader: vi.fn(),
+            bindAttribLocation: vi.fn(),
+            linkProgram: vi.fn(),
+            getProgramParameter: vi.fn(() => true),
+            getUniformLocation: vi.fn(() => 1),
+            useProgram: vi.fn(),
+            createBuffer: vi.fn(() => ({})),
+            bindBuffer: vi.fn(),
+            bufferData: vi.fn(),
+            getAttribLocation: vi.fn(() => 0),
+            enableVertexAttribArray: vi.fn(),
+            vertexAttribPointer: vi.fn(),
+            activeTexture: vi.fn(),
+            createTexture: vi.fn(() => ({})),
+            bindTexture: vi.fn(),
+            pixelStorei: vi.fn(),
+            texParameteri: vi.fn(),
+            texImage2D: vi.fn(),
+            uniform1i: vi.fn(),
+            uniform1f: vi.fn(),
+            uniform2f: vi.fn(),
+            uniform4f: vi.fn(),
+            viewport: vi.fn(),
+            drawArrays: vi.fn(),
+            deleteProgram: vi.fn(),
+            deleteShader: vi.fn(),
+            deleteBuffer: vi.fn(),
+            deleteTexture: vi.fn(),
+        };
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((type: string) =>
+            type === "webgl2" || type === "webgl" ? (mockGl as unknown as RenderingContext) : null,
+        );
+
+        const el = document.body.appendChild(document.createElement("div"));
+        const glass = createLiquidGlass(el, { engine: "webgl", coalesce: false });
+        try {
+            expect(glass.engine).toBe("webgl");
+            expect(observed.has(el)).toBe(true);
+
+            const canvas = el.querySelector<HTMLCanvasElement>(".lg-webgl-canvas")!;
+            canvas.dispatchEvent(new Event("webglcontextlost"));
+            expect(observed.has(el)).toBe(false);
+
+            canvas.dispatchEvent(new Event("webglcontextrestored"));
+            expect(observed.has(el)).toBe(true);
+
+            glass.update({ engine: "css" });
+            expect(glass.engine).toBe("css");
+            expect(observed.has(el)).toBe(false);
+        } finally {
+            glass.destroy();
+            vi.unstubAllGlobals();
+            resetObserverForTesting();
+        }
+    });
+
+    it("preserves author declarative data-lg-* attributes on destroy and resyncs runtime classes cleanly", () => {
+        const btn = document.body.appendChild(document.createElement("button"));
+        btn.setAttribute("data-lg-engine", "css");
+        btn.setAttribute("data-lg-theme", "dark");
+        btn.setAttribute("data-lg-pill", "true");
+        btn.setAttribute("data-lg-corner-style", "squircle");
+        btn.setAttribute("data-lg-refraction-axis", "horizontal");
+        btn.setAttribute("data-lg-draggable", "free");
+
+        const glass = createLiquidGlass(btn, {
+            engine: "css",
+            theme: "light",
+            pill: false,
+            cornerStyle: "circular",
+            refractionDirection: "all",
+            draggable: "elastic",
+        });
+
+        btn.className = "author-reconciled-class";
+        resyncGlassRuntimeClasses(btn);
+        expect(btn.classList.contains("lg-surface")).toBe(true);
+        expect(btn.classList.contains("lg-on")).toBe(true);
+        expect(btn.classList.contains("lg-interactive")).toBe(true);
+
+        glass.destroy();
+        expect(btn.getAttribute("data-lg-engine")).toBe("css");
+        expect(btn.getAttribute("data-lg-theme")).toBe("dark");
+        expect(btn.getAttribute("data-lg-pill")).toBe("true");
+        expect(btn.getAttribute("data-lg-corner-style")).toBe("squircle");
+        expect(btn.getAttribute("data-lg-refraction-axis")).toBe("horizontal");
+        expect(btn.getAttribute("data-lg-draggable")).toBe("free");
+        expect(btn.hasAttribute("data-lg-surface")).toBe(false);
+
+        btn.className = "after-destroy";
+        resyncGlassRuntimeClasses(btn);
+        expect(btn.classList.contains("lg-surface")).toBe(false);
+        expect(btn.classList.contains("lg-on")).toBe(false);
+    });
+
+    it("clamps NaN/invalid highlight, releases keyboard press on blur, expires drag click suppression, reacts to OS/ancestor theme, preserves ambient pointer tilt, and supports cross-realm dragBounds", () => {
+        vi.useFakeTimers();
+        resetObserverForTesting();
+        const origMatchMedia = window.matchMedia;
+        let prefersDark = false;
+        const darkListeners = new Set<() => void>();
+        window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+            get matches() {
+                return query === "(prefers-color-scheme: dark)" && prefersDark;
+            },
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: (_type: string, cb: () => void) => {
+                if (query === "(prefers-color-scheme: dark)") darkListeners.add(cb);
+            },
+            removeEventListener: (_type: string, cb: () => void) => {
+                if (query === "(prefers-color-scheme: dark)") darkListeners.delete(cb);
+            },
+            dispatchEvent: vi.fn(),
+        })) as unknown as typeof window.matchMedia;
+
+        const themeHost = document.body.appendChild(document.createElement("div"));
+        const btn = themeHost.appendChild(document.createElement("button"));
+        vi.spyOn(btn, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 100, 56, 56));
+        const crossRealmBounds = {
+            nodeType: 1,
+            getBoundingClientRect: () => new DOMRect(80, 90, 200, 120),
+        } as unknown as HTMLElement;
+
+        const glass = createLiquidGlass(btn, {
+            engine: "css",
+            pill: true,
+            draggable: "free",
+            dragBounds: crossRealmBounds,
+            highlight: Number.NaN,
+            lightTilt: "pointer",
+        });
+
+        try {
+            expect(btn.style.getPropertyValue("--lg-rim-opacity")).toBe("");
+            glass.update({ highlight: -4 });
+            expect(btn.style.getPropertyValue("--lg-rim-opacity")).toBe("0");
+            glass.update({ highlight: 4 });
+            expect(btn.style.getPropertyValue("--lg-rim-opacity")).toBe("1");
+
+            glass.setDragOffset?.(500, 500, false);
+            expect(btn.style.getPropertyValue("--lg-drag-x")).toBe("124.00px");
+            expect(btn.style.getPropertyValue("--lg-drag-y")).toBe("54.00px");
+
+            window.dispatchEvent(new MouseEvent("pointermove", { clientX: window.innerWidth, clientY: 0 }));
+            vi.advanceTimersByTime(20);
+            const liveTiltX = btn.style.getPropertyValue("--lg-light-x");
+            expect(Number(liveTiltX)).toBeGreaterThan(0.5);
+            glass.update({ preset: "frosted" });
+            expect(btn.style.getPropertyValue("--lg-light-x")).toBe(liveTiltX);
+
+            prefersDark = true;
+            for (const listener of darkListeners) listener();
+            expect(btn.getAttribute("data-lg-theme")).toBe("dark");
+
+            themeHost.setAttribute("data-theme", "light");
+            glass.refresh();
+            expect(btn.getAttribute("data-lg-theme")).toBe("light");
+
+            btn.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+            vi.advanceTimersByTime(100);
+            expect(Number(btn.style.getPropertyValue("--lg-press-glow"))).toBeGreaterThan(0);
+            btn.dispatchEvent(new Event("blur"));
+            vi.advanceTimersByTime(600);
+            expect(btn.style.getPropertyValue("--lg-press-glow")).toBe("");
+
+            const clickSpy = vi.fn();
+            btn.addEventListener("click", clickSpy);
+            const pDown = new MouseEvent("pointerdown", { bubbles: true, clientX: 110, clientY: 110 });
+            Object.defineProperty(pDown, "pointerId", { value: 3 });
+            btn.dispatchEvent(pDown);
+            const pMove = new MouseEvent("pointermove", { bubbles: true, clientX: 140, clientY: 110 });
+            Object.defineProperty(pMove, "pointerId", { value: 3 });
+            btn.dispatchEvent(pMove);
+            const pUp = new MouseEvent("pointerup", { bubbles: true, clientX: 140, clientY: 110 });
+            Object.defineProperty(pUp, "pointerId", { value: 3 });
+            window.dispatchEvent(pUp);
+
+            vi.advanceTimersByTime(120);
+            btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+            expect(clickSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            glass.destroy();
+            window.matchMedia = origMatchMedia;
+            resetObserverForTesting();
+        }
+    });
+
+    it("sanitizes WebGL highlight/tintOpacity/pixelRatio and syncs coalescence double-buffer peers across skipped frames", () => {
+        vi.useFakeTimers();
+        setForcedChromium(false);
+        const uniform4fCalls: Array<{ name: string; values: number[] }> = [];
+        const mockGl = {
+            MAX_VIEWPORT_DIMS: 0x0d3a,
+            MAX_TEXTURE_SIZE: 0x0d33,
+            TEXTURE_WRAP_S: 0x2802,
+            TEXTURE_WRAP_T: 0x2803,
+            TEXTURE_MIN_FILTER: 0x2801,
+            TEXTURE_MAG_FILTER: 0x2800,
+            CLAMP_TO_EDGE: 0x812f,
+            LINEAR: 0x2601,
+            getParameter: vi.fn((param: number) =>
+                param === 0x0d3a ? new Int32Array([4096, 4096]) : 4096,
+            ),
+            createShader: vi.fn(() => ({})),
+            shaderSource: vi.fn(),
+            compileShader: vi.fn(),
+            getShaderParameter: vi.fn(() => true),
+            createProgram: vi.fn(() => ({})),
+            attachShader: vi.fn(),
+            bindAttribLocation: vi.fn(),
+            linkProgram: vi.fn(),
+            getProgramParameter: vi.fn(() => true),
+            getUniformLocation: vi.fn((_prog: unknown, name: string) => ({ name })),
+            useProgram: vi.fn(),
+            createBuffer: vi.fn(() => ({})),
+            bindBuffer: vi.fn(),
+            bufferData: vi.fn(),
+            getAttribLocation: vi.fn(() => 0),
+            enableVertexAttribArray: vi.fn(),
+            vertexAttribPointer: vi.fn(),
+            activeTexture: vi.fn(),
+            createTexture: vi.fn(() => ({})),
+            bindTexture: vi.fn(),
+            pixelStorei: vi.fn(),
+            texParameteri: vi.fn(),
+            texImage2D: vi.fn(),
+            uniform1i: vi.fn(),
+            uniform1f: vi.fn(),
+            uniform2f: vi.fn(),
+            uniform4f: vi.fn((loc: { name?: string } | null, ...values: number[]) => {
+                if (loc?.name) uniform4fCalls.push({ name: loc.name, values });
+            }),
+            viewport: vi.fn(),
+            drawArrays: vi.fn(),
+            deleteProgram: vi.fn(),
+            deleteShader: vi.fn(),
+            deleteBuffer: vi.fn(),
+            deleteTexture: vi.fn(),
+        };
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((type: string) =>
+            type === "webgl2" || type === "webgl" ? (mockGl as unknown as RenderingContext) : null,
+        );
+
+        const elA = document.body.appendChild(document.createElement("div"));
+        const elB = document.body.appendChild(document.createElement("div"));
+        let bLeft = 190;
+        vi.spyOn(elA, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 100, 80, 40));
+        vi.spyOn(elB, "getBoundingClientRect").mockImplementation(() => new DOMRect(bLeft, 100, 80, 40));
+
+        const glassA = createLiquidGlass(elA, {
+            engine: "webgl",
+            coalesce: true,
+            highlight: -5,
+            tintOpacity: Number.NaN,
+            pixelRatio: 0,
+        });
+        const glassB = createLiquidGlass(elB, { engine: "css", coalesce: true });
+
+        try {
+            vi.advanceTimersByTime(16);
+            const highlightUniform = uniform4fCalls.filter((call) => call.name === "uHighlight").at(-1);
+            expect(highlightUniform?.values[0]).toBe(0);
+            const canvasA = elA.querySelector<HTMLCanvasElement>(".lg-webgl-canvas")!;
+            expect(canvasA.width).toBeGreaterThan(0);
+
+            const drawsAfterFrame1 = mockGl.drawArrays.mock.calls.length;
+            glassA.refresh();
+            vi.advanceTimersByTime(16);
+            expect(mockGl.drawArrays.mock.calls.length).toBe(drawsAfterFrame1);
+
+            bLeft = 175;
+            glassB.refresh();
+            vi.advanceTimersByTime(16);
+            expect(mockGl.drawArrays.mock.calls.length).toBeGreaterThan(drawsAfterFrame1);
+        } finally {
+            glassA.destroy();
+            glassB.destroy();
+        }
     });
 });

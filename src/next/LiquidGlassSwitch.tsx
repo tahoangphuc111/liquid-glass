@@ -2,8 +2,9 @@
 
 import {
     forwardRef,
+    useCallback,
     useEffect,
-    useImperativeHandle,
+    useLayoutEffect,
     useRef,
     useState,
     type ComponentPropsWithoutRef,
@@ -12,9 +13,12 @@ import {
     type ReactElement,
     type ReactNode,
 } from "react";
+import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type { LiquidGlassSwitchOptions } from "../core/types.js";
 import type { LiquidGlassSwitchItem } from "../react/LiquidGlassSwitch.js";
 import { useGlassSwitch } from "../react/useGlassSwitch.js";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface NextLiquidGlassSwitchItem extends LiquidGlassSwitchItem {
     exact?: boolean;
@@ -35,6 +39,29 @@ export type NextLiquidGlassSwitchProps<ElementTag extends ElementType = "nav"> =
             keyof LiquidGlassSwitchOptions | "as" | "children" | "onChange"
         >;
 
+const NON_HTTP_ORIGIN = "__non_http__";
+const INVALID_URL_ORIGIN = "__invalid__";
+
+function extractUrlOrigin(rawUrl: string): string | null {
+    const trimmed = rawUrl.trim();
+    if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed) && !trimmed.startsWith("//")) {
+        return null;
+    }
+    try {
+        const base =
+            typeof window !== "undefined" && window.location?.href
+                ? window.location.href
+                : "http://localhost";
+        const parsed = new URL(trimmed, base);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return NON_HTTP_ORIGIN;
+        }
+        return parsed.origin;
+    } catch {
+        return INVALID_URL_ORIGIN;
+    }
+}
+
 function normalizePathname(rawPath: string): string {
     const trimmed = rawPath.trim();
     if (trimmed.startsWith("?") || trimmed.startsWith("#")) {
@@ -42,8 +69,12 @@ function normalizePathname(rawPath: string): string {
     }
     let cleanPath = trimmed.split(/[?#]/, 1)[0] ?? "/";
     try {
-        if (cleanPath.includes("://")) {
-            cleanPath = new URL(cleanPath).pathname;
+        if (cleanPath.includes("://") || cleanPath.startsWith("//")) {
+            const base =
+                typeof window !== "undefined" && window.location?.href
+                    ? window.location.href
+                    : "http://localhost";
+            cleanPath = new URL(cleanPath, base).pathname;
         }
     } catch {
     }
@@ -128,10 +159,22 @@ export function resolveSwitchValueForPathname(
         return undefined;
     }
 
+    const pathnameOrigin = extractUrlOrigin(pathname);
+    if (pathnameOrigin === NON_HTTP_ORIGIN || pathnameOrigin === INVALID_URL_ORIGIN) {
+        return undefined;
+    }
+
     const normalizedCurrent = normalizePathname(pathname);
     if (!normalizedCurrent) {
         return undefined;
     }
+
+    const currentWindowOrigin =
+        typeof window !== "undefined" &&
+        window.location?.origin &&
+        window.location.origin !== "null"
+            ? window.location.origin
+            : null;
 
     let bestPrefixValue: string | undefined;
     let bestPrefixLength = -1;
@@ -140,11 +183,18 @@ export function resolveSwitchValueForPathname(
         if (!item.href) {
             continue;
         }
+        const hrefOrigin = extractUrlOrigin(item.href);
+        if (hrefOrigin !== null) {
+            if (hrefOrigin === NON_HTTP_ORIGIN || hrefOrigin === INVALID_URL_ORIGIN) {
+                continue;
+            }
+            const allowedOrigin = pathnameOrigin ?? currentWindowOrigin;
+            if (!allowedOrigin || hrefOrigin !== allowedOrigin) {
+                continue;
+            }
+        }
         const normalizedHref = normalizePathname(item.href);
         if (!normalizedHref) {
-            if (item.href === pathname) {
-                return item.value;
-            }
             continue;
         }
         if (normalizedHref === normalizedCurrent) {
@@ -224,18 +274,44 @@ const NextLiquidGlassSwitchImpl = forwardRef<
         coalesce,
         sceneElement,
         sceneCanvas,
+        injectStyles,
+        styleNonce,
         onEngineChange,
         ...restProps
     },
     ref,
 ) {
     const containerRef = useRef<HTMLElement | null>(null);
-    useImperativeHandle(ref, () => containerRef.current as HTMLElement);
+    const setMergedRef = useCallback(
+        (node: HTMLElement | null) => {
+            containerRef.current = node;
+            if (typeof ref === "function") {
+                const cleanup: unknown = ref(node);
+                if (node !== null && typeof cleanup === "function") {
+                    const cleanupCallback = cleanup as () => void;
+                    return () => {
+                        containerRef.current = null;
+                        cleanupCallback();
+                    };
+                }
+                return;
+            }
+            if (ref) {
+                ref.current = node;
+            }
+        },
+        [ref],
+    );
 
-    const [clientPathname, setClientPathname] = useState<string>("");
+    const needsRouteSync =
+        pathname === undefined &&
+        value === undefined &&
+        Boolean(items?.some((item) => Boolean(item.href)));
+
+    const [clientPathname, setClientPathname] = useState<string | null>(null);
 
     useEffect(() => {
-        if (pathname !== undefined || typeof window === "undefined") {
+        if (!needsRouteSync || typeof window === "undefined") {
             return;
         }
         const syncLocation = () => {
@@ -250,9 +326,13 @@ const NextLiquidGlassSwitchImpl = forwardRef<
             restoreHistoryIfUnused();
             window.removeEventListener("popstate", syncLocation);
         };
-    }, [pathname]);
+    }, [needsRouteSync]);
 
-    const activePathname = pathname ?? clientPathname;
+    const initialClientPathname =
+        needsRouteSync && clientPathname === null && typeof window !== "undefined"
+            ? window.location.pathname
+            : "";
+    const activePathname = pathname ?? clientPathname ?? initialClientPathname;
     const matchedRouteValue =
         value === undefined && items && activePathname
             ? resolveSwitchValueForPathname(items, activePathname)
@@ -304,24 +384,38 @@ const NextLiquidGlassSwitchImpl = forwardRef<
         coalesce,
         sceneElement,
         sceneCanvas,
+        injectStyles,
+        styleNonce,
         onEngineChange,
     });
 
-    const didMountRef = useRef(false);
+    const itemsStructureKey = items
+        ? items
+              .map(
+                  (item) =>
+                      `${item.value}|${item.disabled ? 1 : 0}|${item.href ?? ""}`,
+              )
+              .join("\0")
+        : null;
+    const prevItemsStructureKeyRef = useRef<string | null>(itemsStructureKey);
     useEffect(() => {
-        if (!didMountRef.current) {
-            didMountRef.current = true;
+        if (prevItemsStructureKeyRef.current === itemsStructureKey) {
             return;
         }
+        prevItemsStructureKeyRef.current = itemsStructureKey;
         refresh();
-    }, [items, children, refresh]);
+    }, [itemsStructureKey, refresh]);
+
+    useIsomorphicLayoutEffect(() => {
+        resyncGlassRuntimeClasses(containerRef.current);
+    }, [className, as]);
 
     const Component = (as ?? "nav") as ElementType;
     const LinkTag = (linkComponent ?? "a") as ElementType;
     const classes = className ? `lg-switch ${className}` : "lg-switch";
 
     return (
-        <Component ref={containerRef} className={classes} {...restProps}>
+        <Component ref={setMergedRef} className={classes} {...restProps}>
             {items
                 ? items.map((item: NextLiquidGlassSwitchItem) =>
                       item.href ? (

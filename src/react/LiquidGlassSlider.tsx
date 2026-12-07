@@ -1,7 +1,7 @@
 import {
     forwardRef,
+    useCallback,
     useEffect,
-    useImperativeHandle,
     useRef,
     type InputHTMLAttributes,
 } from "react";
@@ -55,20 +55,44 @@ export const LiquidGlassSlider = forwardRef<HTMLInputElement, LiquidGlassSliderP
             coalesce,
             sceneElement,
             sceneCanvas,
+            injectStyles,
+            styleNonce,
             onEngineChange,
             value,
             disabled,
             min,
             max,
             step,
+            className,
+            style,
             ...restProps
         },
         ref,
     ) {
         const inputRef = useRef<HTMLInputElement | null>(null);
-        useImperativeHandle(ref, () => inputRef.current as HTMLInputElement);
+        const setMergedRef = useCallback(
+            (node: HTMLInputElement | null) => {
+                inputRef.current = node;
+                if (typeof ref === "function") {
+                    const cleanup: unknown = ref(node);
+                    if (node !== null && typeof cleanup === "function") {
+                        const cleanupCallback = cleanup as () => void;
+                        return () => {
+                            inputRef.current = null;
+                            cleanupCallback();
+                        };
+                    }
+                    return;
+                }
+                if (ref) {
+                    ref.current = node;
+                }
+            },
+            [ref],
+        );
 
         const { refresh } = useGlassSlider(inputRef, {
+            value,
             orientation,
             onChange: (nextVal, inputEl) => {
                 onChange?.(nextVal, inputEl);
@@ -110,6 +134,8 @@ export const LiquidGlassSlider = forwardRef<HTMLInputElement, LiquidGlassSliderP
             coalesce,
             sceneElement,
             sceneCanvas,
+            injectStyles,
+            styleNonce,
             onEngineChange,
         });
 
@@ -122,11 +148,15 @@ export const LiquidGlassSlider = forwardRef<HTMLInputElement, LiquidGlassSliderP
             refresh();
         }, [value, min, max, step, disabled, refresh]);
 
+        const hostStyle = style ? { display: "block", ...style } : { display: "contents" };
+        const inputClassName = className ? `lg-slider-native ${className}` : "lg-slider-native";
+
         return (
-            <span className="lg-slider-host" style={{ display: "contents" }}>
+            <span className="lg-slider-host" style={hostStyle}>
                 <input
-                    ref={inputRef}
+                    ref={setMergedRef}
                     type="range"
+                    className={inputClassName}
                     value={value}
                     onChange={value !== undefined ? () => {} : undefined}
                     disabled={disabled}

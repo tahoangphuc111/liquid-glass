@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
-    computeMergedOptionPatch,
     mergeGlassOptions,
     serializeLightTiltKey,
 } from "../core/config.js";
@@ -10,19 +9,18 @@ import type {
     LiquidGlassInstance,
     LiquidGlassOptions,
 } from "../core/types.js";
-import { useLiquidGlassContext } from "./context.js";
+import {
+    computeStructuralOptionPatch,
+    resolveContextSceneTargets,
+    serializeDragBoundsKey,
+    useLiquidGlassContext,
+} from "./context.js";
 
 export interface UseLiquidGlassResult {
     engine: GlassEngine;
     refresh: () => void;
     setLightTilt: (horizontal: number, vertical: number) => void;
     setDragOffset: (offsetX: number, offsetY: number, animate?: boolean) => void;
-}
-
-function serializeDragBoundsKey(bounds: LiquidGlassOptions["dragBounds"]): string | HTMLElement | undefined {
-    if (!bounds || typeof bounds === "string") return bounds;
-    if ("nodeType" in bounds) return bounds;
-    return `${bounds.minX ?? ""}|${bounds.maxX ?? ""}|${bounds.minY ?? ""}|${bounds.maxY ?? ""}`;
 }
 
 export function useLiquidGlass(
@@ -34,27 +32,27 @@ export function useLiquidGlass(
     const prevMergedOptionsRef = useRef<LiquidGlassOptions | null>(null);
     const [engine, setEngine] = useState<GlassEngine>("css");
 
-    const sceneElement = options.sceneElement ?? context?.sceneElement ?? null;
-    const sceneCanvas =
-        options.sceneCanvas ??
-        (options.sceneElement && options.sceneElement !== context?.sceneElement
-            ? null
-            : context?.sceneCanvas) ??
-        null;
+    const { sceneElement, sceneCanvas } = resolveContextSceneTargets(options, context);
     const onEngineChangeRef = useRef(options.onEngineChange);
     onEngineChangeRef.current = options.onEngineChange;
+    const defaultOnEngineChangeRef = useRef(context?.defaults?.onEngineChange);
+    defaultOnEngineChangeRef.current = context?.defaults?.onEngineChange;
     const onDragChangeRef = useRef(options.onDragChange);
     onDragChangeRef.current = options.onDragChange;
+    const defaultOnDragChangeRef = useRef(context?.defaults?.onDragChange);
+    defaultOnDragChangeRef.current = context?.defaults?.onDragChange;
 
     const handleDragChange = useCallback(
         (offsetX: number, offsetY: number, isDragging: boolean) => {
-            onDragChangeRef.current?.(offsetX, offsetY, isDragging);
+            const dragCallback = onDragChangeRef.current ?? defaultOnDragChangeRef.current;
+            dragCallback?.(offsetX, offsetY, isDragging);
         },
         [],
     );
     const handleEngineChange = useCallback((nextEngine: GlassEngine) => {
         setEngine(nextEngine);
-        onEngineChangeRef.current?.(nextEngine);
+        const engineCallback = onEngineChangeRef.current ?? defaultOnEngineChangeRef.current;
+        engineCallback?.(nextEngine);
     }, []);
 
     const latestMergedOptionsRef = useRef<LiquidGlassOptions>({});
@@ -82,7 +80,7 @@ export function useLiquidGlass(
             prevMergedOptionsRef.current = mergedOptions;
             setEngine(instance.engine);
         } else {
-            const patch = computeMergedOptionPatch(prevMergedOptionsRef.current, mergedOptions);
+            const patch = computeStructuralOptionPatch(prevMergedOptionsRef.current, mergedOptions);
             prevMergedOptionsRef.current = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instanceRef.current.update(patch);
@@ -92,10 +90,21 @@ export function useLiquidGlass(
     }, [targetRef]);
 
     useEffect(() => {
-        if ((options.engine ?? context?.defaults?.engine) === "webgl" && context && !context.sceneCanvas) {
+        const hasExplicitScene = Boolean(
+            options.sceneElement ||
+                options.sceneCanvas ||
+                context?.defaults?.sceneElement ||
+                context?.defaults?.sceneCanvas,
+        );
+        if (
+            (options.engine ?? context?.defaults?.engine) === "webgl" &&
+            !hasExplicitScene &&
+            context &&
+            !context.sceneCanvas
+        ) {
             context.requestSceneCapture();
         }
-    }, [options.engine, context]);
+    }, [options.engine, options.sceneElement, options.sceneCanvas, context]);
 
     const tiltKey = serializeLightTiltKey(options.lightTilt);
     const dragBoundsKey = serializeDragBoundsKey(options.dragBounds);
@@ -138,6 +147,8 @@ export function useLiquidGlass(
         options.draggable,
         dragBoundsKey,
         options.coalesce,
+        options.injectStyles,
+        options.styleNonce,
         sceneCanvas,
         sceneElement,
     ]);

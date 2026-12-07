@@ -95,6 +95,11 @@ function ensureNodeBounds(node: InternalNodeState): boolean {
     node.height = bounds.height;
     node.radius = bounds.radius;
     node.bezel = bounds.bezel;
+    node.notifiedLeft = bounds.left;
+    node.notifiedTop = bounds.top;
+    node.notifiedWidth = bounds.width;
+    node.notifiedHeight = bounds.height;
+    node.notifiedRadius = bounds.radius;
     if (node.width < 2 || node.height < 2) return false;
     currentGeometryEpoch += 1;
     spatialGrid?.update(node);
@@ -133,6 +138,11 @@ interface InternalNodeState {
     height: number;
     radius: number;
     bezel: number;
+    notifiedLeft: number;
+    notifiedTop: number;
+    notifiedWidth: number;
+    notifiedHeight: number;
+    notifiedRadius: number;
     boundsProbed: boolean;
     gridLevel: 0 | 1 | 2;
     gridFirstX: number;
@@ -905,6 +915,8 @@ export function clearCoalescenceGeometry(element: HTMLElement): void {
     markNodeBoundsProbed(node);
     node.width = 0;
     node.height = 0;
+    node.notifiedWidth = 0;
+    node.notifiedHeight = 0;
     node.lastSnapshot = null;
     if (hadBounds) currentGeometryEpoch += 1;
     spatialGrid?.remove(node);
@@ -991,6 +1003,11 @@ export function registerCoalescenceParticipant(participant: CoalescenceParticipa
         height: 0,
         radius: 18,
         bezel: 14,
+        notifiedLeft: 0,
+        notifiedTop: 0,
+        notifiedWidth: 0,
+        notifiedHeight: 0,
+        notifiedRadius: 18,
         boundsProbed: false,
         gridLevel: 0,
         gridFirstX: 0,
@@ -1068,24 +1085,40 @@ export function syncCoalescenceGeometry(
         node.snapshotDirty = true;
         if (!notifyPeers || participantNodes.size < 2) {
             currentGeometryEpoch += 1;
+            node.notifiedLeft = left;
+            node.notifiedTop = top;
+            node.notifiedWidth = width;
+            node.notifiedHeight = height;
+            node.notifiedRadius = radius;
         }
     }
     if (boundsChanged) spatialGrid?.update(node);
 
     if (!notifyPeers || participantNodes.size < 2) return;
 
+    const notifiedLeft = node.notifiedLeft;
+    const notifiedTop = node.notifiedTop;
+    const notifiedWidth = node.notifiedWidth;
+    const notifiedHeight = node.notifiedHeight;
+    const notifiedRadius = node.notifiedRadius;
     const moved =
-        Math.abs(left - prevLeft) > 0.25 ||
-        Math.abs(top - prevTop) > 0.25 ||
-        Math.abs(width - prevWidth) > 0.5 ||
-        Math.abs(height - prevHeight) > 0.5;
+        Math.abs(left - notifiedLeft) > 0.25 ||
+        Math.abs(top - notifiedTop) > 0.25 ||
+        Math.abs(width - notifiedWidth) > 0.5 ||
+        Math.abs(height - notifiedHeight) > 0.5;
     if (!moved && !opticalChanged && motionImpulse <= 0) return;
 
-    const hasPrevBounds = prevWidth >= 2 && prevHeight >= 2;
-    const unionLeft = hasPrevBounds ? Math.min(prevLeft, left) : left;
-    const unionTop = hasPrevBounds ? Math.min(prevTop, top) : top;
-    const unionRight = hasPrevBounds ? Math.max(prevLeft + prevWidth, left + width) : left + width;
-    const unionBottom = hasPrevBounds ? Math.max(prevTop + prevHeight, top + height) : top + height;
+    node.notifiedLeft = left;
+    node.notifiedTop = top;
+    node.notifiedWidth = width;
+    node.notifiedHeight = height;
+    node.notifiedRadius = radius;
+
+    const hasPrevBounds = notifiedWidth >= 2 && notifiedHeight >= 2;
+    const unionLeft = hasPrevBounds ? Math.min(notifiedLeft, left) : left;
+    const unionTop = hasPrevBounds ? Math.min(notifiedTop, top) : top;
+    const unionRight = hasPrevBounds ? Math.max(notifiedLeft + notifiedWidth, left + width) : left + width;
+    const unionBottom = hasPrevBounds ? Math.max(notifiedTop + notifiedHeight, top + height) : top + height;
     const notifyRange = DEFAULT_INTERACTION_RANGE_PX + 8;
 
     const epoch = ++currentNotifyEpoch;
@@ -1120,7 +1153,7 @@ export function syncCoalescenceGeometry(
                 notifyRange,
             ) ||
             (hasPrevBounds && isWithinRoundedGap(
-                prevLeft, prevTop, prevWidth, prevHeight, prevRadius,
+                notifiedLeft, notifiedTop, notifiedWidth, notifiedHeight, notifiedRadius,
                 candidate.left, candidate.top, candidate.width, candidate.height, candidate.radius,
                 notifyRange,
             ))
@@ -1135,13 +1168,13 @@ export function syncCoalescenceGeometry(
         participantNodes.size >= GRID_MIN_PARTICIPANTS &&
         hasPrevBounds &&
         exceedsAxialRange(
-            left, top, width, height, prevLeft, prevTop, prevWidth, prevHeight, notifyRange * 2,
+            left, top, width, height, notifiedLeft, notifiedTop, notifiedWidth, notifiedHeight, notifyRange * 2,
         )
     ) {
-        const oldLeft = prevLeft - notifyRange;
-        const oldTop = prevTop - notifyRange;
-        const oldRight = prevLeft + prevWidth + notifyRange;
-        const oldBottom = prevTop + prevHeight + notifyRange;
+        const oldLeft = notifiedLeft - notifyRange;
+        const oldTop = notifiedTop - notifyRange;
+        const oldRight = notifiedLeft + notifiedWidth + notifyRange;
+        const oldBottom = notifiedTop + notifiedHeight + notifyRange;
         const newLeft = left - notifyRange;
         const newTop = top - notifyRange;
         const newRight = left + width + notifyRange;
@@ -1154,7 +1187,7 @@ export function syncCoalescenceGeometry(
         const newFirstY = Math.floor(newTop * INV_GRID_CELL_SIZE);
         const newLastX = Math.floor(newRight * INV_GRID_CELL_SIZE);
         const newLastY = Math.floor(newBottom * INV_GRID_CELL_SIZE);
-        const safePrevR = Math.max(0, Math.min(prevRadius, prevWidth * 0.5, prevHeight * 0.5));
+        const safePrevR = Math.max(0, Math.min(notifiedRadius, notifiedWidth * 0.5, notifiedHeight * 0.5));
         const oldBound = notifyRange + safePrevR;
         const safeNewR = Math.max(0, Math.min(radius, width * 0.5, height * 0.5));
         const newBound = notifyRange + safeNewR;
@@ -1162,8 +1195,8 @@ export function syncCoalescenceGeometry(
         grid.forEachInBounds(
             oldFirstX, oldFirstY, oldLastX, oldLastY,
             oldLeft, oldTop, oldRight, oldBottom, inspectCandidate,
-            prevLeft + safePrevR, prevTop + safePrevR,
-            prevLeft + prevWidth - safePrevR, prevTop + prevHeight - safePrevR,
+            notifiedLeft + safePrevR, notifiedTop + safePrevR,
+            notifiedLeft + notifiedWidth - safePrevR, notifiedTop + notifiedHeight - safePrevR,
             oldBound * oldBound * (1 + 1e-12),
         );
         grid.forEachInBounds(
@@ -1348,8 +1381,8 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
             }
         }
         const selected = sameSelection ? null : new Array<InternalNodeState>(selectedCount);
-        const nextSlot: 0 | 1 = selfNode.bufferSlot === 0 ? 1 : 0;
-        selfNode.bufferSlot = nextSlot;
+        const previousSlot = selfNode.bufferSlot;
+        const nextSlot: 0 | 1 = previousSlot === 0 ? 1 : 0;
         let peers = selfNode.peerBuffers[nextSlot];
         if (!peers) {
             peers = new Array<MutableCoalescencePeer>(selectedCount);
@@ -1407,6 +1440,41 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
             normalizedGap * normalizedGap * normalizedGap * (normalizedGap * (normalizedGap * 6 - 15) + 10);
         const interferenceIntensity = 1 - quinticFalloff;
         const requiredBleedPx = Math.min(MAX_CANVAS_BLEED_PX, Math.ceil(12 + interferenceIntensity * 12));
+
+        const previousSnapshot = selfNode.lastSnapshot;
+        if (
+            previousSnapshot !== null &&
+            previousSnapshot.requiredBleedPx === requiredBleedPx &&
+            previousSnapshot.interferenceIntensity === interferenceIntensity &&
+            previousSnapshot.peers.length === selectedCount
+        ) {
+            let matchesPrevious = true;
+            for (let idx = 0; idx < selectedCount; idx += 1) {
+                const previousPeer = previousSnapshot.peers[idx]!;
+                const candidatePeer = peers[idx]!;
+                if (
+                    previousPeer.relCenterX !== candidatePeer.relCenterX ||
+                    previousPeer.relCenterY !== candidatePeer.relCenterY ||
+                    previousPeer.halfWidth !== candidatePeer.halfWidth ||
+                    previousPeer.halfHeight !== candidatePeer.halfHeight ||
+                    previousPeer.radius !== candidatePeer.radius ||
+                    previousPeer.mergeRadius !== candidatePeer.mergeRadius ||
+                    previousPeer.wavePhase !== candidatePeer.wavePhase ||
+                    previousPeer.priorityWinsTie !== candidatePeer.priorityWinsTie
+                ) {
+                    matchesPrevious = false;
+                    break;
+                }
+            }
+            if (matchesPrevious) {
+                selfNode.snapshotDirty = false;
+                selfNode.lastSnapshotEpoch = currentGeometryEpoch;
+                selfNode.lastSnapshotWaveEpoch = selfNode.waveEpoch;
+                return previousSnapshot;
+            }
+        }
+
+        selfNode.bufferSlot = nextSlot;
         let snapshot = selfNode.snapshotBuffers[nextSlot];
         if (!snapshot) {
             snapshot = { peers, interferenceIntensity, requiredBleedPx };

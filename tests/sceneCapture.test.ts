@@ -1604,4 +1604,262 @@ describe("sceneCapture upgrades and visibility gating", () => {
             vi.useRealTimers();
         }
     });
+
+    it("scales box-shadow blur and offsets by capture scale, aligns ancestor background images, and collapses single-line whitespace", () => {
+        const ancestor = document.createElement("div");
+        ancestor.style.backgroundImage = "linear-gradient(to bottom right in oklch, #ff0000 +1e1%, #0000ff +9e1%)";
+        const scene = document.createElement("div");
+
+        const shadowCard = document.createElement("div");
+        shadowCard.style.backgroundColor = "rgb(255, 255, 255)";
+        shadowCard.style.boxShadow = "6px 8px 10px rgba(0, 0, 0, 0.4), inset 3px 4px 5px rgba(0, 0, 0, 0.2)";
+
+        const webkitText = document.createElement("span");
+        webkitText.style.backgroundColor = "rgb(11, 22, 33)";
+        webkitText.style.backgroundImage = "linear-gradient(90deg, #ff0000, #0000ff)";
+        webkitText.textContent = "WebKit   \n   Gradient   Text";
+
+        const origGetComputedStyle = window.getComputedStyle.bind(window);
+        vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+            const computed = origGetComputedStyle(el, pseudo);
+            if (el === webkitText) {
+                return new Proxy(computed, {
+                    get(target, prop, receiver) {
+                        if (prop === "backgroundClip") return "border-box";
+                        if (prop === "webkitBackgroundClip") return "text";
+                        const value = Reflect.get(target, prop, receiver);
+                        return typeof value === "function" ? value.bind(target) : value;
+                    },
+                });
+            }
+            return computed;
+        });
+
+        const preSpan = document.createElement("pre");
+        preSpan.style.whiteSpace = "pre";
+        preSpan.textContent = "keep   spaces";
+
+        scene.append(shadowCard, webkitText, preSpan);
+        ancestor.appendChild(scene);
+        document.body.appendChild(ancestor);
+
+        setRect(ancestor, 400, 200, 0, 0);
+        setRect(scene, 200, 100, 50, 40);
+        setRect(shadowCard, 80, 40, 60, 50);
+        setRect(webkitText, 120, 20, 60, 95);
+        setRect(preSpan, 100, 20, 60, 115);
+
+        const recordedShadows: Array<{ blur: number; offsetX: number; offsetY: number }> = [];
+        const linearGradients: Array<[number, number, number, number]> = [];
+        const solidFills: string[] = [];
+        const drawnTexts: string[] = [];
+
+        const mockCtx = createMockCanvas2dContext();
+        mockCtx.restore = vi.fn(() => {
+            mockCtx.shadowBlur = 0;
+            mockCtx.shadowOffsetX = 0;
+            mockCtx.shadowOffsetY = 0;
+            mockCtx.shadowColor = "rgba(0,0,0,0)";
+        });
+        mockCtx.fillRect = vi.fn(() => {
+            if (mockCtx.shadowBlur > 0) {
+                recordedShadows.push({
+                    blur: mockCtx.shadowBlur,
+                    offsetX: mockCtx.shadowOffsetX,
+                    offsetY: mockCtx.shadowOffsetY,
+                });
+            }
+            if (typeof mockCtx.fillStyle === "string") {
+                solidFills.push(mockCtx.fillStyle);
+            }
+        });
+        mockCtx.fill = vi.fn(() => {
+            if (mockCtx.shadowBlur > 0) {
+                recordedShadows.push({
+                    blur: mockCtx.shadowBlur,
+                    offsetX: mockCtx.shadowOffsetX,
+                    offsetY: mockCtx.shadowOffsetY,
+                });
+            }
+        });
+        mockCtx.createLinearGradient = vi.fn((x0: number, y0: number, x1: number, y1: number) => {
+            linearGradients.push([x0, y0, x1, y1]);
+            return { addColorStop: vi.fn() };
+        });
+        mockCtx.fillText = vi.fn((text: string) => {
+            drawnTexts.push(text);
+        });
+
+        const range = {
+            setStart: vi.fn(),
+            setEnd: vi.fn(),
+            getClientRects: () => [new DOMRect(60, 95, 120, 20)],
+        } as unknown as Range;
+
+        const outCanvas = document.createElement("canvas");
+        mockCtx.canvas = outCanvas;
+        vi.spyOn(outCanvas, "getContext").mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+
+        expect(captureDomToCanvas(scene, outCanvas, range, 2, 0)).toBe(true);
+
+        expect(recordedShadows.length).toBeGreaterThanOrEqual(2);
+        const outerShadow = recordedShadows[0]!;
+        expect(outerShadow.blur).toBeCloseTo(20, 4);
+        expect(outerShadow.offsetY).toBeCloseTo(16, 4);
+        expect(outerShadow.offsetX).toBeCloseTo((6 - (4096 + 1024)) * 2, 4);
+        const insetShadow = recordedShadows[1]!;
+        expect(insetShadow.blur).toBeCloseTo(10, 4);
+        expect(insetShadow.offsetX).toBeCloseTo(6, 4);
+        expect(insetShadow.offsetY).toBeCloseTo(8, 4);
+
+        const ancestorGrad = linearGradients[0]!;
+        const gradDx = ancestorGrad[2] - ancestorGrad[0];
+        const gradDy = ancestorGrad[3] - ancestorGrad[1];
+        expect(gradDx / gradDy).toBeCloseTo(200 / 400, 4);
+        expect((ancestorGrad[0] + ancestorGrad[2]) * 0.5).toBeCloseTo(-50 + 200, 4);
+        expect((ancestorGrad[1] + ancestorGrad[3]) * 0.5).toBeCloseTo(-40 + 100, 4);
+
+        expect(solidFills).not.toContain("rgb(11, 22, 33)");
+
+        expect(drawnTexts).toContain("WebKit Gradient Text");
+        expect(drawnTexts).toContain("keep   spaces");
+    });
+
+    it("resolves px object-position when content matches box size, uses mediaRect when untransformed, guards zero-size SVG, skips tainted media/canvas, and upgrades rounded shared capture on resume", async () => {
+        const scene = document.createElement("div");
+
+        const fittedImg = document.createElement("img");
+        fittedImg.style.objectFit = "contain";
+        fittedImg.style.objectPosition = "14px 9px";
+        Object.defineProperties(fittedImg, {
+            complete: { value: true },
+            naturalWidth: { value: 100 },
+            naturalHeight: { value: 100 },
+            offsetWidth: { value: 300 },
+            offsetHeight: { value: 300 },
+        });
+
+        const crossOriginVideo = document.createElement("video");
+        Object.defineProperties(crossOriginVideo, {
+            src: { value: "https://cross-origin.example/video.mp4" },
+            currentSrc: { value: "https://cross-origin.example/video.mp4" },
+            readyState: { value: 2 },
+            videoWidth: { value: 160 },
+            videoHeight: { value: 90 },
+        });
+
+        const crossOriginImg = document.createElement("img");
+        Object.defineProperties(crossOriginImg, {
+            src: { value: "https://cross-origin.example/no-cors.png" },
+            currentSrc: { value: "https://cross-origin.example/no-cors.png" },
+            complete: { value: true },
+            naturalWidth: { value: 100 },
+            naturalHeight: { value: 100 },
+        });
+
+        const taintedChildCanvas = document.createElement("canvas");
+        taintedChildCanvas.width = 40;
+        taintedChildCanvas.height = 40;
+
+        const brokenSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        brokenSvg.setAttribute("width", "32");
+        brokenSvg.setAttribute("height", "32");
+
+        scene.append(fittedImg, crossOriginVideo, crossOriginImg, taintedChildCanvas, brokenSvg);
+        document.body.appendChild(scene);
+
+        setRect(scene, 300, 300, 0, 0);
+        setRect(fittedImg, 100, 100, 10, 10);
+        setRect(crossOriginVideo, 100, 60, 120, 10);
+        setRect(crossOriginImg, 80, 80, 10, 130);
+        setRect(taintedChildCanvas, 40, 40, 120, 130);
+        setRect(brokenSvg, 32, 32, 200, 130);
+
+        const createdImages: Array<{
+            src: string;
+            crossOrigin: string;
+            onload: (() => void) | null;
+            onerror: (() => void) | null;
+            complete: boolean;
+            naturalWidth: number;
+            naturalHeight: number;
+        }> = [];
+        class ZeroSizeMockImage {
+            src = "";
+            crossOrigin = "";
+            onload: (() => void) | null = null;
+            onerror: (() => void) | null = null;
+            complete = false;
+            naturalWidth = 0;
+            naturalHeight = 0;
+            constructor() {
+                createdImages.push(this);
+            }
+        }
+        globalThis.Image = ZeroSizeMockImage as unknown as typeof Image;
+        Object.defineProperty(URL, "createObjectURL", {
+            configurable: true,
+            value: vi.fn(() => "blob:broken-svg"),
+        });
+        Object.defineProperty(URL, "revokeObjectURL", {
+            configurable: true,
+            value: vi.fn(),
+        });
+
+        const outCanvas = document.createElement("canvas");
+        const outCtx = Object.assign(createMockCanvas2dContext(), {
+            canvas: outCanvas,
+            getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4) })),
+        });
+        const probeCtx = Object.assign(createMockCanvas2dContext(), {
+            clearRect: vi.fn(),
+            getImageData: vi.fn(() => {
+                throw new DOMException("Tainted canvas", "SecurityError");
+            }),
+        });
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+            return (this === outCanvas ? outCtx : probeCtx) as unknown as CanvasRenderingContext2D;
+        });
+
+        const onAsyncReady = vi.fn();
+        expect(captureDomToCanvas(scene, outCanvas, document.createRange(), 1, 0, null, onAsyncReady)).toBe(true);
+
+        expect(outCtx.drawImage).toHaveBeenCalledTimes(1);
+        const imgDrawCall = outCtx.drawImage.mock.calls[0]!;
+        expect(imgDrawCall[0]).toBe(fittedImg);
+        expect(imgDrawCall[1]).toBeCloseTo(-50 + 14, 4);
+        expect(imgDrawCall[2]).toBeCloseTo(-50 + 9, 4);
+        expect(imgDrawCall[3]).toBeCloseTo(100, 4);
+        expect(imgDrawCall[4]).toBeCloseTo(100, 4);
+
+        const drawnTargets = outCtx.drawImage.mock.calls.map((call) => call[0]);
+        expect(drawnTargets).not.toContain(crossOriginVideo);
+        expect(drawnTargets).not.toContain(crossOriginImg);
+        expect(drawnTargets).not.toContain(taintedChildCanvas);
+
+        const svgImage = createdImages.find((img) => img.src === "blob:broken-svg")!;
+        expect(svgImage).toBeDefined();
+        svgImage.onload?.();
+        expect(onAsyncReady).not.toHaveBeenCalled();
+
+        vi.useFakeTimers();
+        const sharedSource = document.body.appendChild(document.createElement("section"));
+        setRect(sharedSource, 200, 100);
+        const lowRounded = acquireSharedSceneCapture(sharedSource, () => ({ pixelRatio: 0.5, radius: 12 }));
+        const autoRounded = acquireSharedSceneCapture(sharedSource, () => ({ radius: 12 }));
+        try {
+            autoRounded.setActive?.(false);
+            await vi.advanceTimersByTimeAsync(32);
+            expect(lowRounded.canvas?.width).toBe(100);
+
+            autoRounded.setActive?.(true);
+            await vi.advanceTimersByTimeAsync(32);
+            const expectedAuto = resolveCaptureDimensions(200, 100, undefined, 12).texWidth;
+            expect(lowRounded.canvas?.width).toBe(expectedAuto);
+        } finally {
+            lowRounded.destroy();
+            autoRounded.destroy();
+            vi.useRealTimers();
+        }
+    });
 });

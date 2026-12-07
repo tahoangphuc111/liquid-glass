@@ -1,21 +1,52 @@
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { defineConfig } from "tsup";
+import {
+    compactCssSafely,
+    ensureUseClientDirective,
+    findClientBundleFiles,
+} from "./scripts/build-packaging.js";
 
-const CLIENT_ENTRY_FILES = [
-    "react/index.js",
-    "react/index.cjs",
-    "next/index.js",
-    "next/index.cjs",
-];
-
-function ensureUseClientDirective(filePath: string): void {
-    const content = readFileSync(filePath, "utf8");
-    if (content.startsWith('"use client";') || content.startsWith("'use client';")) {
-        return;
-    }
-    writeFileSync(filePath, `"use client";\n${content}`, "utf8");
-}
+const rawCssPlugin = {
+    name: "raw-css",
+    setup(build: {
+        onResolve: (
+            options: { filter: RegExp },
+            callback: (args: { path: string; resolveDir: string }) => {
+                path: string;
+                namespace: string;
+                pluginData: { filePath: string };
+            },
+        ) => void;
+        onLoad: (
+            options: { filter: RegExp; namespace: string },
+            callback: (args: { pluginData?: { filePath: string } }) => {
+                contents: string;
+                loader: "js";
+                watchFiles: string[];
+            },
+        ) => void;
+    }) {
+        build.onResolve({ filter: /\.css\?raw$/ }, (args) => {
+            const cleanPath = args.path.slice(0, -"?raw".length);
+            const filePath = path.resolve(args.resolveDir, cleanPath);
+            return {
+                path: `${filePath}.raw-inline`,
+                namespace: "raw-css",
+                pluginData: { filePath },
+            };
+        });
+        build.onLoad({ filter: /.*/, namespace: "raw-css" }, (args) => {
+            const filePath = args.pluginData!.filePath;
+            const css = readFileSync(filePath, "utf8");
+            return {
+                contents: `export default ${JSON.stringify(compactCssSafely(css))};`,
+                loader: "js",
+                watchFiles: [filePath],
+            };
+        });
+    },
+};
 
 export default defineConfig({
     entry: {
@@ -32,6 +63,7 @@ export default defineConfig({
     splitting: true,
     target: "es2022",
     external: ["next", "react", "react-dom", "react/jsx-runtime", "vue"],
+    esbuildPlugins: [rawCssPlugin],
     esbuildOptions(options) {
         options.jsx = "automatic";
     },
@@ -39,8 +71,8 @@ export default defineConfig({
         const distDir = path.resolve("dist");
         mkdirSync(distDir, { recursive: true });
         copyFileSync(path.resolve("src/styles.css"), path.join(distDir, "styles.css"));
-        for (const relativePath of CLIENT_ENTRY_FILES) {
-            ensureUseClientDirective(path.join(distDir, relativePath));
+        for (const clientFilePath of findClientBundleFiles(distDir)) {
+            ensureUseClientDirective(clientFilePath);
         }
     },
 });

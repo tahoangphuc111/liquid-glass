@@ -1,8 +1,10 @@
-import { defineComponent, h, ref, watch, type PropType, type VNodeChild } from "vue";
+import { defineComponent, h, onUpdated, ref, watch, type PropType, type VNodeChild } from "vue";
+import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type {
     GlassCornerStyle,
     GlassRefractionDirection,
     LiquidGlassSwitchLayerOptions,
+    GlassDragBounds,
     GlassDragMode,
     GlassEngine,
     GlassEngineMode,
@@ -12,6 +14,7 @@ import type {
     GlassSwitchOrientation,
     GlassTheme,
 } from "../core/types.js";
+import { useLiquidGlassContext } from "./context.js";
 import { useGlassSwitch } from "./useGlassSwitch.js";
 
 export interface LiquidGlassSwitchItem {
@@ -190,6 +193,10 @@ export const LiquidGlassSwitch = defineComponent({
             type: [Boolean, String] as PropType<GlassDragMode | undefined>,
             default: undefined,
         },
+        dragBounds: {
+            type: [String, Object] as PropType<GlassDragBounds | undefined>,
+            default: undefined,
+        },
         coalesce: {
             type: Boolean as PropType<boolean | undefined>,
             default: undefined,
@@ -202,14 +209,23 @@ export const LiquidGlassSwitch = defineComponent({
             type: Object as PropType<HTMLCanvasElement | null>,
             default: undefined,
         },
+        injectStyles: {
+            type: Boolean as PropType<boolean | undefined>,
+            default: undefined,
+        },
+        styleNonce: {
+            type: String,
+            default: undefined,
+        },
     },
     emits: {
         "update:modelValue": (_value: string) => true,
         change: (_value: string, _index: number, _itemElement: HTMLElement) => true,
         engineChange: (_engine: GlassEngine) => true,
     },
-    setup(props, { slots, emit }) {
+    setup(props, { slots, emit, attrs }) {
         const containerRef = ref<HTMLElement | null>(null);
+        const context = useLiquidGlassContext();
 
         const { refresh } = useGlassSwitch(containerRef, () => ({
             value: props.modelValue ?? props.value,
@@ -250,14 +266,20 @@ export const LiquidGlassSwitch = defineComponent({
             abbeNumber: props.abbeNumber,
             interactive: props.interactive,
             draggable: props.draggable,
+            dragBounds: props.dragBounds,
             coalesce: props.coalesce,
             sceneElement: props.sceneElement,
             sceneCanvas: props.sceneCanvas,
+            injectStyles: props.injectStyles,
+            styleNonce: props.styleNonce,
             onChange: (nextValue, nextIndex, itemElement) => {
                 emit("update:modelValue", nextValue);
                 emit("change", nextValue, nextIndex, itemElement);
             },
-            onEngineChange: (nextEngine) => emit("engineChange", nextEngine),
+            onEngineChange: (nextEngine) => {
+                emit("engineChange", nextEngine);
+                context?.defaults.value?.onEngineChange?.(nextEngine);
+            },
         }));
 
         watch(
@@ -267,6 +289,21 @@ export const LiquidGlassSwitch = defineComponent({
             },
             { deep: true, flush: "post" },
         );
+
+        watch(
+            () => attrs.class,
+            () => {
+                resyncGlassRuntimeClasses(containerRef.value);
+            },
+            { flush: "post", deep: true },
+        );
+
+        onUpdated(() => {
+            resyncGlassRuntimeClasses(containerRef.value);
+            if (!props.items) {
+                refresh();
+            }
+        });
 
         return () =>
             h(

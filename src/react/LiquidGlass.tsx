@@ -1,6 +1,8 @@
 import {
     forwardRef,
-    useImperativeHandle,
+    useCallback,
+    useEffect,
+    useLayoutEffect,
     useRef,
     type ComponentPropsWithoutRef,
     type ElementType,
@@ -8,8 +10,11 @@ import {
     type ReactElement,
     type ReactNode,
 } from "react";
+import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type { LiquidGlassOptions } from "../core/types.js";
 import { useLiquidGlass } from "./useLiquidGlass.js";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export type LiquidGlassProps<T extends ElementType = "div"> = LiquidGlassOptions & {
     as?: T;
@@ -63,13 +68,34 @@ const LiquidGlassImpl = forwardRef<HTMLElement, LiquidGlassProps<ElementType>>(
             coalesce,
             sceneElement,
             sceneCanvas,
+            injectStyles,
+            styleNonce,
             onEngineChange,
             ...restProps
         },
         ref,
     ) {
         const elRef = useRef<HTMLElement | null>(null);
-        useImperativeHandle(ref, () => elRef.current as HTMLElement);
+        const setMergedRef = useCallback(
+            (node: HTMLElement | null) => {
+                elRef.current = node;
+                if (typeof ref === "function") {
+                    const cleanup: unknown = ref(node);
+                    if (node !== null && typeof cleanup === "function") {
+                        const cleanupCallback = cleanup as () => void;
+                        return () => {
+                            elRef.current = null;
+                            cleanupCallback();
+                        };
+                    }
+                    return;
+                }
+                if (ref) {
+                    ref.current = node;
+                }
+            },
+            [ref],
+        );
 
         useLiquidGlass(elRef, {
             preset,
@@ -108,14 +134,20 @@ const LiquidGlassImpl = forwardRef<HTMLElement, LiquidGlassProps<ElementType>>(
             coalesce,
             sceneElement,
             sceneCanvas,
+            injectStyles,
+            styleNonce,
             onEngineChange,
         });
+
+        useIsomorphicLayoutEffect(() => {
+            resyncGlassRuntimeClasses(elRef.current);
+        }, [className, as]);
 
         const Component = (as ?? "div") as ElementType;
         const classes = className ? `lg-surface ${className}` : "lg-surface";
 
         return (
-            <Component ref={elRef} className={classes} {...restProps}>
+            <Component ref={setMergedRef} className={classes} {...restProps}>
                 {children}
             </Component>
         );

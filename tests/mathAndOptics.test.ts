@@ -44,8 +44,11 @@ import {
     buildSpringPropagator,
     createInteractiveSpring,
     evaluateSpringEnergy,
+    getCachedSpringPropagator,
     stepSpring,
 } from "../src/core/spring.js";
+import { getOpticalLutPeak, resolveRefractionBezel } from "../src/core/refractionBounds.js";
+import * as telemetry from "../src/core/telemetry.js";
 
 function decodeSignedLutWord(lut: Uint8Array, byteOffset: number): number {
     const encoded = (lut[byteOffset]! << 8) | lut[byteOffset + 1]!;
@@ -566,5 +569,145 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
             }
             expect(Math.abs(first - refPeak) / refPeak).toBeLessThan(1e-5);
         }
+    });
+
+    it("handles zero dt identity, huge-dt underdamped decay without NaN, reentrant spring callbacks, and burst-start telemetry", () => {
+        const underdampedParams = { stiffness: 320, gamma: 10 };
+        const zeroProp = buildSpringPropagator(0, underdampedParams);
+        expect(zeroProp.c00).toBe(1);
+        expect(zeroProp.c01).toBe(0);
+        expect(zeroProp.c10).toBe(0);
+        expect(zeroProp.c11).toBe(1);
+        expect(getCachedSpringPropagator(0, underdampedParams)).toEqual(zeroProp);
+
+        const hugeDtProp = buildSpringPropagator(1e200, underdampedParams);
+        expect(hugeDtProp.c00).toBe(0);
+        expect(hugeDtProp.c01).toBe(0);
+        expect(hugeDtProp.c10).toBe(0);
+        expect(hugeDtProp.c11).toBe(0);
+        expect(Number.isFinite(hugeDtProp.c00)).toBe(true);
+
+        const rafQueue: FrameRequestCallback[] = [];
+        const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+            rafQueue.push(cb);
+            return rafQueue.length;
+        });
+        vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+
+        let secondFrames = 0;
+        const secondSpring = createInteractiveSpring(
+            () => {
+                secondFrames++;
+            },
+            () => {},
+        );
+        let firstFrames = 0;
+        let restartCount = 0;
+        const firstSpring = createInteractiveSpring(
+            () => {
+                firstFrames++;
+                if (firstFrames === 1) {
+                    secondSpring.press();
+                }
+            },
+            () => {
+                if (restartCount === 0) {
+                    restartCount++;
+                    firstSpring.press();
+                }
+            },
+        );
+
+        try {
+            firstSpring.press();
+            expect(rafSpy).toHaveBeenCalledTimes(1);
+
+            rafQueue.shift()?.(16);
+            expect(firstFrames).toBe(1);
+            expect(secondFrames).toBe(0);
+            expect(rafQueue).toHaveLength(1);
+
+            rafQueue.shift()?.(32);
+            expect(secondFrames).toBe(1);
+            secondSpring.destroy();
+
+            firstSpring.release(false);
+            let now = 48;
+            for (let step = 0; step < 240 && restartCount === 0 && rafQueue.length > 0; step++) {
+                now += 16;
+                rafQueue.shift()?.(now);
+            }
+            expect(restartCount).toBe(1);
+            expect(rafQueue.length).toBeGreaterThan(0);
+            const framesAtRestart = firstFrames;
+            now += 16;
+            rafQueue.shift()?.(now);
+            expect(firstFrames).toBeGreaterThan(framesAtRestart);
+        } finally {
+            firstSpring.destroy();
+            secondSpring.destroy();
+        }
+
+        telemetry.resetTelemetryForTesting();
+        const burstQueue: FrameRequestCallback[] = [];
+        vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+            burstQueue.push(cb);
+            return burstQueue.length;
+        });
+        const burstSpring = createInteractiveSpring(() => {}, () => {});
+        try {
+            let nowMs = 1000;
+            for (let burstIndex = 0; burstIndex < 5; burstIndex++) {
+                nowMs += 5000;
+                burstSpring.press();
+                burstSpring.release(false);
+                for (let tick = 0; tick < 240 && burstQueue.length > 0; tick++) {
+                    burstQueue.shift()?.(nowMs);
+                    nowMs += 16;
+                }
+                expect(burstQueue).toHaveLength(0);
+            }
+            expect(telemetry.qualityTier).toBe(0);
+        } finally {
+            burstSpring.destroy();
+            telemetry.resetTelemetryForTesting();
+        }
+    });
+
+    it("strictly validates CSS color tokens, case-insensitive none, scientific notation, parens, and color-mix bounds", () => {
+        expect(parseCssColorToRgba("rgb(NONE 255 0 / NONE)")).toEqual([0, 1, 0, 0]);
+        expect(parseCssColorToRgba("hsl(1.2e2deg 1e2% 5e1%)")![1]).toBeCloseTo(1, 4);
+        expect(parseCssColorToRgba("color-mix(in srgb, red 2.5e1%, blue 7.5e1%)")![0]).toBeCloseTo(0.25, 4);
+        expect(parseCssColorToRgba("color-mix(in srgb, 2.5e1% red, 7.5e1% blue)")![0]).toBeCloseTo(0.25, 4);
+
+        expect(parseCssColorToRgba("rgb(foo, 0, 0)")).toBeNull();
+        expect(parseCssColorToRgba("rgb(255, 0, 0, bar)")).toBeNull();
+        expect(parseCssColorToRgba("rgb(255 0 0 / nope)")).toBeNull();
+        expect(parseCssColorToRgba("hsl(nope 100% 50%)")).toBeNull();
+        expect(parseCssColorToRgba("rgb(255, 0, 0))")).toBeNull();
+        expect(parseCssColorToRgba("rgb(255, 0, 0) + rgb(0, 0, 0)")).toBeNull();
+        expect(parseCssColorToRgba("color-mix(in srgb, red), blue)")).toBeNull();
+        expect(parseCssColorToRgba("color-mix(in srgb, red 120%, blue)")).toBeNull();
+        expect(parseCssColorToRgba("color-mix(in srgb, red -10%, blue)")).toBeNull();
+    });
+
+    it("guards non-finite inputs in medium/bezel/surface optics and trailing bytes in getOpticalLutPeak", () => {
+        const nanMedium = resolveGlassMedium(Number.NaN, 0.5, Number.POSITIVE_INFINITY, Number.NaN, Number.NaN);
+        expect(nanMedium.every((component) => Number.isFinite(component))).toBe(true);
+        const validAlphaNanColor = resolveGlassMedium(Number.NaN, 0.2, 0.8, 0.5, Number.NaN);
+        expect(validAlphaNanColor.every((component) => Number.isFinite(component))).toBe(true);
+
+        expect(resolveRefractionBezel(Number.NaN, 14)).toBe(1);
+        expect(resolveRefractionBezel(100, Number.NaN)).toBe(1);
+
+        const clampedNeg = evaluateOpticalProfile(-1.5, "convex_squircle", 1.5);
+        const clampedOver = evaluateOpticalProfile(2.5, "convex_squircle", 1.5);
+        const clampedNan = evaluateOpticalProfile(Number.NaN, "convex_squircle", 1.5);
+        expect(Number.isFinite(clampedNeg[0]) && Number.isFinite(clampedNeg[1])).toBe(true);
+        expect(Number.isFinite(clampedOver[0]) && Number.isFinite(clampedOver[1])).toBe(true);
+        expect(Number.isFinite(clampedNan[0]) && Number.isFinite(clampedNan[1])).toBe(true);
+
+        const neutralLut = new Uint8Array([127, 255, 127, 255, 0]);
+        expect(getOpticalLutPeak(neutralLut)).toBe(0);
     });
 });

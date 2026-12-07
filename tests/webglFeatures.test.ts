@@ -1516,4 +1516,89 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
             vi.useRealTimers();
         }
     });
+
+    it("releases scene texture storage when setSceneCanvas upload throws SecurityError", () => {
+        const { gl } = createMockGl();
+        gl.texSubImage2D = vi.fn();
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+
+        const cleanScene = document.createElement("canvas");
+        cleanScene.width = 200;
+        cleanScene.height = 100;
+        renderer.setSceneCanvas(cleanScene);
+        expect(renderer.hasSceneTexture).toBe(true);
+
+        vi.mocked(gl.texSubImage2D).mockImplementationOnce(() => {
+            throw new DOMException("Tainted canvas", "SecurityError");
+        });
+        expect(() => renderer.setSceneCanvas(cleanScene)).toThrow(/Tainted canvas/);
+        expect(renderer.hasSceneTexture).toBe(false);
+        expect(gl.deleteTexture).toHaveBeenCalled();
+        renderer.dispose();
+    });
+
+    it("re-uploads interior uHighlight uniform when blurRadiusPx changes while highlight stays constant", () => {
+        Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+        const { gl } = createMockGl();
+        const uHighlightUploads: Array<{ program: unknown; values: [number, number, number, number] }> = [];
+        const locMeta = new Map<unknown, { program: unknown; name: string }>();
+        let nextId = 1;
+        gl.getUniformLocation = vi.fn((prog: unknown, name: string) => {
+            const loc = { id: nextId++, name };
+            locMeta.set(loc, { program: prog, name });
+            return loc as unknown as WebGLUniformLocation;
+        });
+        const origUniform4f = gl.uniform4f.bind(gl);
+        gl.uniform4f = vi.fn((loc: WebGLUniformLocation | null, x: number, y: number, z: number, w: number) => {
+            const meta = locMeta.get(loc);
+            if (meta?.name === "uHighlight") {
+                uHighlightUploads.push({ program: meta.program, values: [x, y, z, w] });
+            }
+            return origUniform4f(loc, x, y, z, w);
+        });
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+        const mainProgram = vi.mocked(gl.createProgram).mock.results[0]!.value;
+
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 400;
+        sceneCanvas.height = 400;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        const sharedFrame: GlassFrameParams = {
+            width: 400,
+            height: 260,
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 1,
+            hollow: true,
+            hollowBlur: 12,
+            surface: "convex_squircle",
+            tintColor: [1, 1, 1],
+            tintOpacity: 0.12,
+            highlight: 0.72,
+            pixelRatio: 2,
+            sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.5 },
+        };
+
+        renderer.render(sharedFrame);
+        expect(uHighlightUploads.some((entry) => entry.program !== mainProgram)).toBe(true);
+        uHighlightUploads.length = 0;
+
+        renderer.render({ ...sharedFrame, blur: 6 });
+        const interiorBlurUpload = uHighlightUploads.find(
+            (entry) =>
+                entry.program !== mainProgram &&
+                entry.values[0] === 0.72 &&
+                Math.abs(entry.values[3] - 6 * 2.2) < 1e-5,
+        );
+        expect(interiorBlurUpload).toBeDefined();
+        renderer.dispose();
+    });
 });

@@ -10,7 +10,7 @@ On desktop Chromium it uses a WASM SIMD displacement filter (`wasm-svg`). On mob
 npm install @tahoangphuc111/liquid-glass
 ```
 
-Import the stylesheet once in your app entry or root layout:
+Base CSS is bundled and auto-injected on first use (deduplicated automatically if `@tahoangphuc111/liquid-glass/styles.css` is already loaded). For SSR zero-FOUC or strict CSP without inline `<style>`, you can still import the static stylesheet once in your app entry or root layout:
 
 ```ts
 import "@tahoangphuc111/liquid-glass/styles.css";

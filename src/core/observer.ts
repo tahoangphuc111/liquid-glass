@@ -37,6 +37,7 @@ let reducedMotionQuery: MediaQueryList | null = null;
 let mobileOrTouchQuery: MediaQueryList | null = null;
 let reducedTransparencyQuery: MediaQueryList | null = null;
 let highContrastQuery: MediaQueryList | null = null;
+let forcedColorsQuery: MediaQueryList | null = null;
 let darkColorSchemeQuery: MediaQueryList | null = null;
 
 export function getMediaQueries() {
@@ -46,6 +47,7 @@ export function getMediaQueries() {
             mobileOrTouchQuery: null,
             reducedTransparencyQuery: null,
             highContrastQuery: null,
+            forcedColorsQuery: null,
             darkColorSchemeQuery: null,
         };
     }
@@ -53,6 +55,7 @@ export function getMediaQueries() {
     mobileOrTouchQuery ??= window.matchMedia("(max-width: 768px), (pointer: coarse)");
     reducedTransparencyQuery ??= window.matchMedia("(prefers-reduced-transparency: reduce)");
     highContrastQuery ??= window.matchMedia("(prefers-contrast: more)");
+    forcedColorsQuery ??= window.matchMedia("(forced-colors: active)");
     darkColorSchemeQuery ??= window.matchMedia("(prefers-color-scheme: dark)");
 
     return {
@@ -60,6 +63,7 @@ export function getMediaQueries() {
         mobileOrTouchQuery,
         reducedTransparencyQuery,
         highContrastQuery,
+        forcedColorsQuery,
         darkColorSchemeQuery,
     };
 }
@@ -89,7 +93,13 @@ function attachBatteryListener(): void {
                 const wasLow = isBatteryLow;
                 isBatteryLow = battery.level <= 0.2 && !battery.charging;
                 if (wasLow !== isBatteryLow) {
-                    for (const listener of batterySubscribers) listener();
+                    for (const listener of Array.from(batterySubscribers)) {
+                        if (!batterySubscribers.has(listener)) continue;
+                        try {
+                            listener();
+                        } catch {
+                        }
+                    }
                 }
             };
             activeBatteryListener = updateBattery;
@@ -127,8 +137,12 @@ export function isConstrainedDevice(): boolean {
     if (typeof document !== "undefined" && document.documentElement.classList.contains("low-end-device")) {
         return true;
     }
-    const { reducedTransparencyQuery: rt, highContrastQuery: hc } = getMediaQueries();
-    return Boolean(rt?.matches) || Boolean(hc?.matches) || isBatteryLow;
+    const {
+        reducedTransparencyQuery: rt,
+        highContrastQuery: hc,
+        forcedColorsQuery: fc,
+    } = getMediaQueries();
+    return Boolean(rt?.matches) || Boolean(hc?.matches) || Boolean(fc?.matches) || isBatteryLow;
 }
 
 export function canUseSvgGlass(): boolean {
@@ -222,6 +236,11 @@ export function detachGlobalListeners(): void {
     window.removeEventListener("blur", onBlur);
     window.removeEventListener("resize", onResize);
 
+    isDocumentIdle = false;
+    if (typeof document !== "undefined") {
+        document.documentElement.classList.remove("lg-idle");
+    }
+
     detachUnusedBatteryListener();
 
     disconnectLoafTelemetry();
@@ -234,10 +253,14 @@ export function resetObserverForTesting(): void {
     mobileOrTouchQuery = null;
     reducedTransparencyQuery = null;
     highContrastQuery = null;
+    forcedColorsQuery = null;
     darkColorSchemeQuery = null;
     isBatteryLow = false;
     onDprResize = null;
     isDocumentIdle = false;
+    if (typeof document !== "undefined") {
+        document.documentElement.classList.remove("lg-idle");
+    }
     lastActivityTick = 0;
     sharedResizeObserver?.disconnect();
     sharedResizeObserver = null;
@@ -268,9 +291,20 @@ export function observeSharedElementResize(
                 const callbacks = resizeHandlers.get(entries[index]!.target);
                 if (!callbacks || callbacks.size === 0) continue;
                 if (callbacks.size === 1) {
-                    for (const cb of callbacks) cb();
+                    for (const cb of callbacks) {
+                        try {
+                            cb();
+                        } catch {
+                        }
+                    }
                 } else {
-                    for (const cb of Array.from(callbacks)) cb();
+                    for (const cb of Array.from(callbacks)) {
+                        if (!callbacks.has(cb)) continue;
+                        try {
+                            cb();
+                        } catch {
+                        }
+                    }
                 }
             }
         });

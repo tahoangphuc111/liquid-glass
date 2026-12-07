@@ -7,14 +7,19 @@ import {
     type MaybeRefOrGetter,
     type Ref,
 } from "vue";
-import { computeMergedOptionPatch, mergeGlassOptions } from "../core/config.js";
+import { mergeGlassOptions } from "../core/config.js";
 import { createLiquidGlass } from "../core/controller.js";
 import type {
     GlassEngine,
     LiquidGlassInstance,
     LiquidGlassOptions,
 } from "../core/types.js";
-import { useLiquidGlassContext } from "./context.js";
+import {
+    computeStructuralOptionPatch,
+    resolveVueContextSceneTargets,
+    snapshotGlassOptions,
+    useLiquidGlassContext,
+} from "./context.js";
 
 export interface UseVueLiquidGlassResult {
     engine: Ref<GlassEngine>;
@@ -33,11 +38,15 @@ export function useLiquidGlass(
     let prevMergedOptions: LiquidGlassOptions | null = null;
 
     const handleDragChange = (offsetX: number, offsetY: number, isDragging: boolean) => {
-        toValue(options).onDragChange?.(offsetX, offsetY, isDragging);
+        const dragCallback =
+            toValue(options).onDragChange ?? context?.defaults.value?.onDragChange;
+        dragCallback?.(offsetX, offsetY, isDragging);
     };
     const handleEngineChange = (nextEngine: GlassEngine) => {
         engine.value = nextEngine;
-        toValue(options).onEngineChange?.(nextEngine);
+        const engineCallback =
+            toValue(options).onEngineChange ?? context?.defaults.value?.onEngineChange;
+        engineCallback?.(nextEngine);
     };
 
     const syncInstance = () => {
@@ -50,29 +59,33 @@ export function useLiquidGlass(
         }
 
         const currentOptions = toValue(options);
+        const defaultOptions = context?.defaults.value;
+        const hasExplicitScene = Boolean(
+            currentOptions.sceneElement ||
+                currentOptions.sceneCanvas ||
+                defaultOptions?.sceneElement ||
+                defaultOptions?.sceneCanvas,
+        );
         if (
-            (currentOptions.engine ?? context?.defaults.value?.engine) === "webgl" &&
+            (currentOptions.engine ?? defaultOptions?.engine) === "webgl" &&
+            !hasExplicitScene &&
             context &&
             !context.sceneCanvas.value
         ) {
             context.requestSceneCapture();
         }
 
-        const sceneElement = currentOptions.sceneElement ?? context?.sceneElement.value ?? null;
-        const sceneCanvas =
-            currentOptions.sceneCanvas ??
-            (currentOptions.sceneElement &&
-            currentOptions.sceneElement !== context?.sceneElement.value
-                ? null
-                : context?.sceneCanvas.value) ??
-            null;
-        const mergedOptions: LiquidGlassOptions = {
-            ...mergeGlassOptions(context?.defaults.value, currentOptions),
+        const { sceneElement, sceneCanvas } = resolveVueContextSceneTargets(
+            currentOptions,
+            context,
+        );
+        const mergedOptions: LiquidGlassOptions = snapshotGlassOptions({
+            ...mergeGlassOptions(defaultOptions, currentOptions),
             sceneCanvas,
             sceneElement,
             onDragChange: handleDragChange,
             onEngineChange: handleEngineChange,
-        };
+        });
 
         if (!instance || instance.element !== element) {
             instance?.destroy();
@@ -80,7 +93,7 @@ export function useLiquidGlass(
             prevMergedOptions = mergedOptions;
             engine.value = instance.engine;
         } else {
-            const patch = computeMergedOptionPatch(prevMergedOptions, mergedOptions);
+            const patch = computeStructuralOptionPatch(prevMergedOptions, mergedOptions);
             prevMergedOptions = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instance.update(patch);
@@ -100,7 +113,7 @@ export function useLiquidGlass(
             () => context?.defaults.value,
         ],
         syncInstance,
-        { deep: true },
+        { deep: true, flush: "post" },
     );
 
     onBeforeUnmount(() => {

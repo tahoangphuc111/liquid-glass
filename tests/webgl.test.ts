@@ -690,6 +690,8 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
             save: vi.fn(),
             restore: vi.fn(),
             beginPath: vi.fn(),
+            rect: vi.fn(),
+            clip: vi.fn(),
             roundRect: vi.fn(),
             fill: vi.fn(),
             setTransform: vi.fn(),
@@ -1397,6 +1399,111 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
             (call) => call.length === 9 && call[3] === 1024 && call[4] === 2,
         );
         expect(lutUpload).toBeDefined();
+        renderer.dispose();
+    });
+
+    it("re-attaches optical transfer textures and calls drawBuffers after storage release", () => {
+        Object.defineProperty(window, "devicePixelRatio", { value: 1, configurable: true });
+        const { gl } = createMockWebglContext({ transferCache: true, maxTextureSize: 512 });
+        const gl2 = gl as unknown as WebGL2RenderingContext;
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockImplementation((contextType) =>
+            contextType === "webgl2" ? gl : null,
+        );
+        const renderer = GlassWebglRenderer.create(canvas)!;
+        const sceneCanvas = document.createElement("canvas");
+        sceneCanvas.width = 256;
+        sceneCanvas.height = 128;
+        renderer.setSceneCanvas(sceneCanvas);
+
+        const baseFrame = {
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 2,
+            surface: "convex_squircle" as const,
+            tintColor: [1, 1, 1] as [number, number, number],
+            tintOpacity: 0.12,
+            highlight: 0.7,
+            pixelRatio: 1,
+            sceneRect: { relX: 0.1, relY: 0.1, relW: 0.5, relH: 0.5 },
+        };
+
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+        renderer.render({ ...baseFrame, width: 600, height: 100 });
+        renderer.render({ ...baseFrame, width: 600, height: 100 });
+        renderer.render({ ...baseFrame, width: 600, height: 100 });
+
+        vi.mocked(gl.framebufferTexture2D).mockClear();
+        vi.mocked(gl2.drawBuffers).mockClear();
+
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+        renderer.render({ ...baseFrame, width: 200, height: 100 });
+
+        const nonNullAttachments = vi.mocked(gl.framebufferTexture2D).mock.calls.filter(
+            (call) =>
+                (call[1] === gl.COLOR_ATTACHMENT0 || call[1] === gl2.COLOR_ATTACHMENT1) &&
+                call[3] !== null,
+        );
+        expect(nonNullAttachments.some((call) => call[1] === gl.COLOR_ATTACHMENT0)).toBe(true);
+        expect(nonNullAttachments.some((call) => call[1] === gl2.COLOR_ATTACHMENT1)).toBe(true);
+        expect(gl2.drawBuffers).toHaveBeenCalledWith([gl.COLOR_ATTACHMENT0, gl2.COLOR_ATTACHMENT1]);
+        renderer.dispose();
+    });
+
+    it("uses non-collapsing step-based quadrant signs in GLSL and preserves high-res sharp blur targets", () => {
+        const shaderSources: string[] = [];
+        const { gl } = createMockWebglContext({ maxTextureSize: 4096, maxViewportDims: [4096, 4096] });
+        const origShaderSource = gl.shaderSource.bind(gl);
+        gl.shaderSource = vi.fn((shader: WebGLShader, source: string) => {
+            shaderSources.push(source);
+            return origShaderSource(shader, source);
+        });
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(canvas)!;
+
+        const joinedShaders = shaderSources.join("\n");
+        expect(joinedShaders).toContain("vec2 quadrantSign = step(0.0, pt) * 2.0 - 1.0;");
+        expect(joinedShaders).toContain("vec2 peerSign = step(0.0, peerPt) * 2.0 - 1.0;");
+        expect(joinedShaders).not.toContain("vec2 quadrantSign = sign(pt);");
+        expect(joinedShaders).not.toContain("vec2 peerSign = sign(peerPt);");
+
+        const hiResScene = document.createElement("canvas");
+        hiResScene.width = 2400;
+        hiResScene.height = 1200;
+        renderer.setSceneCanvas(hiResScene, 1);
+
+        vi.mocked(gl.texImage2D).mockClear();
+        renderer.render({
+            width: 240,
+            height: 120,
+            radius: 20,
+            bezel: 14,
+            thickness: 40,
+            scaleRatio: 2,
+            ior: 1.5,
+            blur: 1,
+            sharpness: 1,
+            surface: "convex_squircle",
+            tintColor: [1, 1, 1],
+            tintOpacity: 0.12,
+            highlight: 0.7,
+            pixelRatio: 1,
+            sceneRect: { relX: 0, relY: 0, relW: 0.1, relH: 0.1 },
+        });
+
+        const blurTargetAlloc = (vi.mocked(gl.texImage2D).mock.calls as unknown[][]).find(
+            (call) => call.length === 9 && call[8] === null && Number(call[3]) >= 2000,
+        );
+        expect(blurTargetAlloc).toBeDefined();
+        expect(blurTargetAlloc![3]).toBe(2400);
+        expect(blurTargetAlloc![4]).toBe(1200);
         renderer.dispose();
     });
 });

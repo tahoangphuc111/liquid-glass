@@ -638,6 +638,7 @@ export class OpticalTransferCache {
         this.height = 0;
         this.geomKeyValid = false;
         this.texturesBoundToUnits = false;
+        this.fboFormatValidated = false;
     }
 
     private ensureStorage(targetWidth: number, targetHeight: number): boolean {
@@ -696,7 +697,7 @@ export class OpticalTransferCache {
         gl.texImage2D(gl.TEXTURE_2D, 0, rgba8Format, targetWidth, targetHeight, 0, gl.RGBA, unsignedByteType, null);
         this.texturesBoundToUnits = true;
 
-        if (!this.fboFormatValidated) {
+        if (createdTextures || !this.fboFormatValidated) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.geometryTexture, 0);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.lightingTexture, 0);

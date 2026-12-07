@@ -840,4 +840,92 @@ describe("SVG displacement filter builder", () => {
             clearFilterElementPools();
         }
     });
+
+    it("re-attaches cached SVG filter nodes into a new connected defs when detached with an old svg root", () => {
+        const oldSvg = document.createElementNS(SVG_NS, "svg");
+        const oldDefs = document.createElementNS(SVG_NS, "defs") as SVGDefsElement;
+        oldSvg.appendChild(oldDefs);
+        document.body.appendChild(oldSvg);
+
+        const newSvg = document.createElementNS(SVG_NS, "svg");
+        const newDefs = document.createElementNS(SVG_NS, "defs") as SVGDefsElement;
+        newSvg.appendChild(newDefs);
+        document.body.appendChild(newSvg);
+
+        const cfg = resolveGlassConfig({ radius: 18, blur: 0 });
+        const first = acquireSharedFilter({
+            sharedKey: "reattach_connected_defs_test",
+            config: cfg,
+            w: 140,
+            h: 50,
+            radius: 18,
+            surface: "convex_squircle",
+            rasterScale: 1,
+            halfMinDim: 25,
+            svgDefs: oldDefs,
+        })!;
+        try {
+            expect(first.node?.parentNode).toBe(oldDefs);
+            expect(first.node?.isConnected).toBe(true);
+
+            oldSvg.remove();
+            expect(first.node?.parentNode).toBe(oldDefs);
+            expect(first.node?.isConnected).toBe(false);
+
+            const reacquired = acquireSharedFilter({
+                sharedKey: "reattach_connected_defs_test",
+                config: cfg,
+                w: 140,
+                h: 50,
+                radius: 18,
+                surface: "convex_squircle",
+                rasterScale: 1,
+                halfMinDim: 25,
+                svgDefs: newDefs,
+            })!;
+            expect(reacquired).toBe(first);
+            expect(reacquired.node?.parentNode).toBe(newDefs);
+            expect(reacquired.node?.isConnected).toBe(true);
+        } finally {
+            disposeSharedFilter("reattach_connected_defs_test", true);
+            oldSvg.remove();
+            newSvg.remove();
+        }
+    });
+
+    it("does not mark an archetype decoded when its preload is aborted by disposal so later acquirers still preload", () => {
+        vi.useFakeTimers();
+        const svgDefs = document.createElementNS(SVG_NS, "defs") as SVGDefsElement;
+        const cfg = resolveGlassConfig({ bezel: 13.75, ior: 1.713, blur: 0 });
+        const common = {
+            config: cfg,
+            w: 132,
+            h: 44,
+            radius: 14,
+            surface: "convex_squircle" as const,
+            rasterScale: 2,
+            halfMinDim: 22,
+            svgDefs,
+        };
+
+        const first = acquireSharedFilter({ ...common, sharedKey: "abort_preload_first" })!;
+        const archetype = first.archetype!;
+        expect(first.ready).toBe(false);
+        expect(archetype.decoded).toBe(false);
+
+        disposeSharedFilter(first.key, true);
+        expect(archetype.decoded).toBe(false);
+        expect(archetype.preloadPromise).toBeNull();
+
+        const second = acquireSharedFilter({ ...common, sharedKey: "abort_preload_second" })!;
+        expect(second.archetype).toBe(archetype);
+        expect(second.ready).toBe(false);
+        expect(second.preloadImage).not.toBeNull();
+
+        vi.advanceTimersByTime(MAP_PRELOAD_TIMEOUT_MS);
+        expect(second.ready).toBe(true);
+        expect(archetype.decoded).toBe(true);
+
+        disposeSharedFilter(second.key, true);
+    });
 });

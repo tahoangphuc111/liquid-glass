@@ -38,28 +38,58 @@ glass.destroy();
 
 ---
 
-### `glassEffect(target, options?)` and `element.glassEffect(options?)`
+### `glassEffect(target?, options?)` and `element.glassEffect(options?)`
 
-Applies glass automatically from an element, selector string, or element list:
+Zero-config helper that automatically includes base CSS (in both `Document` and `ShadowRoot`) and upgrades elements, selectors, iterables, or declarative markup:
 - `<input type="range">` initializes `createGlassSlider`.
-- `.lg-switch` or `[role="tablist"]` initializes `createGlassSwitch`.
-- Other elements initialize `createLiquidGlass` with sensible defaults for buttons, pills, or cards.
+- `.lg-switch`, `[role="tablist"]`, or `[data-lg-switch]` initializes `createGlassSwitch`.
+- Other elements initialize `createLiquidGlass` with sensible defaults for interactive controls, pills, or cards.
+- Calling `glassEffect()` with no target (or an options object) automatically activates declarative `[data-liquid-glass]`, `[data-glass-effect]`, `[data-lg-switch]`, `[data-lg-slider]`, `.lg-surface`, and `.lg-switch` elements.
+- Passing `null` or `undefined` safely returns an empty `LiquidGlassGroup`.
 
-Calling it again on an already-bound element updates the active instance.
+Calling it again on an already-bound element updates the active instance in place.
 
 ```ts
 import { glassEffect } from "@tahoangphuc111/liquid-glass";
 
-const group = glassEffect(".toolbar-chip", { pill: true, interactive: true });
+// Selector with inline CSS overrides (cleanly restored on update/destroy)
+const group = glassEffect(".toolbar-chip", {
+    pill: true,
+    interactive: true,
+    css: { padding: "8px 16px", "--lg-focus-color": "#38bdf8" },
+    className: "toolbar-glass",
+});
 group.update({ blur: 4 });
 group.destroy();
 
-// Or via HTMLElement prototype
+// Live DOM observation for SPAs, modals, or Shadow DOM containers
+const live = glassEffect(".glass-card", { observe: true, root: shadowRoot });
+
+// Zero-argument declarative activation
+const declarative = glassEffect({ observe: true });
+
+// Or via HTMLElement prototype (CSS declaration string or style object)
 const button = document.querySelector<HTMLButtonElement>("#save-btn")!;
-const btnGlass = button.glassEffect({ draggable: "elastic" });
+const btnGlass = button.glassEffect({
+    draggable: "elastic",
+    css: "padding: 10px 20px; color: white;",
+});
+
+// Pure CSS / SSR inline style object & stylesheet helpers
+const ssrStyle = glassEffect.css({ preset: "frosted", radius: 24 });
+glassEffect.injectStyles(shadowRoot, { nonce: "csp-nonce" });
+const rawCss = glassEffect.styles;
 ```
 
-Selector and iterable calls return a `LiquidGlassGroup` with `instances`, `update(options)`, `refresh()`, and `destroy()`.
+Selector, iterable, and auto-discovery calls return a `LiquidGlassGroup` with `instances`, `update(options)`, `refresh()`, `setLightTilt(h, v)`, `setSceneCanvas(canvas, sceneElement?)`, and `destroy()`.
+
+Additional `glassEffect` options:
+- `css`: CSS object (camelCase, kebab-case, or `--lg-*` custom properties) or CSS declaration string applied to the element (or `.lg-slider` wrapper for range inputs) and cleanly restored on `update()` / `destroy()`.
+- `className`: string or array of class names added to the element and cleanly removed on `destroy()`.
+- `observe`: when `true`, watches for dynamically added/removed matching elements via `MutationObserver`.
+- `root`: scopes selector/declarative queries and observation to a specific `Document`, `ShadowRoot`, or container `HTMLElement`.
+- `selector`: overrides the default declarative selector in options-only `glassEffect({ selector, observe: true })` calls.
+- `injectStyles` / `styleNonce`: opt out of auto-injected CSS (`false`) or attach a CSP `nonce`.
 
 ---
 
@@ -93,7 +123,7 @@ navSwitch.setActiveIndex(0, false); // skip animation
 ```
 
 Additional `LiquidGlassSwitchOptions` (extending `LiquidGlassOptions`):
-- `value`, `defaultValue`: controlled or initial active tab value (resolved from `data-switch-value`, `data-value`, `value`, `href`, or item index)
+- `value`, `defaultValue`: controlled or initial active tab value (resolved from `data-switch-value`, `data-value`, trimmed `textContent`, or item index)
 - `itemSelector`, `gliderElement`: override default tab item lookup or provide a custom glider element
 - `onChange(value, index, itemElement)`: fired when the active tab changes
 
@@ -146,7 +176,7 @@ For selector-driven pages without per-element controllers:
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `surface` | `"convex_squircle" \| "convex_circle" \| "linear" \| "lip"` | `"convex_squircle"` | Edge curvature profile |
+| `surface` | `"convex_squircle" \| "convex_circle" \| "linear" \| "lip" \| "concave"` | `"convex_squircle"` | Edge curvature profile |
 | `engine` | `"auto" \| "wasm-svg" \| "webgl" \| "css"` | `"auto"` | Rendering backend |
 | `thickness` | `number` | `48` | Virtual glass thickness in px |
 | `bezel` | `number` | `14` | Requested refraction rim width in CSS px |
@@ -166,16 +196,18 @@ For selector-driven pages without per-element controllers:
 | `alwaysOn` | `boolean` | `true` | Keeps filter active near viewport edges |
 | `coreFilter` | `string` | `"blur(6px) saturate(200%) brightness(1.03)"` | Interior filter when `hollow` is `true` |
 | `tintColor` | `string` | `undefined` | Tint color in hex, `rgb()`, or `rgba()` |
-| `tintOpacity` | `number` | `0.12` (WebGL) | Tint blend opacity (`0` to `1`) |
-| `highlight` | `number` | `0.44` (WebGL) | Rim highlight intensity |
+| `tintOpacity` | `number` | `0.07` (light) / `0.36` (dark) in WebGL | Tint blend opacity (`0` to `1`) |
+| `highlight` | `number` | `0.62` (WebGL) / `0.44` (`buildGlassCssStyle`) | Rim highlight intensity |
 | `pixelRatio` | `number` | Device DPR | Render scale override for WebGL / scene capture |
 | `chromaticAberration` | `boolean \| number` | `false` | Normalized RGB edge dispersion from 0 (off) to 1 (full optical crystal strength). Use `true` for the default strength (`0.35`) or `false` to disable it |
 | `abbeNumber` | `number` | `58.5` | Material Abbe number (`10` to `120`; lower values increase dispersion). Setting a positive `abbeNumber` activates dispersion unless `chromaticAberration: false` |
 | `interactive` | `boolean` | `false` | Hover/press spring response |
-| `draggable` | `boolean \| "elastic"` | `false` | Drag translation or elastic droplet stretch |
+| `draggable` | `boolean \| "elastic" \| "free"` | `false` | Drag translation, elastic droplet stretch, or free-position dragging |
 | `coalesce` | `boolean` | `true` | Merges nearby WebGL glass surfaces smoothly |
 | `sceneElement` | `HTMLElement \| null` | `null` | Background DOM root captured for WebGL refraction |
 | `sceneCanvas` | `HTMLCanvasElement \| null` | `null` | Shared backdrop canvas for WebGL instances |
+| `injectStyles` | `boolean` | `true` | Automatically injects base CSS into the element's `Document` or `ShadowRoot` |
+| `styleNonce` | `string` | `undefined` | CSP `nonce` applied to the auto-injected `<style>` element |
 | `onEngineChange` | `(engine: GlassEngine) => void` | `undefined` | Callback when active engine resolves or falls back |
 
 Also exported from `@tahoangphuc111/liquid-glass`: `DEFAULT_GLASS_CONFIG`, `mergeGlassOptions`, and `resolveGlassConfig`.

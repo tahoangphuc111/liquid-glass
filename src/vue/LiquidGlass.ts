@@ -1,4 +1,5 @@
-import { defineComponent, h, ref, type PropType } from "vue";
+import { defineComponent, h, onUpdated, ref, watch, type PropType } from "vue";
+import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type {
     GlassCornerStyle,
     GlassRefractionDirection,
@@ -11,6 +12,7 @@ import type {
     GlassSurface,
     GlassTheme,
 } from "../core/types.js";
+import { useLiquidGlassContext } from "./context.js";
 import { useLiquidGlass } from "./useLiquidGlass.js";
 
 export const LiquidGlass = defineComponent({
@@ -160,13 +162,22 @@ export const LiquidGlass = defineComponent({
             type: Object as PropType<HTMLCanvasElement | null>,
             default: undefined,
         },
+        injectStyles: {
+            type: Boolean as PropType<boolean | undefined>,
+            default: undefined,
+        },
+        styleNonce: {
+            type: String,
+            default: undefined,
+        },
     },
     emits: {
         engineChange: (_engine: GlassEngine) => true,
         dragChange: (_offsetX: number, _offsetY: number, _isDragging: boolean) => true,
     },
-    setup(props, { slots, emit }) {
+    setup(props, { slots, emit, attrs }) {
         const elRef = ref<HTMLElement | null>(null);
+        const context = useLiquidGlassContext();
 
         useLiquidGlass(elRef, () => ({
             preset: props.preset,
@@ -204,10 +215,29 @@ export const LiquidGlass = defineComponent({
             coalesce: props.coalesce,
             sceneElement: props.sceneElement,
             sceneCanvas: props.sceneCanvas,
-            onDragChange: (offsetX, offsetY, isDragging) =>
-                emit("dragChange", offsetX, offsetY, isDragging),
-            onEngineChange: (nextEngine) => emit("engineChange", nextEngine),
+            injectStyles: props.injectStyles,
+            styleNonce: props.styleNonce,
+            onDragChange: (offsetX, offsetY, isDragging) => {
+                emit("dragChange", offsetX, offsetY, isDragging);
+                context?.defaults.value?.onDragChange?.(offsetX, offsetY, isDragging);
+            },
+            onEngineChange: (nextEngine) => {
+                emit("engineChange", nextEngine);
+                context?.defaults.value?.onEngineChange?.(nextEngine);
+            },
         }));
+
+        watch(
+            () => attrs.class,
+            () => {
+                resyncGlassRuntimeClasses(elRef.value);
+            },
+            { flush: "post", deep: true },
+        );
+
+        onUpdated(() => {
+            resyncGlassRuntimeClasses(elRef.value);
+        });
 
         return () =>
             h(

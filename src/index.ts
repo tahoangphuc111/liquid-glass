@@ -84,7 +84,24 @@ export {
     registerLiquidGlassElement,
     type LiquidGlassCustomElement,
 } from "./core/customElement.js";
-export { glassEffect, type LiquidGlassGroup } from "./core/glassEffect.js";
+export {
+    LIQUID_GLASS_STYLES,
+    STYLE_ELEMENT_ATTRIBUTE,
+    STYLE_ELEMENT_VALUE,
+    configureGlassStyles,
+    getGlassStylesConfig,
+    ensureGlassStyles,
+    removeGlassStyles,
+    buildGlassCssStyle,
+} from "./core/styles.js";
+export {
+    DEFAULT_GLASS_EFFECT_SELECTOR,
+    glassEffect,
+    type AnyGlassEffectOptions,
+    type AnyGlassInstance,
+    type GlassEffectFunction,
+    type LiquidGlassGroup,
+} from "./core/glassEffect.js";
 export type {
     LiquidGlassSwitchOptions,
     LiquidGlassSwitchInstance,

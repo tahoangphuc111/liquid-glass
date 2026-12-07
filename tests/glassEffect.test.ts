@@ -1,5 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createGlassSlider, glassEffect } from "../src/index.js";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+    STYLE_ELEMENT_ATTRIBUTE,
+    STYLE_ELEMENT_VALUE,
+    createGlassSlider,
+    glassEffect,
+    type GlassEffectInstance,
+    type GlassEffectSliderInstance,
+    type GlassEffectSwitchInstance,
+} from "../src/index.js";
+import { resetGlassStylesForTesting } from "../src/core/styles.js";
 
 describe("glassEffect helper and HTMLElement prototype method", () => {
     beforeEach(() => {
@@ -492,5 +501,357 @@ describe("glassEffect helper and HTMLElement prototype method", () => {
         expect(group.instances).toHaveLength(1);
         expect(group.instances[0]!.element).toBe(div);
         group.destroy();
+    });
+
+    it("applies inline css objects, declaration strings, and className in glassEffect and restores cleanly on update and destroy", () => {
+        const card = document.getElementById("card") as HTMLElement;
+        card.style.padding = "4px";
+        card.classList.add("pre-existing");
+
+        const inst = card.glassEffect({
+            engine: "css",
+            css: {
+                padding: 16,
+                opacity: 0.92,
+                backgroundColor: "rgba(10, 20, 30, 0.3)",
+                "--lg-focus-color": "#38bdf8",
+            },
+            className: ["glass-card-ui", "pre-existing"],
+        });
+
+        expect(card.style.padding).toBe("16px");
+        expect(card.style.opacity).toBe("0.92");
+        expect(card.style.getPropertyValue("--lg-focus-color")).toBe("#38bdf8");
+        expect(card.classList.contains("glass-card-ui")).toBe(true);
+        expect(card.classList.contains("pre-existing")).toBe(true);
+
+        inst.update({
+            css: "color: rgb(255, 255, 255) !important; --lg-rim-width: 1.5px; background-image: url('data:image/svg+xml;utf8,<svg></svg>');",
+            className: "updated-glass-class",
+        });
+
+        expect(card.style.padding).toBe("4px");
+        expect(card.style.opacity).toBe("");
+        expect(card.style.getPropertyValue("--lg-focus-color")).toBe("");
+        expect(card.style.color).toBe("rgb(255, 255, 255)");
+        expect(card.style.getPropertyPriority("color")).toBe("important");
+        expect(card.style.getPropertyValue("--lg-rim-width")).toBe("1.5px");
+        expect(card.style.backgroundImage).toContain("data:image/svg+xml;utf8");
+        expect(card.classList.contains("glass-card-ui")).toBe(false);
+        expect(card.classList.contains("updated-glass-class")).toBe(true);
+        expect(card.classList.contains("pre-existing")).toBe(true);
+
+        inst.destroy();
+        expect(card.style.padding).toBe("4px");
+        expect(card.style.color).toBe("");
+        expect(card.style.getPropertyValue("--lg-rim-width")).toBe("");
+        expect(card.style.backgroundImage).toBe("");
+        expect(card.classList.contains("updated-glass-class")).toBe(false);
+        expect(card.classList.contains("pre-existing")).toBe(true);
+    });
+
+    it("applies slider css and className to the visible .lg-slider wrapper", () => {
+        const range = document.createElement("input");
+        range.type = "range";
+        range.value = "40";
+        document.body.appendChild(range);
+
+        const slider = range.glassEffect({
+            engine: "css",
+            css: {
+                width: 240,
+                "--lg-slider-fill-bg": "#38bdf8",
+            },
+            className: "custom-glass-slider",
+        });
+
+        const wrapper = range.closest(".lg-slider") as HTMLElement;
+        expect(wrapper.style.width).toBe("240px");
+        expect(wrapper.style.getPropertyValue("--lg-slider-fill-bg")).toBe("#38bdf8");
+        expect(wrapper.classList.contains("custom-glass-slider")).toBe(true);
+
+        slider.destroy();
+        expect(document.querySelector(".lg-slider")).toBeNull();
+        expect(range.classList.contains("custom-glass-slider")).toBe(false);
+    });
+
+    it("supports zero-argument declarative glassEffect(), ShadowRoot scoping, and null safety", () => {
+        document.body.innerHTML = `
+            <div id="decl-card" data-liquid-glass data-lg-engine="css">Card</div>
+            <button id="decl-btn" data-glass-effect data-lg-engine="css">Button</button>
+            <input id="decl-range" type="range" data-lg-slider data-lg-engine="css" value="50" />
+            <nav id="decl-switch" data-lg-switch data-lg-engine="css">
+                <button class="lg-switch-item" data-switch-value="one">One</button>
+                <button class="lg-switch-item" data-switch-value="two">Two</button>
+            </nav>
+        `;
+
+        const autoGroup = glassEffect();
+        expect(autoGroup.instances).toHaveLength(4);
+        expect(document.getElementById("decl-card")?.classList.contains("lg-on")).toBe(true);
+        expect(document.getElementById("decl-btn")?.classList.contains("lg-interactive")).toBe(true);
+        expect(document.getElementById("decl-range")?.closest(".lg-slider")).not.toBeNull();
+        expect(document.getElementById("decl-switch")?.querySelector(".lg-switch-glider")).not.toBeNull();
+        autoGroup.destroy();
+
+        const host = document.body.appendChild(document.createElement("div"));
+        const shadowRoot = host.attachShadow({ mode: "open" });
+        shadowRoot.innerHTML = `<div class="scoped-glass">Inside Shadow</div>`;
+
+        const scopedGroup = glassEffect(".scoped-glass", { root: shadowRoot, engine: "css" });
+        expect(scopedGroup.instances).toHaveLength(1);
+        expect(shadowRoot.querySelector(".scoped-glass")?.classList.contains("lg-on")).toBe(true);
+        scopedGroup.destroy();
+
+        const missingGroup = glassEffect(document.querySelector<HTMLElement>("#does-not-exist"));
+        expect("instances" in missingGroup && missingGroup.instances).toEqual([]);
+        expect(() => {
+            missingGroup.update({ blur: 4 });
+            missingGroup.refresh();
+            missingGroup.destroy();
+        }).not.toThrow();
+    });
+
+    it("observes dynamically added and removed elements when observe: true is set", async () => {
+        document.body.innerHTML = `<div id="stage"></div>`;
+        const stage = document.getElementById("stage")!;
+
+        const group = glassEffect(".live-glass", {
+            engine: "css",
+            observe: true,
+            blur: 2,
+        });
+        expect(group.instances).toHaveLength(0);
+
+        group.update({ blur: 6, pill: true });
+
+        const dynamicCard = document.createElement("div");
+        dynamicCard.className = "live-glass";
+        stage.appendChild(dynamicCard);
+
+        const nestedWrap = document.createElement("section");
+        const dynamicRange = document.createElement("input");
+        dynamicRange.type = "range";
+        dynamicRange.className = "live-glass";
+        nestedWrap.appendChild(dynamicRange);
+        stage.appendChild(nestedWrap);
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(group.instances).toHaveLength(2);
+        expect(dynamicCard.classList.contains("lg-on")).toBe(true);
+        expect(dynamicCard.dataset.lgPill).toBe("true");
+        expect(dynamicRange.closest(".lg-slider")).not.toBeNull();
+
+        dynamicCard.remove();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(group.instances).toHaveLength(1);
+        expect(dynamicCard.classList.contains("lg-on")).toBe(false);
+        expect(dynamicRange.closest(".lg-slider")).not.toBeNull();
+
+        group.destroy();
+        expect(group.instances).toHaveLength(0);
+        expect(stage.querySelector(".lg-slider")).toBeNull();
+    });
+
+    it("infers interactive spring behavior for semantic interactive tags and ARIA roles", () => {
+        document.body.innerHTML = `
+            <details><summary id="sum">Toggle</summary></details>
+            <div id="role-switch" role="switch" tabindex="0">Mode</div>
+            <input id="submit-btn" type="submit" value="Send" />
+        `;
+
+        const summaryInst = glassEffect(document.getElementById("sum")!, { engine: "css" });
+        const roleInst = glassEffect(document.getElementById("role-switch")!, { engine: "css" });
+        const submitInst = glassEffect(document.getElementById("submit-btn")!, { engine: "css" });
+
+        expect(document.getElementById("sum")?.classList.contains("lg-interactive")).toBe(true);
+        expect(document.getElementById("role-switch")?.classList.contains("lg-interactive")).toBe(true);
+        expect(document.getElementById("submit-btn")?.classList.contains("lg-interactive")).toBe(true);
+
+        summaryInst.destroy();
+        roleInst.destroy();
+        submitInst.destroy();
+    });
+
+    it("infers exact TypeScript overloads for element, slider, and switch calls and forwards refreshMotion", () => {
+        const card = document.getElementById("card") as HTMLDivElement;
+        const cardByMethod = card.glassEffect({ engine: "css", blur: 4 });
+        expectTypeOf(cardByMethod).toEqualTypeOf<GlassEffectInstance>();
+        expect(typeof cardByMethod.refreshMotion).toBe("function");
+        expect(() => cardByMethod.refreshMotion?.(true)).not.toThrow();
+
+        const cardByFn = glassEffect(card, { engine: "css", blur: 4 });
+        expectTypeOf(cardByFn).toEqualTypeOf<GlassEffectInstance>();
+        cardByMethod.destroy();
+
+        const input = document.createElement("input");
+        input.type = "range";
+        document.body.appendChild(input);
+        const sliderByMethod = input.glassEffect({ engine: "css", blur: 2 });
+        expectTypeOf(sliderByMethod).toEqualTypeOf<GlassEffectSliderInstance>();
+        const sliderByFn = glassEffect(input, { engine: "css", blur: 2 });
+        expectTypeOf(sliderByFn).toEqualTypeOf<GlassEffectSliderInstance>();
+        sliderByMethod.destroy();
+
+        const nav = document.createElement("nav");
+        nav.innerHTML = `<button class="lg-switch-item" data-switch-value="a">A</button>`;
+        document.body.appendChild(nav);
+        const switchByMethod = nav.glassEffect({ engine: "css", value: "a" });
+        expectTypeOf(switchByMethod).toEqualTypeOf<GlassEffectSwitchInstance>();
+        const switchByFn = glassEffect(nav, { engine: "css", value: "a" });
+        expectTypeOf(switchByFn).toEqualTypeOf<GlassEffectSwitchInstance>();
+        switchByMethod.destroy();
+    });
+
+    it("applies style overrides after controller updates, restores pre-existing shorthand longhands, and destroys in safe order", () => {
+        const card = document.getElementById("card") as HTMLElement;
+        card.style.paddingTop = "8px";
+        card.style.paddingLeft = "12px";
+
+        const inst = card.glassEffect({
+            engine: "css",
+            blur: 2,
+            css: {
+                padding: "20px",
+                "--lg-filter": "blur(24px)",
+            },
+        });
+
+        expect(card.style.getPropertyValue("--lg-filter")).toBe("blur(24px)");
+        expect(card.style.paddingTop).toBe("20px");
+
+        inst.update({ blur: 6 });
+        expect(card.style.getPropertyValue("--lg-filter")).toBe("blur(24px)");
+
+        inst.refresh();
+        expect(card.style.getPropertyValue("--lg-filter")).toBe("blur(24px)");
+
+        inst.update({ css: null });
+        expect(card.style.getPropertyValue("--lg-filter")).toContain("blur(21.0px)");
+        expect(card.style.paddingTop).toBe("8px");
+        expect(card.style.paddingLeft).toBe("12px");
+        expect(card.style.paddingRight).toBe("");
+        expect(card.style.paddingBottom).toBe("");
+
+        inst.update({ css: { padding: "24px", "--lg-filter": "blur(30px)" } });
+        expect(card.style.getPropertyValue("--lg-filter")).toBe("blur(30px)");
+
+        inst.destroy();
+        expect(card.style.getPropertyValue("--lg-filter")).toBe("");
+        expect(card.style.paddingTop).toBe("8px");
+        expect(card.style.paddingLeft).toBe("12px");
+        expect(card.style.paddingRight).toBe("");
+        expect(card.style.paddingBottom).toBe("");
+    });
+
+    it("guards destroyed wrapped instances and iterable groups and clears group instances on destroy", () => {
+        const card = document.getElementById("card") as HTMLElement;
+        const pill = document.getElementById("pill") as HTMLElement;
+        const group = glassEffect([card, pill], { engine: "css" });
+        const [cardInst] = group.instances;
+        expect(group.instances).toHaveLength(2);
+
+        group.destroy();
+        expect(group.instances).toHaveLength(0);
+
+        group.update({ pill: true, css: { opacity: 0.5 } });
+        group.refresh();
+        group.setLightTilt(0.5, 0.5);
+        cardInst!.update({ pill: true, css: { opacity: 0.5 } });
+        cardInst!.refresh();
+        cardInst!.setLightTilt?.(0.5, 0.5);
+
+        expect(card.hasAttribute("data-lg-pill")).toBe(false);
+        expect(card.style.opacity).toBe("");
+        expect(card.style.getPropertyValue("--lg-light-x")).toBe("");
+    });
+
+    it("does not override explicit radius with inferred pill, excludes .lg-slider from selectors, and detects cross-realm range inputs", () => {
+        const card = document.getElementById("card") as HTMLElement;
+        card.style.borderRadius = "9999px";
+        vi.spyOn(card, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 40));
+
+        const explicitRadiusInst = card.glassEffect({ engine: "css", radius: 12 });
+        expect(card.hasAttribute("data-lg-pill")).toBe(false);
+        expect(card.style.getPropertyValue("--lg-radius")).toBe("12px");
+        explicitRadiusInst.destroy();
+
+        const range = document.createElement("input");
+        range.type = "range";
+        document.body.appendChild(range);
+        const slider = createGlassSlider(range, { engine: "css" });
+        const sliderGroup = glassEffect(".lg-slider", { engine: "css" });
+        expect(sliderGroup.instances).toHaveLength(0);
+        sliderGroup.destroy();
+        slider.destroy();
+
+        const foreignDoc = document.implementation.createHTMLDocument("foreign");
+        const foreignRange = foreignDoc.createElement("input");
+        foreignRange.type = "range";
+        foreignDoc.body.appendChild(foreignRange);
+        const foreignSlider = glassEffect(foreignRange, { engine: "css", injectStyles: false });
+        expect(foreignRange.closest(".lg-slider")).not.toBeNull();
+        foreignSlider.destroy();
+    });
+
+    it("honors initial injectStyles: false on idempotent re-calls", () => {
+        resetGlassStylesForTesting();
+        const styleSelector = `style[${STYLE_ELEMENT_ATTRIBUTE}="${STYLE_ELEMENT_VALUE}"]`;
+        const card = document.getElementById("card") as HTMLElement;
+
+        const first = card.glassEffect({ engine: "css", injectStyles: false });
+        expect(document.head.querySelector(styleSelector)).toBeNull();
+
+        const second = card.glassEffect({ blur: 6 });
+        expect(second).toBe(first);
+        expect(document.head.querySelector(styleSelector)).toBeNull();
+
+        first.destroy();
+        resetGlassStylesForTesting();
+    });
+
+    it("propagates setLightTilt/setSceneCanvas to newly observed selector elements and cleans up on mid-commit destroy", async () => {
+        document.body.innerHTML = `<div id="host"><div class="obs-card">one</div></div>`;
+        const host = document.getElementById("host")!;
+
+        const group = glassEffect(".obs-card", { engine: "css", observe: true });
+        group.setLightTilt(0.6, -0.2);
+        const externalCanvas = document.createElement("canvas");
+        group.setSceneCanvas(externalCanvas);
+
+        const second = document.createElement("div");
+        second.className = "obs-card";
+        host.appendChild(second);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(group.instances).toHaveLength(2);
+        expect(second.style.getPropertyValue("--lg-light-x")).toBe("0.600");
+        group.destroy();
+
+        document.body.innerHTML = `<div id="abort-stage"></div>`;
+        const abortStage = document.getElementById("abort-stage")!;
+        const abortGroup = glassEffect(".abort-card", {
+            engine: "css",
+            observe: true,
+            onEngineChange: () => {
+                abortGroup.destroy();
+            },
+        });
+        const abortA = document.createElement("div");
+        abortA.className = "abort-card";
+        const abortB = document.createElement("div");
+        abortB.className = "abort-card";
+        abortStage.append(abortA, abortB);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(abortGroup.instances).toHaveLength(0);
+        expect(abortA.classList.contains("lg-on")).toBe(false);
+        expect(abortB.classList.contains("lg-on")).toBe(false);
     });
 });

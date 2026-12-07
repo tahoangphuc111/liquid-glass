@@ -17,8 +17,19 @@ export {
 export { useLiquidGlass, type UseLiquidGlassResult } from "../react/useLiquidGlass.js";
 export { useGlassSwitch, type UseGlassSwitchResult } from "../react/useGlassSwitch.js";
 export { useGlassSlider, type UseGlassSliderResult } from "../react/useGlassSlider.js";
+export { requestDeviceTiltPermission } from "../core/controller.js";
+export {
+    LIQUID_GLASS_STYLES,
+    buildGlassCssStyle,
+    configureGlassStyles,
+    ensureGlassStyles,
+    getGlassStylesConfig,
+    removeGlassStyles,
+} from "../core/styles.js";
 export type {
+    EnsureGlassStylesOptions,
     GlassCornerStyle,
+    GlassCssProperties,
     GlassDragBounds,
     GlassDragMode,
     GlassEngine,
@@ -27,9 +38,14 @@ export type {
     GlassLightTiltMode,
     GlassOrientation,
     GlassPreset,
+    GlassRefractionDirection,
+    GlassStyleOptions,
     GlassSurface,
+    GlassSwitchOrientation,
     GlassTheme,
+    LiquidGlassInstance,
     LiquidGlassOptions,
+    LiquidGlassSwitchLayerOptions,
     LiquidGlassSwitchOptions,
     LiquidGlassSwitchInstance,
     LiquidGlassSliderOptions,

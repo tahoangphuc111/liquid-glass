@@ -19,7 +19,9 @@ export function getRefractionSpan(width: number, height: number, direction?: Gla
 }
 
 export function resolveRefractionBezel(span: number, bezel: number, adaptive = false): number {
-    return Math.max(1, Math.min(bezel, span * 0.5 - 1, adaptive ? span / 3 : Infinity));
+    const safeSpan = Number.isFinite(span) ? span : 0;
+    const safeBezel = Number.isFinite(bezel) ? bezel : 1;
+    return Math.max(1, Math.min(safeBezel, safeSpan * 0.5 - 1, adaptive ? safeSpan / 3 : Infinity));
 }
 
 export function resolveRefractionTravel(span: number, bezel: number): number {
@@ -31,7 +33,7 @@ export function getOpticalLutPeak(lut: Uint8Array): number {
     let peak = 0;
     let normal = ((lut[0]! << 8) | lut[1]!) - 32767;
     let refraction = ((lut[2]! << 8) | lut[3]!) - 32767;
-    for (let i = 4; i < lut.length; i += 4) {
+    for (let i = 4; i + 3 < lut.length; i += 4) {
         const nextNormal = ((lut[i]! << 8) | lut[i + 1]!) - 32767;
         const nextRefraction = ((lut[i + 2]! << 8) | lut[i + 3]!) - 32767;
         const deltaNormal = nextNormal - normal;

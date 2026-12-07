@@ -183,33 +183,35 @@ export function resolveGlassTheme(
     const ancestorTheme = element?.closest?.("[data-theme]")?.getAttribute("data-theme")?.trim().toLowerCase();
     if (ancestorTheme === "dark") return "dark";
     if (ancestorTheme === "light") return "light";
-    if (typeof document !== "undefined") {
-        const docEl = document.documentElement;
-        const body = document.body;
+    const doc = element?.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    const view = doc?.defaultView ?? (typeof window !== "undefined" ? window : null);
+    if (doc) {
+        const docEl = doc.documentElement;
+        const body = doc.body;
         if (
-            docEl.classList.contains("dark") ||
-            docEl.getAttribute("data-theme") === "dark" ||
+            docEl?.classList.contains("dark") ||
+            docEl?.getAttribute("data-theme") === "dark" ||
             body?.classList.contains("dark") ||
             body?.getAttribute("data-theme") === "dark"
         ) {
             return "dark";
         }
         if (
-            docEl.classList.contains("light") ||
-            docEl.getAttribute("data-theme") === "light" ||
+            docEl?.classList.contains("light") ||
+            docEl?.getAttribute("data-theme") === "light" ||
             body?.classList.contains("light") ||
             body?.getAttribute("data-theme") === "light"
         ) {
             return "light";
         }
-        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
-            const docScheme = (window.getComputedStyle(docEl).colorScheme || "").toLowerCase();
+        if (docEl && view && typeof view.getComputedStyle === "function") {
+            const docScheme = (view.getComputedStyle(docEl).colorScheme || "").toLowerCase();
             if (docScheme.includes("dark") && !docScheme.startsWith("light")) return "dark";
             if (docScheme.startsWith("light") && !docScheme.includes("dark")) return "light";
         }
     }
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-        if (window.matchMedia("(prefers-color-scheme: dark)")?.matches) return "dark";
+    if (view && typeof view.matchMedia === "function") {
+        if (view.matchMedia("(prefers-color-scheme: dark)")?.matches) return "dark";
     }
     return "light";
 }
@@ -369,7 +371,7 @@ function parseOptionalFiniteNumber(raw: string | null): number | undefined {
 function parseOptionalBoolean(raw: string | null): boolean | undefined {
     if (raw === null) return undefined;
     const normalized = raw.trim().toLowerCase();
-    if (normalized === "true" || normalized === "1") return true;
+    if (normalized === "" || normalized === "true" || normalized === "1") return true;
     if (normalized === "false" || normalized === "0") return false;
     return undefined;
 }
@@ -501,7 +503,7 @@ export function parseElementGlassAttributes(
                     const draggableRaw = rawValue.trim().toLowerCase();
                     if (draggableRaw === "elastic" || draggableRaw === "free") {
                         assign("draggable", draggableRaw);
-                    } else if (draggableRaw !== "") {
+                    } else {
                         assign("draggable", parseOptionalBoolean(draggableRaw));
                     }
                     break;
@@ -527,6 +529,14 @@ export function parseElementGlassAttributes(
                 case "data-lg-tint-color": {
                     const tintColorRaw = rawValue.trim();
                     if (tintColorRaw) assign("tintColor", tintColorRaw);
+                    break;
+                }
+                case "data-lg-inject-styles":
+                    assign("injectStyles", parseOptionalBoolean(rawValue));
+                    break;
+                case "data-lg-style-nonce": {
+                    const nonceRaw = rawValue.trim();
+                    if (nonceRaw) assign("styleNonce", nonceRaw);
                     break;
                 }
                 case "data-lg-light-tilt": {
@@ -609,11 +619,14 @@ export function parseElementGlassAttributes(
         parseOptionalFiniteNumber(element.getAttribute("data-lg-max-scale-multiplier")),
     );
 
-    const draggableRaw = element.getAttribute("data-lg-draggable")?.trim().toLowerCase();
-    if (draggableRaw === "elastic" || draggableRaw === "free") {
-        assign("draggable", draggableRaw);
-    } else if (draggableRaw !== undefined && draggableRaw !== "") {
-        assign("draggable", parseOptionalBoolean(draggableRaw));
+    const draggableAttr = element.getAttribute("data-lg-draggable");
+    if (draggableAttr !== null) {
+        const draggableRaw = draggableAttr.trim().toLowerCase();
+        if (draggableRaw === "elastic" || draggableRaw === "free") {
+            assign("draggable", draggableRaw);
+        } else {
+            assign("draggable", parseOptionalBoolean(draggableRaw));
+        }
     }
 
     const dragBoundsRaw = element.getAttribute("data-lg-drag-bounds")?.trim().toLowerCase();
@@ -636,6 +649,12 @@ export function parseElementGlassAttributes(
     const tintColorRaw = element.getAttribute("data-lg-tint-color")?.trim();
     if (tintColorRaw) {
         assign("tintColor", tintColorRaw);
+    }
+
+    assign("injectStyles", parseOptionalBoolean(element.getAttribute("data-lg-inject-styles")));
+    const styleNonceRaw = element.getAttribute("data-lg-style-nonce")?.trim();
+    if (styleNonceRaw) {
+        assign("styleNonce", styleNonceRaw);
     }
 
     const lightTiltRaw = element.getAttribute("data-lg-light-tilt")?.trim();
@@ -701,6 +720,64 @@ export function mergeGlassOptions<T extends LiquidGlassOptions>(
     return merged as T;
 }
 
+function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
+    if (!value || typeof value !== "object") return false;
+    if ("nodeType" in value && typeof (value as { nodeType?: unknown }).nodeType === "number") {
+        return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+function areOptionFieldValuesEqual(
+    key: string,
+    prevValue: unknown,
+    nextValue: unknown,
+): boolean {
+    if (Object.is(prevValue, nextValue)) return true;
+    if (key === "lightTilt") {
+        return (
+            serializeLightTiltKey(prevValue as GlassLightTiltMode | undefined) ===
+            serializeLightTiltKey(nextValue as GlassLightTiltMode | undefined)
+        );
+    }
+    if (key === "dragBounds") {
+        if (isPlainRecordObject(prevValue) && isPlainRecordObject(nextValue)) {
+            return (
+                Object.is(prevValue.minX, nextValue.minX) &&
+                Object.is(prevValue.maxX, nextValue.maxX) &&
+                Object.is(prevValue.minY, nextValue.minY) &&
+                Object.is(prevValue.maxY, nextValue.maxY)
+            );
+        }
+        return false;
+    }
+    if (key === "trackOptions" || key === "gliderOptions") {
+        return areOptionRecordsEqual(prevValue, nextValue);
+    }
+    return false;
+}
+
+function areOptionRecordsEqual(prevValue: unknown, nextValue: unknown): boolean {
+    if (Object.is(prevValue, nextValue)) return true;
+    if (!isPlainRecordObject(prevValue) || !isPlainRecordObject(nextValue)) return false;
+    const prevKeys = Object.keys(prevValue);
+    for (let index = 0; index < prevKeys.length; index++) {
+        const key = prevKeys[index]!;
+        if (!areOptionFieldValuesEqual(key, prevValue[key], nextValue[key])) {
+            return false;
+        }
+    }
+    const nextKeys = Object.keys(nextValue);
+    for (let index = 0; index < nextKeys.length; index++) {
+        const key = nextKeys[index]!;
+        if (!(key in prevValue) && nextValue[key] !== undefined) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export function computeMergedOptionPatch<T extends object>(
     prevOptions: T | null,
     nextOptions: T,
@@ -712,12 +789,7 @@ export function computeMergedOptionPatch<T extends object>(
     for (const key of Object.keys(nextRecord)) {
         const nextValue = nextRecord[key];
         const prevValue = prevRecord[key];
-        const isChanged =
-            key === "lightTilt"
-                ? serializeLightTiltKey(prevValue as GlassLightTiltMode | undefined) !==
-                  serializeLightTiltKey(nextValue as GlassLightTiltMode | undefined)
-                : !Object.is(prevValue, nextValue);
-        if (isChanged) {
+        if (!areOptionFieldValuesEqual(key, prevValue, nextValue)) {
             patch[key] = nextValue;
         }
     }
@@ -866,7 +938,7 @@ export function resolveGlassConfigFromEffective(effectiveOptions: LiquidGlassOpt
             : DEFAULT_GLASS_CONFIG.ior;
     const radius =
         Number.isFinite(effectiveOptions.radius)
-            ? effectiveOptions.radius!
+            ? Math.max(0, effectiveOptions.radius!)
             : DEFAULT_GLASS_CONFIG.radius;
     const cornerStyle = resolveCornerStyle(
         effectiveOptions.cornerStyle ?? DEFAULT_GLASS_CONFIG.cornerStyle,

@@ -12,7 +12,9 @@ Uses WebAssembly (WASM SIMD) displacement maps on Chromium desktop, and falls ba
 npm install @tahoangphuc111/liquid-glass
 ```
 
-Import base styles once in your root stylesheet or entry file:
+Base styles are automatically bundled and injected on first use (including inside Shadow DOM), so `glassEffect()` and all components work out of the box with zero extra imports.
+
+If you prefer loading a static stylesheet (for SSR zero-FOUC or strict CSP without inline `<style>`), import it once in your root stylesheet or entry file—auto-injection detects it and skips duplicates:
 
 ```ts
 import "@tahoangphuc111/liquid-glass/styles.css";
@@ -37,14 +39,25 @@ const glass = createLiquidGlass(element, {
     draggable: "elastic",
 });
 
-// Quick helper on elements, selectors, range sliders, or switch bars
-glassEffect(".glass-button", { pill: true, draggable: true });
+// Quick helper on elements, selectors, range sliders, or switch bars (includes CSS automatically)
+glassEffect(".glass-button", {
+    pill: true,
+    draggable: true,
+    css: { padding: "10px 20px", "--lg-focus-color": "#38bdf8" },
+});
+
+// Zero-argument declarative mode (scans [data-liquid-glass] / [data-glass-effect] and watches new DOM nodes)
+const liveGlass = glassEffect({ observe: true });
+
+// Pure CSS inline style object for SSR or zero-JS usage
+const style = glassEffect.css({ preset: "frosted", radius: 24 });
 
 // Update options at runtime
 glass.update({ thickness: 56 });
 
 // Clean up when removing the element
 glass.destroy();
+liveGlass.destroy();
 ```
 
 #### Bottom Navigation Switch (`createGlassSwitch`)
@@ -123,7 +136,7 @@ export function CustomCard() {
 
 ### Next.js (App Router & Pages Router)
 
-Import from `@tahoangphuc111/liquid-glass/next` (pre-marked with `"use client";` for Next.js App Router) and import base styles in `app/layout.tsx`:
+Import client components and hooks from `@tahoangphuc111/liquid-glass/next` (pre-marked with `"use client";` for Next.js App Router). Styles auto-inject on the client; for instant SSR glass before hydration in Server Components (such as `app/layout.tsx`), import `@tahoangphuc111/liquid-glass/styles.css` or import `LIQUID_GLASS_STYLES` / `buildGlassCssStyle` from the root `@tahoangphuc111/liquid-glass` entry (not `/next`, which is a `"use client"` boundary):
 
 ```tsx
 import "@tahoangphuc111/liquid-glass/styles.css";
@@ -229,7 +242,7 @@ useLiquidGlass(panelRef, {
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `surface` | `"convex_squircle" \| "convex_circle" \| "linear" \| "lip"` | `"convex_squircle"` | Geometric refraction profile. |
+| `surface` | `"convex_squircle" \| "convex_circle" \| "linear" \| "lip" \| "concave"` | `"convex_squircle"` | Geometric refraction profile. |
 | `engine` | `"auto" \| "wasm-svg" \| "webgl" \| "css"` | `"auto"` | Execution engine. `auto` picks the best supported engine. |
 | `thickness` | `number` | `48` | Virtual lens thickness in pixels. |
 | `bezel` | `number` | `14` | Width of the refraction boundary edge in pixels. |
@@ -240,12 +253,12 @@ useLiquidGlass(panelRef, {
 | `pill` | `boolean` | `false` | Locks corners to full pill or circular shape. |
 | `hollow` | `boolean` | `false` | Keeps inner area flat and limits refraction only to bezel edges. |
 | `interactive` | `boolean` | `false` | Enables spring physics on cursor hover and click. |
-| `draggable` | `boolean \| "elastic"` | `false` | Enables micro-drag or droplet elastic drag motion on interactive elements. |
+| `draggable` | `boolean \| "elastic" \| "free"` | `false` | Enables micro-drag, droplet elastic drag, or free-position drag motion on interactive elements. |
 | `coalesce` | `boolean` | `true` | Enables nearby liquid glass coalescence in WebGL mode. |
 | `chromaticAberration` | `boolean \| number` | `false` | Enables RGB dispersion on WebGL and WASM SVG displacement engines. |
-| `highlight` | `number` | `0.44` | Specular rim highlight intensity. |
+| `highlight` | `number` | `0.62` (WebGL) / `0.44` (`buildGlassCssStyle`) | Specular rim highlight intensity. |
 | `tintColor` | `string` | `undefined` | Overlay tint color in hex or rgb format. |
-| `tintOpacity` | `number` | `0.12` (WebGL) | Opacity of the tint layer (0 to 1). |
+| `tintOpacity` | `number` | `0.07` (light) / `0.36` (dark) in WebGL | Opacity of the tint layer (0 to 1). |
 | `sceneElement` | `HTMLElement` | `null` | Target DOM element to sample for WebGL refraction mode. |
 | `onEngineChange` | `(engine: GlassEngine) => void` | `undefined` | Callback fired when engine resolves or falls back. |
 

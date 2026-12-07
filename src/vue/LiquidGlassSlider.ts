@@ -2,6 +2,7 @@ import { defineComponent, h, ref, watch, type PropType } from "vue";
 import type {
     GlassCornerStyle,
     GlassRefractionDirection,
+    GlassDragBounds,
     GlassDragMode,
     GlassEngine,
     GlassEngineMode,
@@ -11,10 +12,12 @@ import type {
     GlassSurface,
     GlassTheme,
 } from "../core/types.js";
+import { useLiquidGlassContext } from "./context.js";
 import { useGlassSlider } from "./useGlassSlider.js";
 
 export const LiquidGlassSlider = defineComponent({
     name: "LiquidGlassSlider",
+    inheritAttrs: false,
     props: {
         modelValue: {
             type: [Number, String] as PropType<number | string | undefined>,
@@ -168,6 +171,10 @@ export const LiquidGlassSlider = defineComponent({
             type: [Boolean, String] as PropType<GlassDragMode | undefined>,
             default: undefined,
         },
+        dragBounds: {
+            type: [String, Object] as PropType<GlassDragBounds | undefined>,
+            default: undefined,
+        },
         coalesce: {
             type: Boolean as PropType<boolean | undefined>,
             default: undefined,
@@ -180,16 +187,27 @@ export const LiquidGlassSlider = defineComponent({
             type: Object as PropType<HTMLCanvasElement | null>,
             default: undefined,
         },
+        injectStyles: {
+            type: Boolean as PropType<boolean | undefined>,
+            default: undefined,
+        },
+        styleNonce: {
+            type: String,
+            default: undefined,
+        },
     },
     emits: {
         "update:modelValue": (_value: number) => true,
         change: (_value: number, _input: HTMLInputElement) => true,
         engineChange: (_engine: GlassEngine) => true,
     },
-    setup(props, { emit }) {
+    setup(props, { emit, attrs }) {
         const inputRef = ref<HTMLInputElement | null>(null);
+        const context = useLiquidGlassContext();
 
         const { refresh } = useGlassSlider(inputRef, () => ({
+            modelValue: props.modelValue,
+            value: props.value,
             orientation: props.orientation,
             preset: props.preset,
             theme: props.theme,
@@ -222,14 +240,20 @@ export const LiquidGlassSlider = defineComponent({
             abbeNumber: props.abbeNumber,
             interactive: props.interactive,
             draggable: props.draggable,
+            dragBounds: props.dragBounds,
             coalesce: props.coalesce,
             sceneElement: props.sceneElement,
             sceneCanvas: props.sceneCanvas,
+            injectStyles: props.injectStyles,
+            styleNonce: props.styleNonce,
             onChange: (nextValue, inputEl) => {
                 emit("update:modelValue", nextValue);
                 emit("change", nextValue, inputEl);
             },
-            onEngineChange: (nextEngine) => emit("engineChange", nextEngine),
+            onEngineChange: (nextEngine) => {
+                emit("engineChange", nextEngine);
+                context?.defaults.value?.onEngineChange?.(nextEngine);
+            },
         }));
 
         watch(
@@ -247,18 +271,28 @@ export const LiquidGlassSlider = defineComponent({
             { flush: "post" },
         );
 
-        return () =>
-            h(
+        return () => {
+            const { class: attrClass, style: attrStyle, ...inputAttrs } = attrs;
+            const controlledValue = props.modelValue ?? props.value;
+            const hasHostStyle =
+                attrStyle !== undefined &&
+                attrStyle !== null &&
+                attrStyle !== false &&
+                attrStyle !== "";
+
+            return h(
                 "span",
                 {
                     class: "lg-slider-host",
-                    style: { display: "contents" },
+                    style: hasHostStyle ? [{ display: "block" }, attrStyle] : { display: "contents" },
                 },
                 [
                     h("input", {
+                        ...inputAttrs,
                         ref: inputRef,
                         type: "range",
-                        value: props.modelValue ?? props.value,
+                        class: attrClass ? ["lg-slider-native", attrClass] : "lg-slider-native",
+                        ...(controlledValue !== undefined ? { value: controlledValue } : {}),
                         min: props.min,
                         max: props.max,
                         step: props.step,
@@ -266,5 +300,6 @@ export const LiquidGlassSlider = defineComponent({
                     }),
                 ],
             );
+        };
     },
 });

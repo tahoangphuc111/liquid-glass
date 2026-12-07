@@ -1,8 +1,8 @@
 # React, Next.js, and Vue 3
 
-Framework wrappers manage lifecycle cleanup and reactive option updates automatically.
+Framework wrappers manage lifecycle cleanup, automatic CSS injection, and reactive option updates automatically.
 
-Import base styles once in your app entry:
+Base styles are injected automatically on the client (with deduplication if the static stylesheet is already loaded). For instant SSR glass before hydration or strict CSP without inline `<style>`, you can optionally import the stylesheet once in your app entry (or render `LIQUID_GLASS_STYLES` / `buildGlassCssStyle()`):
 
 ```ts
 import "@tahoangphuc111/liquid-glass/styles.css";

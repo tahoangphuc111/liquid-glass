@@ -126,8 +126,7 @@ function readOptions(): LiquidGlassOptions {
         coalesce: ctrlCoalesce.checked,
         chromaticAberration: ctrlChroma.valueAsNumber,
         abbeNumber: Number(ctrlAbbe.value),
-        onEngineChange(nextEngine) {
-            engineBadge.textContent = nextEngine;
+        onEngineChange() {
             requestAnimationFrame(refreshStats);
         },
     };
@@ -174,6 +173,20 @@ function toSwitchGlassOptions(options: LiquidGlassOptions): LiquidGlassSwitchOpt
     };
 }
 
+function applySwitchStyleVars(): void {
+    switchEl.style.setProperty("--lg-switch-active-ink", ctrlSwitchColor.value);
+    switchEl.style.setProperty(
+        "--lg-switch-track-bg",
+        hexToRgba(ctrlSwitchTrackColor.value, Number(ctrlSwitchTrackOpacity.value)),
+    );
+    switchEl.style.setProperty(
+        "--lg-switch-glider-bg",
+        hexToRgba(ctrlSwitchGliderColor.value, Number(ctrlSwitchGliderOpacity.value)),
+    );
+}
+
+applySwitchStyleVars();
+
 const switchGlass = createGlassSwitch(switchEl, {
     ...toSwitchGlassOptions(readOptions()),
     defaultValue: "home",
@@ -217,6 +230,8 @@ function applyPresetValues(presetKey: GlassPreset): void {
                     .toString(16)
                     .padStart(2, "0");
             ctrlTintColor.value = `#${toHex(red)}${toHex(green)}${toHex(blue)}`;
+        } else {
+            ctrlTintColor.value = "#ffffff";
         }
         if (preset.tintOpacity !== undefined) ctrlTintOpacity.value = String(preset.tintOpacity);
     } else {
@@ -286,15 +301,7 @@ function flushGlassControlUpdates(): void {
     if (controlSnapshot === lastAppliedControlSnapshot) return;
     lastAppliedControlSnapshot = controlSnapshot;
 
-    switchEl.style.setProperty("--lg-switch-active-ink", ctrlSwitchColor.value);
-    switchEl.style.setProperty(
-        "--lg-switch-track-bg",
-        hexToRgba(ctrlSwitchTrackColor.value, Number(ctrlSwitchTrackOpacity.value)),
-    );
-    switchEl.style.setProperty(
-        "--lg-switch-glider-bg",
-        hexToRgba(ctrlSwitchGliderColor.value, Number(ctrlSwitchGliderOpacity.value)),
-    );
+    applySwitchStyleVars();
 
     panelGlass.update(opts);
     dockGlass.update({ ...opts, pill: true });
@@ -483,7 +490,11 @@ panelEl.addEventListener("pointermove", (event) => {
     panelEl.style.left = `${Math.round(originLeft + (event.clientX - startX))}px`;
     panelEl.style.top = `${Math.round(originTop + (event.clientY - startY))}px`;
     if (panelGlass.engine === "webgl") {
-        panelGlass.refreshMotion();
+        if (panelGlass.refreshMotion) {
+            panelGlass.refreshMotion();
+        } else {
+            panelGlass.refresh();
+        }
     } else if (ctrlCoalesce.checked && panelDragRefreshRaf === null) {
         panelDragRefreshRaf = requestAnimationFrame(() => {
             panelDragRefreshRaf = null;
@@ -498,6 +509,7 @@ panelEl.addEventListener("lostpointercapture", stopDragging);
 
 const makeCapsuleDraggable = (targetEl: HTMLElement) => {
     let capsuleDragging = false;
+    let capsulePointerId: number | null = null;
     let capsuleStartX = 0;
     let capsuleStartY = 0;
     let origLeft = 0;
@@ -506,9 +518,11 @@ const makeCapsuleDraggable = (targetEl: HTMLElement) => {
     let cachedCapsuleHeight = 0;
     let capsuleDragRefreshRaf: number | null = null;
     targetEl.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 && event.pointerType === "mouse") return;
+        if (capsuleDragging) return;
         const rect = targetEl.getBoundingClientRect();
         capsuleDragging = true;
+        capsulePointerId = event.pointerId;
         capsuleStartX = event.clientX;
         capsuleStartY = event.clientY;
         origLeft = rect.left;
@@ -522,11 +536,15 @@ const makeCapsuleDraggable = (targetEl: HTMLElement) => {
         targetEl.setPointerCapture(event.pointerId);
     });
     targetEl.addEventListener("pointermove", (event) => {
-        if (!capsuleDragging) return;
+        if (!capsuleDragging || event.pointerId !== capsulePointerId) return;
         targetEl.style.left = `${Math.max(8, Math.min(window.innerWidth - cachedCapsuleWidth - 8, origLeft + event.clientX - capsuleStartX))}px`;
         targetEl.style.top = `${Math.max(8, Math.min(window.innerHeight - cachedCapsuleHeight - 8, origTop + event.clientY - capsuleStartY))}px`;
         if (dockGlass.engine === "webgl") {
-            dockGlass.refreshMotion();
+            if (dockGlass.refreshMotion) {
+                dockGlass.refreshMotion();
+            } else {
+                dockGlass.refresh();
+            }
         } else if (ctrlCoalesce.checked && capsuleDragRefreshRaf === null) {
             capsuleDragRefreshRaf = requestAnimationFrame(() => {
                 capsuleDragRefreshRaf = null;
@@ -534,8 +552,10 @@ const makeCapsuleDraggable = (targetEl: HTMLElement) => {
             });
         }
     });
-    const finish = () => {
+    const finish = (event: PointerEvent) => {
+        if (event.pointerId !== capsulePointerId) return;
         capsuleDragging = false;
+        capsulePointerId = null;
     };
     targetEl.addEventListener("pointerup", finish);
     targetEl.addEventListener("pointercancel", finish);

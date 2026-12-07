@@ -811,4 +811,80 @@ describe("360 droplet button drag and liquid coalescence", () => {
         unregA();
         unregB();
     });
+
+    it("accumulates repeated sub-threshold drift and notifies peers once cumulative movement exceeds threshold", () => {
+        const moverEl = document.createElement("div");
+        const peerEl = document.createElement("div");
+        const notifyMover = vi.fn();
+        const notifyPeer = vi.fn();
+        const unregMover = registerCoalescenceParticipant({
+            element: moverEl,
+            notifyPeerUpdate: notifyMover,
+            readBounds: () => ({ left: 0, top: 0, width: 80, height: 40, radius: 12, bezel: 10 }),
+        });
+        const unregPeer = registerCoalescenceParticipant({
+            element: peerEl,
+            notifyPeerUpdate: notifyPeer,
+            readBounds: () => ({ left: 90, top: 0, width: 80, height: 40, radius: 12, bezel: 10 }),
+        });
+
+        syncCoalescenceGeometry(moverEl, 0, 0, 80, 40, 12, 10, 0, false);
+        syncCoalescenceGeometry(peerEl, 90, 0, 80, 40, 12, 10, 0, false);
+        const initialSnap = collectCoalescenceSnapshot(peerEl);
+        const initialRelX = initialSnap.peers[0]!.relCenterX;
+        notifyPeer.mockClear();
+
+        syncCoalescenceGeometry(moverEl, 0.2, 0, 80, 40, 12, 10, 0, true);
+        expect(notifyPeer).not.toHaveBeenCalled();
+
+        syncCoalescenceGeometry(moverEl, 0.4, 0, 80, 40, 12, 10, 0, true);
+        expect(notifyPeer).toHaveBeenCalledTimes(1);
+
+        const updatedSnap = collectCoalescenceSnapshot(peerEl);
+        expect(updatedSnap.peers[0]!.relCenterX).toBeCloseTo(initialRelX + 0.4, 5);
+
+        unregMover();
+        unregPeer();
+    });
+
+    it("preserves stable snapshot reference identity on identical recomputes without aliasing double buffers", () => {
+        const nodeA = document.createElement("div");
+        const nodeB = document.createElement("div");
+        const distantEl = document.createElement("div");
+        const unregA = registerCoalescenceParticipant({
+            element: nodeA,
+            notifyPeerUpdate: vi.fn(),
+            readBounds: () => ({ left: 0, top: 0, width: 60, height: 40, radius: 12, bezel: 10 }),
+        });
+        const unregB = registerCoalescenceParticipant({
+            element: nodeB,
+            notifyPeerUpdate: vi.fn(),
+            readBounds: () => ({ left: 68, top: 0, width: 60, height: 40, radius: 12, bezel: 10 }),
+        });
+        const unregDistant = registerCoalescenceParticipant({
+            element: distantEl,
+            notifyPeerUpdate: vi.fn(),
+            readBounds: () => ({ left: 2000, top: 2000, width: 60, height: 40, radius: 12, bezel: 10 }),
+        });
+        syncCoalescenceGeometry(nodeA, 0, 0, 60, 40, 12, 10, 0, false);
+        syncCoalescenceGeometry(nodeB, 68, 0, 60, 40, 12, 10, 0, false);
+        syncCoalescenceGeometry(distantEl, 2000, 2000, 60, 40, 12, 10, 0, false);
+
+        const heldSnap = collectCoalescenceSnapshot(nodeA);
+        const heldRelX = heldSnap.peers[0]!.relCenterX;
+
+        syncCoalescenceGeometry(distantEl, 2020, 2000, 60, 40, 12, 10, 0, false);
+        const identicalSnap = collectCoalescenceSnapshot(nodeA);
+        expect(identicalSnap).toBe(heldSnap);
+
+        syncCoalescenceGeometry(nodeB, 78, 0, 60, 40, 12, 10, 0, true);
+        const movedSnap = collectCoalescenceSnapshot(nodeA);
+        expect(movedSnap).not.toBe(heldSnap);
+        expect(heldSnap.peers[0]!.relCenterX).toBe(heldRelX);
+        expect(movedSnap.peers[0]!.relCenterX).toBeCloseTo(heldRelX + 10, 5);
+
+        unregA();
+        unregB();
+        unregDistant();
+    });
 });

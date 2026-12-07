@@ -896,7 +896,7 @@ void main() {
 
     vec2 q = abs(pt) - halfExtents + vec2(radius);
     vec2 qPlus = max(q, 0.0);
-    vec2 quadrantSign = sign(pt);
+    vec2 quadrantSign = step(0.0, pt) * 2.0 - 1.0;
     float axisSelector = step(q.y, q.x);
     float selfSd;
     vec2 edgeNormal;
@@ -932,7 +932,7 @@ void main() {
             vec2 peerPt = pt - peerBounds.xy;
             vec2 peerQ = abs(peerPt) - peerBounds.zw + vec2(peerProps.x);
             vec2 peerQPlus = max(peerQ, 0.0);
-            vec2 peerSign = sign(peerPt);
+            vec2 peerSign = step(0.0, peerPt) * 2.0 - 1.0;
             float peerSd;
             vec2 peerNormal;
             if (uSquircle > 0.5 && peerQPlus.x > 0.0 && peerQPlus.y > 0.0) {
@@ -1079,7 +1079,7 @@ void main() {
     float interferenceWave = 0.0;
     float interferenceMask = 0.0;
     float interferencePhase = 0.0;
-    vec2 quadrantSign = sign(pt);
+    vec2 quadrantSign = step(0.0, pt) * 2.0 - 1.0;
     float axisSelector = step(q.y, q.x);
     vec2 edgeNormal = isSquircleCorner
         ? quadrantSign * squircleNormal
@@ -1692,6 +1692,7 @@ export class GlassWebglRenderer {
     private lastInteriorBlurPx = -1;
     private lastInteriorMedium: GlassMediumCoefficients | null = null;
     private lastInteriorHighlight = -1;
+    private lastInteriorBlurRadiusPx = -1;
     private lastInteriorHollow = -1;
     private lastInteriorTiltH = Number.NaN;
     private lastInteriorTiltV = Number.NaN;
@@ -1970,7 +1971,12 @@ export class GlassWebglRenderer {
                     uploadCtx.imageSmoothingEnabled = true;
                     uploadCtx.imageSmoothingQuality = "high";
                     uploadCtx.clearRect(0, 0, scaledWidth, scaledHeight);
-                    uploadCtx.drawImage(sourceCanvas, 0, 0, scaledWidth, scaledHeight);
+                    try {
+                        uploadCtx.drawImage(sourceCanvas, 0, 0, scaledWidth, scaledHeight);
+                    } catch (error) {
+                        this.releaseSceneStorage();
+                        throw error;
+                    }
                     uploadSource = this.uploadCanvas;
                 }
             }
@@ -1995,21 +2001,26 @@ export class GlassWebglRenderer {
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
         }
-        if (
-            this.hasSceneTextureInitialized &&
-            uploadSource.width === this.sceneCanvasWidth &&
-            uploadSource.height === this.sceneCanvasHeight &&
-            typeof gl.texSubImage2D === "function"
-        ) {
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
-        } else {
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            this.hasSceneTextureInitialized = true;
-            this.sceneTextureMipmapped = false;
+        try {
+            if (
+                this.hasSceneTextureInitialized &&
+                uploadSource.width === this.sceneCanvasWidth &&
+                uploadSource.height === this.sceneCanvasHeight &&
+                typeof gl.texSubImage2D === "function"
+            ) {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+            } else {
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                this.hasSceneTextureInitialized = true;
+                this.sceneTextureMipmapped = false;
+            }
+        } catch (error) {
+            this.releaseSceneStorage();
+            throw error;
         }
         this.sceneMipmapsDirty = this.supportsMipmapGeneration();
         this.sceneCanvasWidth = uploadSource.width;
@@ -2134,8 +2145,16 @@ export class GlassWebglRenderer {
             downPassMode = 0;
         }
 
-        const maxBlurWidth = Math.min(this.maxSceneTextureSize, this.maxViewportWidth);
-        const maxBlurHeight = Math.min(this.maxSceneTextureSize, this.maxViewportHeight);
+        const maxBlurWidth = Math.min(
+            this.maxTextureSize,
+            this.maxViewportWidth,
+            Math.max(this.maxSceneTextureSize, this.sceneCanvasWidth),
+        );
+        const maxBlurHeight = Math.min(
+            this.maxTextureSize,
+            this.maxViewportHeight,
+            Math.max(this.maxSceneTextureSize, this.sceneCanvasHeight),
+        );
         let blurWidth = Math.max(2, Math.round(this.sceneCanvasWidth * blurDownscale));
         let blurHeight = Math.max(2, Math.round(this.sceneCanvasHeight * blurDownscale));
         if (blurWidth > maxBlurWidth || blurHeight > maxBlurHeight) {
@@ -2598,6 +2617,7 @@ export class GlassWebglRenderer {
             sharpness !== this.lastInteriorSharpness ||
             medium !== this.lastInteriorMedium ||
             frame.highlight !== this.lastInteriorHighlight ||
+            blurRadiusPx !== this.lastInteriorBlurRadiusPx ||
             hollowFlag !== this.lastInteriorHollow ||
             lightTiltHorizontal !== this.lastInteriorTiltH ||
             lightTiltVertical !== this.lastInteriorTiltV ||
@@ -2666,7 +2686,10 @@ export class GlassWebglRenderer {
                     gl.uniform4f(this.interiorUMediumLoc, ...medium);
                 }
             }
-            if (this.interiorUHighlightLoc && frame.highlight !== this.lastInteriorHighlight) {
+            if (
+                this.interiorUHighlightLoc &&
+                (frame.highlight !== this.lastInteriorHighlight || blurRadiusPx !== this.lastInteriorBlurRadiusPx)
+            ) {
                 gl.uniform4f(this.interiorUHighlightLoc, frame.highlight, 0, 4.0, blurRadiusPx);
             }
             if (
@@ -2729,6 +2752,7 @@ export class GlassWebglRenderer {
             this.lastInteriorSharpness = sharpness;
             this.lastInteriorMedium = medium;
             this.lastInteriorHighlight = frame.highlight;
+            this.lastInteriorBlurRadiusPx = blurRadiusPx;
             this.lastInteriorHollow = hollowFlag;
             this.lastInteriorTiltH = lightTiltHorizontal;
             this.lastInteriorTiltV = lightTiltVertical;

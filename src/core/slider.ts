@@ -13,6 +13,7 @@ import {
     stepSpringInPlace,
     type DampedSpringParams,
 } from "./spring.js";
+import { ensureGlassStyles } from "./styles.js";
 import type {
     GlassOrientation,
     LiquidGlassOptions,
@@ -53,10 +54,17 @@ const BOUNCE_SPRING: DampedSpringParams = {
 };
 const DRAG_THRESHOLD_PX = 3;
 
+function parseFiniteRangeNumber(raw: string, fallback: number): number {
+    const trimmed = raw.trim();
+    if (trimmed === "") return fallback;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 function computeRangeProgress(input: HTMLInputElement): number {
-    const min = input.min !== "" && Number.isFinite(Number(input.min)) ? Number(input.min) : 0;
-    const max = input.max !== "" && Number.isFinite(Number(input.max)) ? Number(input.max) : 100;
-    const value = input.value !== "" && Number.isFinite(Number(input.value)) ? Number(input.value) : min;
+    const min = parseFiniteRangeNumber(input.min, 0);
+    const max = parseFiniteRangeNumber(input.max, 100);
+    const value = parseFiniteRangeNumber(input.value, min);
     const span = max - min;
     if (!Number.isFinite(span) || span <= 0) return 0;
     const progress = (value - min) / span;
@@ -78,16 +86,17 @@ function stripSliderOwnOptions(
 }
 
 function readNumericInputValue(input: HTMLInputElement): number {
-    const raw = Number(input.value);
-    if (Number.isFinite(raw)) return raw;
-    const min = Number(input.min);
-    return Number.isFinite(min) ? min : 0;
+    const min = parseFiniteRangeNumber(input.min, 0);
+    return parseFiniteRangeNumber(input.value, min);
 }
 
 export function createGlassSlider(
     input: HTMLInputElement,
     options: LiquidGlassSliderOptions = {},
 ): LiquidGlassSliderInstance {
+    if (options.injectStyles !== false) {
+        ensureGlassStyles(input, { nonce: options.styleNonce });
+    }
     const parent = input.parentNode;
     const originalAriaOrientation = input.getAttribute("aria-orientation");
     const hadNativeClass = input.classList.contains("lg-slider-native");
@@ -628,6 +637,14 @@ export function createGlassSlider(
 
         if (Math.abs(targetProgress - visualProgress) > 0.0005 || Math.abs(visualVelocity) > 0.004) {
             ensureMotionLoop();
+        } else if (motionRaf === null && visualProgress !== targetProgress) {
+            visualProgress = targetProgress;
+            visualVelocity = 0;
+            motionSpringState[0] = visualProgress;
+            motionSpringState[1] = 0;
+            if (applyMotionVars() && thumbGlass.engine === "webgl") {
+                thumbGlass.refreshMotion();
+            }
         }
     };
 
@@ -648,30 +665,36 @@ export function createGlassSlider(
     };
 
     let cachedDragRect: DOMRect | null = null;
-    let dragWindowListenersAttached = false;
+    let activeDragWindow: Window | null = null;
+
+    const getHostWindow = (): Window | null =>
+        input.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
 
     const attachDragWindowListeners = (): void => {
-        if (dragWindowListenersAttached || typeof window === "undefined") return;
-        dragWindowListenersAttached = true;
-        window.addEventListener("pointermove", onPointerMove, { passive: true });
-        window.addEventListener("pointerup", onPointerUp);
-        window.addEventListener("pointercancel", onPointerUp);
-        window.addEventListener("blur", onPointerUp);
+        if (activeDragWindow) return;
+        const hostWindow = getHostWindow();
+        if (!hostWindow) return;
+        activeDragWindow = hostWindow;
+        hostWindow.addEventListener("pointermove", onPointerMove, { passive: true });
+        hostWindow.addEventListener("pointerup", onPointerUp);
+        hostWindow.addEventListener("pointercancel", onPointerUp);
+        hostWindow.addEventListener("blur", onPointerUp);
     };
 
     const detachDragWindowListeners = (): void => {
-        if (!dragWindowListenersAttached || typeof window === "undefined") return;
-        dragWindowListenersAttached = false;
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", onPointerUp);
-        window.removeEventListener("pointercancel", onPointerUp);
-        window.removeEventListener("blur", onPointerUp);
+        const dragWindow = activeDragWindow;
+        if (!dragWindow) return;
+        activeDragWindow = null;
+        dragWindow.removeEventListener("pointermove", onPointerMove);
+        dragWindow.removeEventListener("pointerup", onPointerUp);
+        dragWindow.removeEventListener("pointercancel", onPointerUp);
+        dragWindow.removeEventListener("blur", onPointerUp);
     };
 
     const onPointerDown = (event: PointerEvent): void => {
         if (sliderDestroyed || input.disabled) return;
         if ("pointerType" in event && event.pointerType === "mouse" && event.button !== 0) return;
-        if (activePointerId !== null) return;
+        if (isPressed || activePointerId !== null) return;
         if ("pointerId" in event && typeof event.pointerId === "number") {
             activePointerId = event.pointerId;
         }
@@ -684,7 +707,8 @@ export function createGlassSlider(
         if (orientation === "vertical") {
             isHorizontalRtl = false;
         } else if (!rtlMeasured) {
-            isHorizontalRtl = getComputedStyle(input).direction === "rtl";
+            const hostWindow = getHostWindow();
+            isHorizontalRtl = (hostWindow?.getComputedStyle?.(input)?.direction ?? "") === "rtl";
             rtlMeasured = true;
         }
         const coord =
@@ -800,6 +824,14 @@ export function createGlassSlider(
     }) : null;
     inputObserver?.observe(input, { attributes: true, attributeFilter: ["min", "max", "step", "value", "disabled", "dir"] });
 
+    const rootNode = input.getRootNode();
+    const isShadowRoot = Boolean(
+        rootNode &&
+            typeof rootNode === "object" &&
+            (rootNode as Node).nodeType === 11 &&
+            "host" in rootNode,
+    );
+    const resetTarget: EventTarget = isShadowRoot ? rootNode : input.ownerDocument;
     applyMotionVars();
     syncInputAttributes();
     syncExternalCapture();
@@ -808,7 +840,7 @@ export function createGlassSlider(
     input.addEventListener("pointerdown", onPointerDown);
     input.addEventListener("lostpointercapture", onPointerUp);
     reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
-    input.ownerDocument.addEventListener("reset", onFormReset, true);
+    resetTarget.addEventListener("reset", onFormReset, true);
     const unsubSharedScroll = subscribeSharedWindowScroll(onScroll);
 
     return {
@@ -823,6 +855,7 @@ export function createGlassSlider(
         },
         setValue(value: number, animate = true) {
             if (sliderDestroyed || !Number.isFinite(value)) return;
+            const previousValue = readNumericInputValue(input);
             input.value = String(value);
             const animateProgress = animate && !isMotionReduced();
             syncProgress(animateProgress);
@@ -833,7 +866,9 @@ export function createGlassSlider(
             const nextValue = readNumericInputValue(input);
             lastEmittedValue = nextValue;
             lastEventWasInput = false;
-            onChangeCallback?.(nextValue, input);
+            if (nextValue !== previousValue) {
+                onChangeCallback?.(nextValue, input);
+            }
         },
         update(nextOptions: Partial<LiquidGlassSliderOptions>) {
             if (sliderDestroyed || Object.keys(nextOptions).length === 0) return;
@@ -880,7 +915,10 @@ export function createGlassSlider(
                     pressVelocity = 0;
                     bouncePos = 0;
                     bounceVel = 0;
-                    applyMotionVars();
+                    lastBounceEdge = 0;
+                    if (applyMotionVars() && thumbGlass.engine === "webgl") {
+                        thumbGlass.refreshMotion();
+                    }
                 }
             }
 
@@ -962,7 +1000,7 @@ export function createGlassSlider(
             input.removeEventListener("pointerdown", onPointerDown);
             input.removeEventListener("lostpointercapture", onPointerUp);
             reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
-            input.ownerDocument.removeEventListener("reset", onFormReset, true);
+            resetTarget.removeEventListener("reset", onFormReset, true);
             activePointerId = null;
             detachDragWindowListeners();
             unsubSharedScroll();

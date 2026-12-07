@@ -7,14 +7,19 @@ import {
     type MaybeRefOrGetter,
     type Ref,
 } from "vue";
-import { computeMergedOptionPatch, mergeGlassOptions } from "../core/config.js";
+import { mergeGlassOptions } from "../core/config.js";
 import { createGlassSwitch } from "../core/switch.js";
 import type {
     GlassEngine,
     LiquidGlassSwitchInstance,
     LiquidGlassSwitchOptions,
 } from "../core/types.js";
-import { useLiquidGlassContext } from "./context.js";
+import {
+    computeStructuralOptionPatch,
+    resolveVueContextSceneTargets,
+    snapshotGlassOptions,
+    useLiquidGlassContext,
+} from "./context.js";
 
 export interface UseVueGlassSwitchResult {
     engine: Ref<GlassEngine>;
@@ -36,16 +41,37 @@ export function useGlassSwitch(
     const value = ref<string>(initialOptions.value ?? initialOptions.defaultValue ?? "");
     const activeIndex = ref<number>(0);
     let instance: LiquidGlassSwitchInstance | null = null;
+    let boundGliderElement: HTMLElement | null | undefined = undefined;
     let prevMergedOptions: LiquidGlassSwitchOptions | null = null;
 
     const handleChange = (nextValue: string, nextIndex: number, itemElement: HTMLElement) => {
         value.value = nextValue;
         activeIndex.value = nextIndex;
-        toValue(options).onChange?.(nextValue, nextIndex, itemElement);
+        const currentOptions = toValue(options);
+        currentOptions.onChange?.(nextValue, nextIndex, itemElement);
+        if (currentOptions.value !== undefined) {
+            queueMicrotask(() => {
+                if (!instance) return;
+                const latestControlled = toValue(options).value;
+                if (latestControlled === undefined) return;
+                if (instance.value !== latestControlled) {
+                    instance.update({ value: latestControlled });
+                    value.value = instance.value;
+                    activeIndex.value = instance.activeIndex;
+                }
+            });
+        }
+    };
+    const handleDragChange = (offsetX: number, offsetY: number, isDragging: boolean) => {
+        const dragCallback =
+            toValue(options).onDragChange ?? context?.defaults.value?.onDragChange;
+        dragCallback?.(offsetX, offsetY, isDragging);
     };
     const handleEngineChange = (nextEngine: GlassEngine) => {
         engine.value = nextEngine;
-        toValue(options).onEngineChange?.(nextEngine);
+        const engineCallback =
+            toValue(options).onEngineChange ?? context?.defaults.value?.onEngineChange;
+        engineCallback?.(nextEngine);
     };
 
     const syncInstance = () => {
@@ -53,44 +79,65 @@ export function useGlassSwitch(
         if (!element) {
             instance?.destroy();
             instance = null;
+            boundGliderElement = undefined;
             prevMergedOptions = null;
             return;
         }
 
         const currentOptions = toValue(options);
+        const defaultOptions = context?.defaults.value;
+        const hasExplicitScene = Boolean(
+            currentOptions.sceneElement ||
+                currentOptions.sceneCanvas ||
+                defaultOptions?.sceneElement ||
+                defaultOptions?.sceneCanvas,
+        );
+        const mainWantsWebgl = (currentOptions.engine ?? defaultOptions?.engine) === "webgl";
+        const trackWantsWebgl =
+            currentOptions.trackOptions?.engine === "webgl" &&
+            !currentOptions.trackOptions?.sceneElement &&
+            !currentOptions.trackOptions?.sceneCanvas;
+        const gliderWantsWebgl =
+            currentOptions.gliderOptions?.engine === "webgl" &&
+            !currentOptions.gliderOptions?.sceneElement &&
+            !currentOptions.gliderOptions?.sceneCanvas;
         if (
-            (currentOptions.engine ?? context?.defaults.value?.engine) === "webgl" &&
+            (mainWantsWebgl || trackWantsWebgl || gliderWantsWebgl) &&
+            !hasExplicitScene &&
             context &&
             !context.sceneCanvas.value
         ) {
             context.requestSceneCapture();
         }
 
-        const sceneElement = currentOptions.sceneElement ?? context?.sceneElement.value ?? null;
-        const sceneCanvas =
-            currentOptions.sceneCanvas ??
-            (currentOptions.sceneElement &&
-            currentOptions.sceneElement !== context?.sceneElement.value
-                ? null
-                : context?.sceneCanvas.value) ??
-            null;
-        const mergedOptions: LiquidGlassSwitchOptions = {
-            ...mergeGlassOptions(context?.defaults.value, currentOptions),
+        const { sceneElement, sceneCanvas } = resolveVueContextSceneTargets(
+            currentOptions,
+            context,
+        );
+        const mergedOptions: LiquidGlassSwitchOptions = snapshotGlassOptions({
+            ...mergeGlassOptions(defaultOptions, currentOptions),
             sceneCanvas,
             sceneElement,
             onChange: handleChange,
+            onDragChange: handleDragChange,
             onEngineChange: handleEngineChange,
-        };
+        });
 
-        if (!instance || instance.element !== element) {
+        const nextGliderElement = mergedOptions.gliderElement ?? null;
+        if (
+            !instance ||
+            instance.element !== element ||
+            boundGliderElement !== nextGliderElement
+        ) {
             instance?.destroy();
             instance = createGlassSwitch(element, mergedOptions);
+            boundGliderElement = nextGliderElement;
             prevMergedOptions = mergedOptions;
             engine.value = instance.engine;
             value.value = instance.value;
             activeIndex.value = instance.activeIndex;
         } else {
-            const patch = computeMergedOptionPatch(prevMergedOptions, mergedOptions);
+            const patch = computeStructuralOptionPatch(prevMergedOptions, mergedOptions);
             prevMergedOptions = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instance.update(patch);
@@ -112,12 +159,13 @@ export function useGlassSwitch(
             () => context?.defaults.value,
         ],
         syncInstance,
-        { deep: true },
+        { deep: true, flush: "post" },
     );
 
     onBeforeUnmount(() => {
         instance?.destroy();
         instance = null;
+        boundGliderElement = undefined;
         prevMergedOptions = null;
     });
 
@@ -140,7 +188,10 @@ export function useGlassSwitch(
     };
 
     const refresh = () => {
-        instance?.refresh();
+        if (!instance) return;
+        instance.refresh();
+        value.value = instance.value;
+        activeIndex.value = instance.activeIndex;
     };
 
     const setLightTilt = (horizontal: number, vertical: number) => {

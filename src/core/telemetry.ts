@@ -17,6 +17,7 @@ let lastUpgradeAt = 0;
 let loafObserver: PerformanceObserver | null = null;
 let hasLoafSupport = false;
 let lastActiveRenderTimestamp = -Infinity;
+let minQualityTier = 0;
 let onTierChange: TierChangeListener | null = null;
 const tierChangeListeners = new Set<TierChangeListener>();
 
@@ -24,6 +25,16 @@ export let qualityTier = 0;
 export let isGlassDowngraded = false;
 export let qualityUpgrades = 0;
 export let qualityDowngrades = 0;
+
+export function setMinimumQualityTier(tier: number): void {
+    if (!Number.isFinite(tier)) return;
+    minQualityTier = Math.min(2, Math.max(0, Math.trunc(tier)));
+    applyQualityTier(Math.max(qualityTier, minQualityTier));
+    if (qualityTier <= minQualityTier && recoveryTimer !== null) {
+        clearTimeout(recoveryTimer);
+        recoveryTimer = null;
+    }
+}
 
 export function setTierChangeCallback(callback: TierChangeListener | null): void {
     onTierChange = callback;
@@ -42,7 +53,7 @@ export function removeTierChangeListener(listener: TierChangeListener): void {
 
 function recoverQualityAfterQuietPeriod(): void {
     recoveryTimer = null;
-    if (isGlassDowngraded || qualityTier <= 0) return;
+    if (isGlassDowngraded || qualityTier <= minQualityTier) return;
 
     const remaining = recoveryAt - Date.now();
     if (remaining > 0) {
@@ -52,24 +63,26 @@ function recoverQualityAfterQuietPeriod(): void {
     jankStreakCount = 0;
     prevJankOlder = -Infinity;
     prevJankNewer = -Infinity;
-    applyQualityTier(qualityTier - 1);
+    applyQualityTier(Math.max(minQualityTier, qualityTier - 1));
     scheduleQualityRecovery();
 }
 
 export function scheduleQualityRecovery(): void {
-    if (isGlassDowngraded || qualityTier <= 0) return;
+    if (isGlassDowngraded || qualityTier <= minQualityTier) return;
     recoveryAt = Date.now() + recoveryCooldownMs;
     recoveryTimer ??= setTimeout(recoverQualityAfterQuietPeriod, recoveryCooldownMs);
 }
 
 export function applyQualityTier(tier: number): void {
-    if (qualityTier === tier) return;
+    if (!Number.isFinite(tier)) return;
+    const clampedTier = Math.min(2, Math.max(0, Math.trunc(tier)));
+    if (qualityTier === clampedTier) return;
     const prevTier = qualityTier;
     const now = Date.now();
-    if (tier < qualityTier) {
+    if (clampedTier < qualityTier) {
         qualityUpgrades++;
         lastUpgradeAt = now;
-        if (tier <= 0) {
+        if (clampedTier <= minQualityTier) {
             recoveryCooldownMs = QUALITY_RECOVERY_MS;
         }
     } else {
@@ -78,15 +91,24 @@ export function applyQualityTier(tier: number): void {
             recoveryCooldownMs = Math.min(MAX_RECOVERY_COOLDOWN_MS, recoveryCooldownMs * 2);
         }
     }
-    qualityTier = tier;
-    onTierChange?.(tier, prevTier);
-    for (const listener of tierChangeListeners) {
-        listener(tier, prevTier);
+    qualityTier = clampedTier;
+    if (onTierChange) {
+        try {
+            onTierChange(clampedTier, prevTier);
+        } catch {
+        }
+    }
+    for (const listener of Array.from(tierChangeListeners)) {
+        if (!tierChangeListeners.has(listener)) continue;
+        try {
+            listener(clampedTier, prevTier);
+        } catch {
+        }
     }
 }
 
 export function recordActiveRenderFrame(timestamp?: number, isBurstStart = false): void {
-    if (isGlassDowngraded || hasLoafSupport) return;
+    if (isGlassDowngraded || (hasLoafSupport && loafObserver !== null)) return;
     if (typeof document !== "undefined" && document.hidden) {
         lastActiveRenderTimestamp = -Infinity;
         return;
@@ -109,8 +131,8 @@ export function recordActiveRenderFrame(timestamp?: number, isBurstStart = false
 }
 
 export function recordJankFrame(timestamp: number): void {
-    if (isGlassDowngraded) return;
-    if (qualityTier > 0) scheduleQualityRecovery();
+    if (!Number.isFinite(timestamp) || isGlassDowngraded) return;
+    if (qualityTier > minQualityTier) scheduleQualityRecovery();
     if (qualityTier >= 2) return;
 
     if (
@@ -145,14 +167,13 @@ export function downgradeLiquidGlass(): void {
 }
 
 export function initLoafTelemetry(): void {
-    if (recoveryTimer === null && qualityTier > 0 && !isGlassDowngraded) {
+    if (recoveryTimer === null && qualityTier > minQualityTier && !isGlassDowngraded) {
         scheduleQualityRecovery();
     }
     if (loafObserver || typeof PerformanceObserver !== "function") return;
     try {
         if (PerformanceObserver.supportedEntryTypes?.includes("long-animation-frame")) {
-            hasLoafSupport = true;
-            loafObserver = new PerformanceObserver((list) => {
+            const observer = new PerformanceObserver((list) => {
                 if (typeof document !== "undefined" && document.hidden) return;
                 for (const entry of list.getEntries()) {
                     const loaf = entry as PerformanceEntry & { blockingDuration?: number };
@@ -161,9 +182,13 @@ export function initLoafTelemetry(): void {
                     }
                 }
             });
-            loafObserver.observe({ type: "long-animation-frame", buffered: false });
+            observer.observe({ type: "long-animation-frame", buffered: false });
+            loafObserver = observer;
+            hasLoafSupport = true;
         }
     } catch {
+        loafObserver = null;
+        hasLoafSupport = false;
     }
 }
 
@@ -172,6 +197,7 @@ export function disconnectLoafTelemetry(): void {
         loafObserver.disconnect();
         loafObserver = null;
     }
+    hasLoafSupport = false;
     if (recoveryTimer !== null) {
         clearTimeout(recoveryTimer);
         recoveryTimer = null;
@@ -187,6 +213,7 @@ export function resetTelemetryForTesting(): void {
     lastUpgradeAt = 0;
     hasLoafSupport = false;
     lastActiveRenderTimestamp = -Infinity;
+    minQualityTier = 0;
     qualityTier = 0;
     isGlassDowngraded = false;
     qualityUpgrades = 0;

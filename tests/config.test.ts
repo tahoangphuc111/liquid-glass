@@ -24,6 +24,7 @@ import {
     pickMapScale,
     parseElementGlassAttributes,
     resolveGlassConfig,
+    resolveGlassTheme,
 } from "../src/core/config.js";
 import { parseCssColorToRgb } from "../src/core/webglRenderer.js";
 
@@ -245,5 +246,97 @@ describe("LiquidGlass configuration and helpers", () => {
         expect(resolveSharpnessPixelRatio(DEFAULT_CLEAR_SHARPNESS, 1)).toBeCloseTo(3.3, 6);
         expect(resolveSharpnessPixelRatio(1, 1)).toBe(4);
         expect(resolveSharpnessPixelRatio(1, 2)).toBe(4);
+    });
+
+    it("parses valueless HTML boolean data-lg attributes as true and clamps negative radius", () => {
+        const el = document.createElement("div");
+        el.setAttribute("data-lg-pill", "");
+        el.setAttribute("data-lg-hollow", "");
+        el.setAttribute("data-lg-interactive", "");
+        el.setAttribute("data-lg-coalesce", "");
+        el.setAttribute("data-lg-always-on", "");
+        el.setAttribute("data-lg-adaptive-refraction", "");
+        el.setAttribute("data-lg-inject-styles", "");
+        el.setAttribute("data-lg-draggable", "");
+
+        expect(parseElementGlassAttributes(el)).toEqual({
+            pill: true,
+            hollow: true,
+            interactive: true,
+            coalesce: true,
+            alwaysOn: true,
+            adaptiveRefraction: true,
+            injectStyles: true,
+            draggable: true,
+        });
+
+        const readerOnly = {
+            getAttribute: (name: string) => el.getAttribute(name),
+        };
+        expect(parseElementGlassAttributes(readerOnly)).toEqual({
+            pill: true,
+            hollow: true,
+            interactive: true,
+            coalesce: true,
+            alwaysOn: true,
+            adaptiveRefraction: true,
+            injectStyles: true,
+            draggable: true,
+        });
+
+        expect(resolveGlassConfig({ radius: -18 }).radius).toBe(0);
+    });
+
+    it("resolves theme against element ownerDocument and defaultView across realms", () => {
+        const foreignDoc = document.implementation.createHTMLDocument("foreign");
+        foreignDoc.documentElement.classList.add("dark");
+        const foreignEl = foreignDoc.createElement("div");
+        foreignDoc.body.appendChild(foreignEl);
+
+        expect(resolveGlassTheme("auto", foreignEl)).toBe("dark");
+        expect(resolveGlassTheme("auto", document.body)).toBe("light");
+
+        const mediaDoc = document.implementation.createHTMLDocument("media-foreign");
+        const mediaEl = mediaDoc.createElement("div");
+        mediaDoc.body.appendChild(mediaEl);
+        Object.defineProperty(mediaDoc, "defaultView", {
+            configurable: true,
+            value: {
+                getComputedStyle: () => ({ colorScheme: "" }),
+                matchMedia: (query: string) => ({ matches: query === "(prefers-color-scheme: dark)" }),
+            },
+        });
+        expect(resolveGlassTheme("auto", mediaEl)).toBe("dark");
+    });
+
+    it("compares dragBounds, trackOptions, and gliderOptions structurally in computeMergedOptionPatch", () => {
+        const boundsElA = document.createElement("div");
+        const boundsElB = document.createElement("div");
+        const prev = {
+            dragBounds: { minX: -20, maxX: 20, minY: -10, maxY: 10 },
+            trackOptions: { blur: 4, lightTilt: { horizontal: 0.2, vertical: -0.3 } },
+            gliderOptions: { highlight: 0.8, lightTilt: { horizontal: -0.5, vertical: 0.1 } },
+        };
+        const identical = {
+            dragBounds: { minX: -20, maxX: 20, minY: -10, maxY: 10 },
+            trackOptions: { blur: 4, lightTilt: { horizontal: 0.2, vertical: -0.3 } },
+            gliderOptions: { highlight: 0.8, lightTilt: { horizontal: -0.5, vertical: 0.1 } },
+        };
+        expect(computeMergedOptionPatch(prev, identical)).toEqual({});
+
+        const modified = {
+            dragBounds: { minX: -20, maxX: 40, minY: -10, maxY: 10 },
+            trackOptions: { blur: 4, lightTilt: { horizontal: 0.6, vertical: -0.3 } },
+            gliderOptions: { highlight: 0.8, lightTilt: { horizontal: -0.5, vertical: 0.1 } },
+        };
+        expect(computeMergedOptionPatch(prev, modified)).toEqual({
+            dragBounds: { minX: -20, maxX: 40, minY: -10, maxY: 10 },
+            trackOptions: { blur: 4, lightTilt: { horizontal: 0.6, vertical: -0.3 } },
+        });
+
+        expect(computeMergedOptionPatch({ dragBounds: boundsElA }, { dragBounds: boundsElA })).toEqual({});
+        expect(computeMergedOptionPatch({ dragBounds: boundsElA }, { dragBounds: boundsElB })).toEqual({
+            dragBounds: boundsElB,
+        });
     });
 });

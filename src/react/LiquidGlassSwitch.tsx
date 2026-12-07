@@ -1,7 +1,8 @@
 import {
     forwardRef,
+    useCallback,
     useEffect,
-    useImperativeHandle,
+    useLayoutEffect,
     useRef,
     type ComponentPropsWithoutRef,
     type ElementType,
@@ -9,8 +10,11 @@ import {
     type ReactElement,
     type ReactNode,
 } from "react";
+import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type { LiquidGlassSwitchOptions } from "../core/types.js";
 import { useGlassSwitch } from "./useGlassSwitch.js";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export interface LiquidGlassSwitchItem {
     value: string;
@@ -89,13 +93,34 @@ const LiquidGlassSwitchImpl = forwardRef<
         coalesce,
         sceneElement,
         sceneCanvas,
+        injectStyles,
+        styleNonce,
         onEngineChange,
         ...restProps
     },
     ref,
 ) {
     const containerRef = useRef<HTMLElement | null>(null);
-    useImperativeHandle(ref, () => containerRef.current as HTMLElement);
+    const setMergedRef = useCallback(
+        (node: HTMLElement | null) => {
+            containerRef.current = node;
+            if (typeof ref === "function") {
+                const cleanup: unknown = ref(node);
+                if (node !== null && typeof cleanup === "function") {
+                    const cleanupCallback = cleanup as () => void;
+                    return () => {
+                        containerRef.current = null;
+                        cleanupCallback();
+                    };
+                }
+                return;
+            }
+            if (ref) {
+                ref.current = node;
+            }
+        },
+        [ref],
+    );
 
     const { refresh } = useGlassSwitch(containerRef, {
         value,
@@ -142,23 +167,37 @@ const LiquidGlassSwitchImpl = forwardRef<
         coalesce,
         sceneElement,
         sceneCanvas,
+        injectStyles,
+        styleNonce,
         onEngineChange,
     });
 
-    const didMountRef = useRef(false);
+    const itemsStructureKey = items
+        ? items
+              .map(
+                  (item) =>
+                      `${item.value}|${item.disabled ? 1 : 0}|${item.href ?? ""}`,
+              )
+              .join("\0")
+        : null;
+    const prevItemsStructureKeyRef = useRef<string | null>(itemsStructureKey);
     useEffect(() => {
-        if (!didMountRef.current) {
-            didMountRef.current = true;
+        if (prevItemsStructureKeyRef.current === itemsStructureKey) {
             return;
         }
+        prevItemsStructureKeyRef.current = itemsStructureKey;
         refresh();
-    }, [items, children, refresh]);
+    }, [itemsStructureKey, refresh]);
+
+    useIsomorphicLayoutEffect(() => {
+        resyncGlassRuntimeClasses(containerRef.current);
+    }, [className, as]);
 
     const Component = (as ?? "nav") as ElementType;
     const classes = className ? `lg-switch ${className}` : "lg-switch";
 
     return (
-        <Component ref={containerRef} className={classes} {...restProps}>
+        <Component ref={setMergedRef} className={classes} {...restProps}>
             {items
                 ? items.map((item: LiquidGlassSwitchItem) =>
                       item.href ? (

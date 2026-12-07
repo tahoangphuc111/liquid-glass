@@ -7,9 +7,16 @@ import {
     LiquidGlassProvider,
     LiquidGlassSlider,
     LiquidGlassSwitch,
+    requestDeviceTiltPermission,
     resolveSwitchValueForPathname,
+    type GlassRefractionDirection,
+    type GlassSwitchOrientation,
+    type LiquidGlassInstance,
+    type LiquidGlassSwitchLayerOptions,
 } from "../src/next/index.js";
 import { destroyLiquidGlass } from "../src/index.js";
+import { registerGlassRuntimeClassSync } from "../src/core/runtimeClasses.js";
+import * as coreSwitch from "../src/core/switch.js";
 
 describe("Next.js bindings (@tahoangphuc111/liquid-glass/next)", () => {
     afterEach(() => {
@@ -222,5 +229,139 @@ describe("Next.js bindings (@tahoangphuc111/liquid-glass/next)", () => {
 
         render(<LiquidGlassSlider data-testid="next-slider" engine="css" min={0} max={100} defaultValue={55} />);
         expect(screen.getByTestId("next-slider").closest(".lg-slider")).not.toBeNull();
+    });
+
+    it("skips external-origin and non-http URLs in resolveSwitchValueForPathname", () => {
+        const items = [
+            { value: "github", href: "https://github.com/", label: "GitHub" },
+            { value: "mail", href: "mailto:hi@example.com", label: "Mail" },
+            { value: "home", href: "/", label: "Home" },
+            { value: "docs", href: "/docs", label: "Docs" },
+        ];
+
+        expect(resolveSwitchValueForPathname(items, "/")).toBe("home");
+        expect(
+            resolveSwitchValueForPathname(
+                [{ value: "github", href: "https://github.com/", label: "GitHub" }],
+                "/",
+            ),
+        ).toBeUndefined();
+        expect(
+            resolveSwitchValueForPathname(
+                [{ value: "github", href: "https://github.com/org", label: "GitHub" }],
+                "https://github.com/org/repo",
+            ),
+        ).toBe("github");
+        expect(
+            resolveSwitchValueForPathname(
+                [{ value: "github", href: "https://github.com/", label: "GitHub" }],
+                "https://example.com/",
+            ),
+        ).toBeUndefined();
+    });
+
+    it("avoids history patching when not needed, snaps on initial route without animation, resyncs dynamic classes, keeps forwarded ref stable, and avoids inline items refresh thrash", () => {
+        const originalPush = window.history.pushState;
+        const originalReplace = window.history.replaceState;
+
+        const controlledView = render(
+            <LiquidGlassSwitch
+                engine="css"
+                value="home"
+                items={[
+                    { value: "home", href: "/", label: "Home" },
+                    { value: "about", href: "/about", label: "About" },
+                ]}
+            />,
+        );
+        expect(window.history.pushState).toBe(originalPush);
+        expect(window.history.replaceState).toBe(originalReplace);
+        controlledView.unmount();
+
+        const buttonOnlyView = render(
+            <LiquidGlassSwitch
+                engine="css"
+                items={[
+                    { value: "tab-a", label: "Tab A" },
+                    { value: "tab-b", label: "Tab B" },
+                ]}
+            />,
+        );
+        expect(window.history.pushState).toBe(originalPush);
+        buttonOnlyView.unmount();
+
+        const refreshSpies: Array<ReturnType<typeof vi.spyOn>> = [];
+        const realCreateSwitch = coreSwitch.createGlassSwitch;
+        vi.spyOn(coreSwitch, "createGlassSwitch").mockImplementation((el, opts) => {
+            const inst = realCreateSwitch(el, opts);
+            refreshSpies.push(vi.spyOn(inst, "refresh"));
+            return inst;
+        });
+
+        window.history.replaceState(null, "", "/about");
+        const onChangeSpy = vi.fn();
+        const refCleanup = vi.fn();
+        const callbackRef = vi.fn(() => refCleanup);
+
+        const initialLoadView = render(
+            <LiquidGlassSwitch
+                ref={callbackRef}
+                engine="css"
+                className="nav-a"
+                data-testid="next-route-switch"
+                onChange={onChangeSpy}
+                items={[
+                    { value: "home", href: "/home", label: "Home" },
+                    { value: "about", href: "/about", label: "About" },
+                ]}
+            />,
+        );
+
+        const navEl = screen.getByTestId("next-route-switch");
+        const aboutTab = screen.getByRole("tab", { name: "About" });
+        expect(aboutTab.classList.contains("active")).toBe(true);
+        expect(navEl.classList.contains("is-animating")).toBe(false);
+        expect(onChangeSpy).not.toHaveBeenCalled();
+        expect(callbackRef).toHaveBeenCalledTimes(1);
+
+        const unregisterSync = registerGlassRuntimeClassSync(navEl, () => {
+            navEl.classList.add("lg-on");
+        });
+        navEl.classList.add("lg-on");
+        const refreshSpy = refreshSpies[0]!;
+        refreshSpy.mockClear();
+
+        initialLoadView.rerender(
+            <LiquidGlassSwitch
+                ref={callbackRef}
+                engine="css"
+                className="nav-b"
+                data-testid="next-route-switch"
+                onChange={onChangeSpy}
+                items={[
+                    { value: "home", href: "/home", label: "Home" },
+                    { value: "about", href: "/about", label: "About" },
+                ]}
+            />,
+        );
+        expect(navEl.classList.contains("nav-b")).toBe(true);
+        expect(navEl.classList.contains("lg-on")).toBe(true);
+        expect(callbackRef).toHaveBeenCalledTimes(1);
+        expect(refCleanup).not.toHaveBeenCalled();
+        expect(refreshSpy).not.toHaveBeenCalled();
+
+        unregisterSync();
+        initialLoadView.unmount();
+        expect(refCleanup).toHaveBeenCalledTimes(1);
+
+        const direction: GlassRefractionDirection = "all";
+        const switchOrientation: GlassSwitchOrientation = "horizontal";
+        const layerOpts: LiquidGlassSwitchLayerOptions = { highlight: 0.8 };
+        const instanceRef: LiquidGlassInstance | null = null;
+        expect(direction).toBe("all");
+        expect(switchOrientation).toBe("horizontal");
+        expect(layerOpts.highlight).toBe(0.8);
+        expect(instanceRef).toBeNull();
+        expect(typeof requestDeviceTiltPermission).toBe("function");
     });
 });

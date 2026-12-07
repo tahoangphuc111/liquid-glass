@@ -480,52 +480,78 @@ function hslToSrgb(hueDeg: number, sat: number, light: number): [number, number,
     return [clamp01(r + match), clamp01(g + match), clamp01(b + match)];
 }
 
-export function parseCssAngleDegrees(token: string): number {
+const STRICT_NUMBER_OR_PERCENT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/;
+const STRICT_ANGLE_OR_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:deg|rad|grad|turn)?$/;
+
+function parseCssAngleDegreesStrict(token: string): number | null {
     const trimmed = token.trim().toLowerCase();
+    if (trimmed === "none") return 0;
+    if (!STRICT_ANGLE_OR_NUMBER_PATTERN.test(trimmed)) return null;
     const numeric = parseFloat(trimmed);
-    if (!Number.isFinite(numeric)) return 0;
+    if (!Number.isFinite(numeric)) return null;
     if (trimmed.endsWith("grad")) return numeric * 0.9;
     if (trimmed.endsWith("rad")) return (numeric * 180) / Math.PI;
     if (trimmed.endsWith("turn")) return numeric * 360;
     return numeric;
 }
 
-function parseNumericOrPercent(token: string, percentScale: number, unitScale = 1): number {
-    const trimmed = token.trim();
+export function parseCssAngleDegrees(token: string): number {
+    return parseCssAngleDegreesStrict(token) ?? 0;
+}
+
+function parseNumericOrPercent(token: string, percentScale: number, unitScale = 1): number | null {
+    const trimmed = token.trim().toLowerCase();
     if (trimmed === "none") return 0;
+    if (!STRICT_NUMBER_OR_PERCENT_PATTERN.test(trimmed)) return null;
     const numeric = parseFloat(trimmed);
-    if (!Number.isFinite(numeric)) return 0;
+    if (!Number.isFinite(numeric)) return null;
     return trimmed.endsWith("%") ? (numeric / 100) * percentScale : numeric * unitScale;
 }
 
-function parseAlphaToken(token: string | undefined): number {
-    if (!token) return 1;
-    const trimmed = token.trim();
+function parseAlphaToken(token: string | undefined): number | null {
+    if (token === undefined) return 1;
+    const trimmed = token.trim().toLowerCase();
+    if (!trimmed) return null;
     if (trimmed === "none") return 0;
+    if (!STRICT_NUMBER_OR_PERCENT_PATTERN.test(trimmed)) return null;
     const numeric = parseFloat(trimmed);
-    if (!Number.isFinite(numeric)) return 1;
+    if (!Number.isFinite(numeric)) return null;
     return clamp01(trimmed.endsWith("%") ? numeric / 100 : numeric);
 }
 
-function splitColorFunctionArgs(inner: string): { args: string[]; alpha: number } {
+function splitColorFunctionArgs(inner: string): { args: string[]; alpha: number } | null {
     const slashIndex = inner.indexOf("/");
+    if (slashIndex >= 0 && inner.indexOf("/", slashIndex + 1) >= 0) return null;
     const head = (slashIndex >= 0 ? inner.slice(0, slashIndex) : inner).trim();
     const tail = slashIndex >= 0 ? inner.slice(slashIndex + 1).trim() : undefined;
+    if (!head) return null;
     if (head.includes(",")) {
-        const parts = head.split(",").map((part) => part.trim()).filter(Boolean);
+        if (tail !== undefined) return null;
+        const rawParts = head.split(",");
+        const parts: string[] = [];
+        for (let index = 0; index < rawParts.length; index++) {
+            const part = rawParts[index]!.trim();
+            if (!part) return null;
+            parts.push(part);
+        }
+        if (parts.length !== 3 && parts.length !== 4) return null;
+        const alpha = parseAlphaToken(parts[3]);
+        if (alpha === null) return null;
         return {
             args: parts.slice(0, 3),
-            alpha: tail !== undefined ? parseAlphaToken(tail) : parseAlphaToken(parts[3]),
+            alpha,
         };
     }
     const parts = head.split(/\s+/).filter(Boolean);
+    const alpha = parseAlphaToken(tail);
+    if (alpha === null) return null;
     return {
         args: parts,
-        alpha: parseAlphaToken(tail),
+        alpha,
     };
 }
 
-function splitTopLevelByComma(text: string): string[] {
+function splitTopLevelByComma(text: string): string[] | null {
     const parts: string[] = [];
     let depth = 0;
     let start = 0;
@@ -533,16 +559,20 @@ function splitTopLevelByComma(text: string): string[] {
         const ch = text[index]!;
         if (ch === "(") {
             depth += 1;
-        } else if (ch === ")" && depth > 0) {
+        } else if (ch === ")") {
             depth -= 1;
+            if (depth < 0) return null;
         } else if (ch === "," && depth === 0) {
             const slice = text.slice(start, index).trim();
-            if (slice) parts.push(slice);
+            if (!slice) return null;
+            parts.push(slice);
             start = index + 1;
         }
     }
+    if (depth !== 0) return null;
     const tail = text.slice(start).trim();
-    if (tail) parts.push(tail);
+    if (!tail) return null;
+    parts.push(tail);
     return parts;
 }
 
@@ -563,14 +593,37 @@ function isSignedNumberEndPercent(trimmed: string): { splitAt: number; numStart:
     const len = trimmed.length;
     if (len < 3 || trimmed.charCodeAt(len - 1) !== 37) return null;
     let cursor = len - 2;
-    let hasDigits = false;
+    const trailingDigitsEnd = cursor;
     while (cursor >= 0) {
         const ch = trimmed.charCodeAt(cursor);
         if (ch >= 48 && ch <= 57) {
-            hasDigits = true;
             cursor--;
         } else {
             break;
+        }
+    }
+    let hasMantissaDigits = cursor < trailingDigitsEnd;
+    if (hasMantissaDigits && cursor >= 0) {
+        let expCursor = cursor;
+        const signCh = trimmed.charCodeAt(expCursor);
+        if (signCh === 43 || signCh === 45) {
+            expCursor--;
+        }
+        if (expCursor >= 0) {
+            const expChar = trimmed.charCodeAt(expCursor);
+            if (expChar === 101 || expChar === 69) {
+                cursor = expCursor - 1;
+                hasMantissaDigits = false;
+                while (cursor >= 0) {
+                    const ch = trimmed.charCodeAt(cursor);
+                    if (ch >= 48 && ch <= 57) {
+                        hasMantissaDigits = true;
+                        cursor--;
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
     }
     if (cursor >= 0 && trimmed.charCodeAt(cursor) === 46) {
@@ -578,14 +631,14 @@ function isSignedNumberEndPercent(trimmed: string): { splitAt: number; numStart:
         while (cursor >= 0) {
             const ch = trimmed.charCodeAt(cursor);
             if (ch >= 48 && ch <= 57) {
-                hasDigits = true;
+                hasMantissaDigits = true;
                 cursor--;
             } else {
                 break;
             }
         }
     }
-    if (!hasDigits) return null;
+    if (!hasMantissaDigits) return null;
     if (cursor >= 0) {
         const ch = trimmed.charCodeAt(cursor);
         if (ch === 43 || ch === 45) cursor--;
@@ -625,7 +678,29 @@ function isSignedNumberStartPercent(trimmed: string): { numEnd: number; exprStar
             }
         }
     }
-    if (!hasDigits || cursor >= len || trimmed.charCodeAt(cursor) !== 37) return null;
+    if (!hasDigits) return null;
+    if (cursor < len) {
+        const expChar = trimmed.charCodeAt(cursor);
+        if (expChar === 101 || expChar === 69) {
+            cursor++;
+            if (cursor < len) {
+                const expSign = trimmed.charCodeAt(cursor);
+                if (expSign === 43 || expSign === 45) cursor++;
+            }
+            let hasExpDigits = false;
+            while (cursor < len) {
+                const ch = trimmed.charCodeAt(cursor);
+                if (ch >= 48 && ch <= 57) {
+                    hasExpDigits = true;
+                    cursor++;
+                } else {
+                    break;
+                }
+            }
+            if (!hasExpDigits) return null;
+        }
+    }
+    if (cursor >= len || trimmed.charCodeAt(cursor) !== 37) return null;
     const numEnd = cursor + 1;
     cursor = numEnd;
     if (cursor >= len || trimmed.charCodeAt(cursor) > 32) return null;
@@ -656,7 +731,7 @@ function parseColorMixStopExpr(component: string): { expr: string; percent: numb
 
 function createColorMixFrame(inner: string): ColorMixFrame | null {
     const commaParts = splitTopLevelByComma(inner);
-    if (commaParts.length !== 3) return null;
+    if (!commaParts || commaParts.length !== 3) return null;
 
     const methodTokens = commaParts[0]!.toLowerCase().split(/\s+/).filter(Boolean);
     if (methodTokens[0] !== "in" || methodTokens.length < 2) return null;
@@ -669,6 +744,9 @@ function createColorMixFrame(inner: string): ColorMixFrame | null {
 
     let p1 = stop1.percent;
     let p2 = stop2.percent;
+    if ((p1 !== null && (p1 < 0 || p1 > 100)) || (p2 !== null && (p2 < 0 || p2 > 100))) {
+        return null;
+    }
     if (p1 === null && p2 === null) {
         p1 = 50;
         p2 = 50;
@@ -1017,51 +1095,58 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
         }
     }
     const rawInner = trimmed.slice(openParen + 1, trimmedLen - 1);
-    if (!rawInner) return null;
+    if (!rawInner || rawInner.includes("(") || rawInner.includes(")")) return null;
     const fnName = trimmed.slice(0, openParen).toLowerCase();
-    const { args, alpha } = splitColorFunctionArgs(rawInner);
+    const parsedArgs = splitColorFunctionArgs(rawInner);
+    if (!parsedArgs) return null;
+    const { args, alpha } = parsedArgs;
 
     if (fnName === "rgb" || fnName === "rgba") {
-        if (args.length < 3) return null;
-        return [
-            clamp01(parseNumericOrPercent(args[0]!, 1, 1 / 255)),
-            clamp01(parseNumericOrPercent(args[1]!, 1, 1 / 255)),
-            clamp01(parseNumericOrPercent(args[2]!, 1, 1 / 255)),
-            alpha,
-        ];
+        if (args.length !== 3) return null;
+        const red = parseNumericOrPercent(args[0]!, 1, 1 / 255);
+        const green = parseNumericOrPercent(args[1]!, 1, 1 / 255);
+        const blue = parseNumericOrPercent(args[2]!, 1, 1 / 255);
+        if (red === null || green === null || blue === null) return null;
+        return [clamp01(red), clamp01(green), clamp01(blue), alpha];
     }
 
     if (fnName === "hsl" || fnName === "hsla") {
-        if (args.length < 3) return null;
-        const [red, green, blue] = hslToSrgb(
-            parseCssAngleDegrees(args[0]!),
-            parseNumericOrPercent(args[1]!, 1, 0.01),
-            parseNumericOrPercent(args[2]!, 1, 0.01),
-        );
+        if (args.length !== 3) return null;
+        const hue = parseCssAngleDegreesStrict(args[0]!);
+        const saturation = parseNumericOrPercent(args[1]!, 1, 0.01);
+        const lightness = parseNumericOrPercent(args[2]!, 1, 0.01);
+        if (hue === null || saturation === null || lightness === null) return null;
+        const [red, green, blue] = hslToSrgb(hue, saturation, lightness);
         return [red, green, blue, alpha];
     }
 
     if (fnName === "hwb") {
-        if (args.length < 3) return null;
-        const [red, green, blue] = hwbToSrgb(
-            parseCssAngleDegrees(args[0]!),
-            parseNumericOrPercent(args[1]!, 1, 0.01),
-            parseNumericOrPercent(args[2]!, 1, 0.01),
-        );
+        if (args.length !== 3) return null;
+        const hue = parseCssAngleDegreesStrict(args[0]!);
+        const whiteness = parseNumericOrPercent(args[1]!, 1, 0.01);
+        const blackness = parseNumericOrPercent(args[2]!, 1, 0.01);
+        if (hue === null || whiteness === null || blackness === null) return null;
+        const [red, green, blue] = hwbToSrgb(hue, whiteness, blackness);
         return [red, green, blue, alpha];
     }
 
     if (fnName === "oklab" || fnName === "oklch") {
-        if (args.length < 3) return null;
-        const lightness = clamp01(parseNumericOrPercent(args[0]!, 1, 1));
+        if (args.length !== 3) return null;
+        const rawLightness = parseNumericOrPercent(args[0]!, 1, 1);
+        if (rawLightness === null) return null;
+        const lightness = clamp01(rawLightness);
         if (fnName === "oklab") {
             const labA = parseNumericOrPercent(args[1]!, 0.4, 1);
             const labB = parseNumericOrPercent(args[2]!, 0.4, 1);
+            if (labA === null || labB === null) return null;
             const [red, green, blue] = oklabToSrgb(lightness, labA, labB);
             return [red, green, blue, alpha];
         }
-        const chroma = Math.max(0, parseNumericOrPercent(args[1]!, 0.4, 1));
-        const hueRad = (parseCssAngleDegrees(args[2]!) * Math.PI) / 180;
+        const rawChroma = parseNumericOrPercent(args[1]!, 0.4, 1);
+        const hueDeg = parseCssAngleDegreesStrict(args[2]!);
+        if (rawChroma === null || hueDeg === null) return null;
+        const chroma = Math.max(0, rawChroma);
+        const hueRad = (hueDeg * Math.PI) / 180;
         const [red, green, blue] = oklabToSrgb(
             lightness,
             chroma * Math.cos(hueRad),
@@ -1071,16 +1156,22 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
     }
 
     if (fnName === "lab" || fnName === "lch") {
-        if (args.length < 3) return null;
-        const lightness = Math.max(0, parseNumericOrPercent(args[0]!, 100, 1));
+        if (args.length !== 3) return null;
+        const rawLightness = parseNumericOrPercent(args[0]!, 100, 1);
+        if (rawLightness === null) return null;
+        const lightness = Math.max(0, rawLightness);
         if (fnName === "lab") {
             const labA = parseNumericOrPercent(args[1]!, 125, 1);
             const labB = parseNumericOrPercent(args[2]!, 125, 1);
+            if (labA === null || labB === null) return null;
             const [red, green, blue] = cieLabD50ToSrgb(lightness, labA, labB);
             return [red, green, blue, alpha];
         }
-        const chroma = Math.max(0, parseNumericOrPercent(args[1]!, 150, 1));
-        const hueRad = (parseCssAngleDegrees(args[2]!) * Math.PI) / 180;
+        const rawChroma = parseNumericOrPercent(args[1]!, 150, 1);
+        const hueDeg = parseCssAngleDegreesStrict(args[2]!);
+        if (rawChroma === null || hueDeg === null) return null;
+        const chroma = Math.max(0, rawChroma);
+        const hueRad = (hueDeg * Math.PI) / 180;
         const [red, green, blue] = cieLabD50ToSrgb(
             lightness,
             chroma * Math.cos(hueRad),
@@ -1090,11 +1181,12 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
     }
 
     if (fnName === "color") {
-        if (args.length < 4) return null;
+        if (args.length !== 4) return null;
         const space = args[0]!.toLowerCase();
         const c1 = parseNumericOrPercent(args[1]!, 1, 1);
         const c2 = parseNumericOrPercent(args[2]!, 1, 1);
         const c3 = parseNumericOrPercent(args[3]!, 1, 1);
+        if (c1 === null || c2 === null || c3 === null) return null;
         if (space === "srgb") {
             return [clamp01(c1), clamp01(c2), clamp01(c3), alpha];
         }
