@@ -54,6 +54,7 @@ export interface PooledFilterElement extends SVGFilterElement {
     _feImage?: PooledFeImageElement;
     _feDisp?: PooledFeDisplacementElement;
     _feDispWarm?: PooledFeDisplacementElement;
+    _feDispBase?: PooledFeDisplacementElement;
     _feDispCool?: PooledFeDisplacementElement;
 }
 
@@ -307,8 +308,9 @@ export function buildFilterElement(
         const pooledFilter = freeChromaFilterPool.pop()!;
         const pooledFeImage = pooledFilter._feImage;
         const pooledFeDispWarm = pooledFilter._feDispWarm;
+        const pooledFeDispBase = pooledFilter._feDispBase;
         const pooledFeDispCool = pooledFilter._feDispCool;
-        if (pooledFeImage && pooledFeDispWarm && pooledFeDispCool) {
+        if (pooledFeImage && pooledFeDispWarm && pooledFeDispBase && pooledFeDispCool) {
             pooledFilter.id = id;
             if (pooledFilter._lastX !== filterX) {
                 pooledFilter.setAttribute("x", filterX);
@@ -341,6 +343,10 @@ export function buildFilterElement(
             if (pooledFeDispWarm._lastScale !== warmScaleStr) {
                 pooledFeDispWarm.setAttribute("scale", warmScaleStr);
                 pooledFeDispWarm._lastScale = warmScaleStr;
+            }
+            if (pooledFeDispBase._lastScale !== scale) {
+                pooledFeDispBase.setAttribute("scale", scale);
+                pooledFeDispBase._lastScale = scale;
             }
             if (pooledFeDispCool._lastScale !== coolScaleStr) {
                 pooledFeDispCool.setAttribute("scale", coolScaleStr);
@@ -398,44 +404,79 @@ export function buildFilterElement(
     const dispResult = isT1 ? "displaced_t1" : "displaced";
     let feDisp: PooledFeDisplacementElement | undefined;
     let feDispWarm: PooledFeDisplacementElement | undefined;
+    let feDispBase: PooledFeDisplacementElement | undefined;
     let feDispCool: PooledFeDisplacementElement | undefined;
 
     if (useChromatic) {
         const suffix = isT1 ? "_t1" : "";
         const warmDispId = `disp_warm${suffix}`;
+        const baseDispId = `disp_base${suffix}`;
         const coolDispId = `disp_cool${suffix}`;
-        const warmMixId = `warm_mix${suffix}`;
-        const coolMixId = `cool_mix${suffix}`;
+        const redChannelId = `red_ch${suffix}`;
+        const greenChannelId = `green_ch${suffix}`;
+        const blueChannelId = `blue_ch${suffix}`;
+        const redGreenMixId = `rg_mix${suffix}`;
+        const rgbMixId = `rgb_mix${suffix}`;
 
         feDispWarm = createDisplacementNode(dispMapIn, dispMapSource, warmScaleStr, warmDispId);
+        feDispBase = createDisplacementNode(dispMapIn, dispMapSource, scale, baseDispId);
         feDispCool = createDisplacementNode(dispMapIn, dispMapSource, coolScaleStr, coolDispId);
         filterNode.appendChild(feDispWarm);
+        filterNode.appendChild(feDispBase);
         filterNode.appendChild(feDispCool);
+        // Isolate unpremultiplied R/G/B with unit alpha so arithmetic recombination preserves
+        // full channel brightness, then restore exact source alpha via operator="in" against
+        // the central green pass (eliminating alpha doubling and green-channel ghosting).
         filterNode.appendChild(
             createChannelMatrixNode(
                 warmDispId,
-                "1 0 0 0 0  0 0.5 0 0 0  0 0 0 0 0  0 0 0 1 0",
-                warmMixId,
+                "1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1",
+                redChannelId,
+            ),
+        );
+        filterNode.appendChild(
+            createChannelMatrixNode(
+                baseDispId,
+                "0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1",
+                greenChannelId,
             ),
         );
         filterNode.appendChild(
             createChannelMatrixNode(
                 coolDispId,
-                "0 0 0 0 0  0 0.5 0 0 0  0 0 1 0 0  0 0 0 1 0",
-                coolMixId,
+                "0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1",
+                blueChannelId,
             ),
         );
 
-        const feCombine = document.createElementNS(SVG_NS, "feComposite");
-        feCombine.setAttribute("in", warmMixId);
-        feCombine.setAttribute("in2", coolMixId);
-        feCombine.setAttribute("operator", "arithmetic");
-        feCombine.setAttribute("k1", "0");
-        feCombine.setAttribute("k2", "1");
-        feCombine.setAttribute("k3", "1");
-        feCombine.setAttribute("k4", "0");
-        feCombine.setAttribute("result", dispResult);
-        filterNode.appendChild(feCombine);
+        const feCombineRedGreen = document.createElementNS(SVG_NS, "feComposite");
+        feCombineRedGreen.setAttribute("in", redChannelId);
+        feCombineRedGreen.setAttribute("in2", greenChannelId);
+        feCombineRedGreen.setAttribute("operator", "arithmetic");
+        feCombineRedGreen.setAttribute("k1", "-1");
+        feCombineRedGreen.setAttribute("k2", "1");
+        feCombineRedGreen.setAttribute("k3", "1");
+        feCombineRedGreen.setAttribute("k4", "0");
+        feCombineRedGreen.setAttribute("result", redGreenMixId);
+        filterNode.appendChild(feCombineRedGreen);
+
+        const feCombineRgb = document.createElementNS(SVG_NS, "feComposite");
+        feCombineRgb.setAttribute("in", redGreenMixId);
+        feCombineRgb.setAttribute("in2", blueChannelId);
+        feCombineRgb.setAttribute("operator", "arithmetic");
+        feCombineRgb.setAttribute("k1", "-1");
+        feCombineRgb.setAttribute("k2", "1");
+        feCombineRgb.setAttribute("k3", "1");
+        feCombineRgb.setAttribute("k4", "0");
+        feCombineRgb.setAttribute("result", rgbMixId);
+        filterNode.appendChild(feCombineRgb);
+
+        const feRestoreAlpha = document.createElementNS(SVG_NS, "feComposite");
+        feRestoreAlpha.setAttribute("in", rgbMixId);
+        feRestoreAlpha.setAttribute("in2", baseDispId);
+        feRestoreAlpha.setAttribute("operator", "in");
+        feRestoreAlpha.setAttribute("result", dispResult);
+        filterNode.appendChild(feRestoreAlpha);
     } else {
         feDisp = createDisplacementNode(dispMapIn, dispMapSource, scale, dispResult);
         filterNode.appendChild(feDisp);
@@ -462,7 +503,7 @@ export function buildFilterElement(
         feImage._lastW = width;
         feImage._lastH = height;
         feDisp._lastScale = scale;
-    } else if (isChromaticStandard && feDispWarm && feDispCool) {
+    } else if (isChromaticStandard && feDispWarm && feDispBase && feDispCool) {
         filterNode._isChroma = true;
         filterNode._hasMatrix = hasMatrix;
         filterNode._lastX = filterX;
@@ -471,11 +512,13 @@ export function buildFilterElement(
         filterNode._lastH = filterH;
         filterNode._feImage = feImage;
         filterNode._feDispWarm = feDispWarm;
+        filterNode._feDispBase = feDispBase;
         filterNode._feDispCool = feDispCool;
         feImage._lastHref = combinedUrl;
         feImage._lastW = width;
         feImage._lastH = height;
         feDispWarm._lastScale = warmScaleStr;
+        feDispBase._lastScale = scale;
         feDispCool._lastScale = coolScaleStr;
     }
 
@@ -639,12 +682,16 @@ export function tryUpdateFilterScalesInPlace(
     const filterNode = record.node;
     const resolved = resolveSvgFilterScales(record.archetype, config, actualW, actualH, tier);
     if (resolved.useChromatic) {
-        if (!filterNode._isChroma || !filterNode._feDispWarm || !filterNode._feDispCool) {
+        if (!filterNode._isChroma || !filterNode._feDispWarm || !filterNode._feDispBase || !filterNode._feDispCool) {
             return null;
         }
         if (filterNode._feDispWarm._lastScale !== resolved.warmScale) {
             filterNode._feDispWarm.setAttribute("scale", resolved.warmScale);
             filterNode._feDispWarm._lastScale = resolved.warmScale;
+        }
+        if (filterNode._feDispBase._lastScale !== resolved.scaleValue) {
+            filterNode._feDispBase.setAttribute("scale", resolved.scaleValue);
+            filterNode._feDispBase._lastScale = resolved.scaleValue;
         }
         if (filterNode._feDispCool._lastScale !== resolved.coolScale) {
             filterNode._feDispCool.setAttribute("scale", resolved.coolScale);

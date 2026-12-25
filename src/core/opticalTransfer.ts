@@ -7,7 +7,8 @@ function getMaxTransferCacheBytes(): number {
     return (useSmallMemoryBudget() ? 8 : 32) * 1024 * 1024;
 }
 const MAX_CACHE_PIXELS = 1_048_576;
-const BYTES_PER_PIXEL = 20;
+const HALF_FLOAT_BYTES_PER_PIXEL = 12;
+const FULL_FLOAT_BYTES_PER_PIXEL = 20;
 
 const HALF_PRIMARY_X = -0.199003;
 const HALF_PRIMARY_Y = 0.479950;
@@ -26,11 +27,17 @@ interface KhrParallelShaderCompile {
 
 let totalAllocatedBytes = 0;
 
-export function canAllocateOpticalTransfer(width: number, height: number, maxTextureSize: number, replacingBytes = 0): boolean {
+export function canAllocateOpticalTransfer(
+    width: number,
+    height: number,
+    maxTextureSize: number,
+    replacingBytes = 0,
+    bytesPerPixel = HALF_FLOAT_BYTES_PER_PIXEL,
+): boolean {
     const pixelCount = width * height;
     return width > 0 && height > 0 && width <= maxTextureSize && height <= maxTextureSize &&
         pixelCount <= MAX_CACHE_PIXELS &&
-        totalAllocatedBytes - replacingBytes + pixelCount * BYTES_PER_PIXEL <= getMaxTransferCacheBytes();
+        totalAllocatedBytes - replacingBytes + pixelCount * bytesPerPixel <= getMaxTransferCacheBytes();
 }
 
 export interface TransferLayout {
@@ -443,6 +450,8 @@ export class OpticalTransferCache {
     private readonly maxTextureSize: number;
     private readonly parallelExt: KhrParallelShaderCompile | null;
     private readonly programState: SharedGlProgramState;
+    private readonly useHalfFloat: boolean;
+    private readonly bytesPerPixel: number;
     private buildEntry: BuildProgramEntry | null;
     private pendingBuild: PendingProgramCompile | null;
     private readonly sampleEntries = new Map<SampleVariantKey, SampleProgramEntry>();
@@ -479,6 +488,7 @@ export class OpticalTransferCache {
         maxTextureSize: number,
         parallelExt: KhrParallelShaderCompile | null,
         programState: SharedGlProgramState,
+        useHalfFloat: boolean,
         buildEntry: BuildProgramEntry | null,
         pendingBuild: PendingProgramCompile | null,
         framebuffer: WebGLFramebuffer,
@@ -489,9 +499,15 @@ export class OpticalTransferCache {
         this.maxTextureSize = maxTextureSize;
         this.parallelExt = parallelExt;
         this.programState = programState;
+        this.useHalfFloat = useHalfFloat;
+        this.bytesPerPixel = useHalfFloat ? HALF_FLOAT_BYTES_PER_PIXEL : FULL_FLOAT_BYTES_PER_PIXEL;
         this.buildEntry = buildEntry;
         this.pendingBuild = pendingBuild;
         this.framebuffer = framebuffer;
+    }
+
+    get isGeometryCached(): boolean {
+        return !this.disposed && this.geomKeyValid && this.geometryTexture !== null;
     }
 
     static create(
@@ -504,7 +520,14 @@ export class OpticalTransferCache {
         if (typeof gl.drawBuffers !== "function") {
             return null;
         }
-        if (!gl.getExtension("EXT_color_buffer_float")) {
+        const hasHalfFloatExt = Boolean(gl.getExtension("EXT_color_buffer_half_float"));
+        const hasFullFloatExt = hasHalfFloatExt ? false : Boolean(gl.getExtension("EXT_color_buffer_float"));
+        if (!hasHalfFloatExt && !hasFullFloatExt) {
+            return null;
+        }
+        const hasHalfFloatFormat = typeof gl.RGBA16F === "number" && typeof gl.HALF_FLOAT === "number";
+        const useHalfFloat = hasHalfFloatFormat;
+        if (!useHalfFloat && !hasFullFloatExt && !gl.getExtension("EXT_color_buffer_float")) {
             return null;
         }
 
@@ -548,6 +571,7 @@ export class OpticalTransferCache {
             maxTextureSize,
             parallelExt,
             programState,
+            useHalfFloat,
             buildEntry,
             remainingPending,
             framebuffer,
@@ -652,11 +676,19 @@ export class OpticalTransferCache {
         }
         if (!this.framebuffer) return false;
 
-        if (!canAllocateOpticalTransfer(targetWidth, targetHeight, this.maxTextureSize, this.allocatedBytes)) {
+        if (
+            !canAllocateOpticalTransfer(
+                targetWidth,
+                targetHeight,
+                this.maxTextureSize,
+                this.allocatedBytes,
+                this.bytesPerPixel,
+            )
+        ) {
             this.releaseStorage();
             return false;
         }
-        const requiredBytes = targetWidth * targetHeight * BYTES_PER_PIXEL;
+        const requiredBytes = targetWidth * targetHeight * this.bytesPerPixel;
 
         const { gl } = this;
         const createdTextures = !this.geometryTexture || !this.lightingTexture;
@@ -671,9 +703,9 @@ export class OpticalTransferCache {
             return false;
         }
 
-        const rgba32fFormat = gl.RGBA32F ?? gl.RGBA;
+        const geometryInternalFormat = this.useHalfFloat ? gl.RGBA16F : (gl.RGBA32F ?? gl.RGBA);
         const rgba8Format = (gl as unknown as { RGBA8?: number }).RGBA8 ?? gl.RGBA;
-        const floatType = gl.FLOAT ?? 0x1406;
+        const geometryPixelType = this.useHalfFloat ? gl.HALF_FLOAT : (gl.FLOAT ?? 0x1406);
         const unsignedByteType = gl.UNSIGNED_BYTE ?? 0x1401;
 
         gl.activeTexture(gl.TEXTURE2);
@@ -684,7 +716,17 @@ export class OpticalTransferCache {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         }
-        gl.texImage2D(gl.TEXTURE_2D, 0, rgba32fFormat, targetWidth, targetHeight, 0, gl.RGBA, floatType, null);
+        gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            geometryInternalFormat,
+            targetWidth,
+            targetHeight,
+            0,
+            gl.RGBA,
+            geometryPixelType,
+            null,
+        );
 
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, this.lightingTexture);

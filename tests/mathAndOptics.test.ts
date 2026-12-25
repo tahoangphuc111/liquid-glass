@@ -29,11 +29,13 @@ import {
     solveRefractionRay,
 } from "../src/index.js";
 import {
+    BEZEL_TAPER_START,
     OPTICAL_LUT_SIZE,
     WEBGL_OPTICAL_LUT_HEIGHT_SCALE,
     WEBGL_OPTICAL_LUT_UNIT_TAN_SCALE,
     buildSeparableGaussianKernel,
     buildWebglOpticalLut,
+    evaluateBezelTaperMask,
     evaluateSvgSurfaceTerms,
     resetOpticalLutCacheForTesting,
     resolveGlassMedium,
@@ -153,8 +155,8 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
         expect(flint.displacement - flint.redShift).toBeCloseTo(0.36 * flint.lateralSpread, 5);
 
         const defaultChroma = resolveChromaticAberration(true);
-        expect(defaultChroma).toBeGreaterThan(0.1);
-        expect(defaultChroma).toBeLessThan(0.25);
+        expect(defaultChroma).toBeGreaterThan(0.05);
+        expect(defaultChroma).toBeLessThan(0.15);
         expect(resolveChromaticAberration(true, 28)).toBeGreaterThan(defaultChroma);
         expect(resolveChromaticAberration(false, 28)).toBe(0);
 
@@ -709,5 +711,27 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
 
         const neutralLut = new Uint8Array([127, 255, 127, 255, 0]);
         expect(getOpticalLutPeak(neutralLut)).toBe(0);
+    });
+
+    it("provides a C2-continuous quintic bezel taper mask with zero endpoint slopes", () => {
+        expect(evaluateBezelTaperMask(0)).toBe(1);
+        expect(evaluateBezelTaperMask(BEZEL_TAPER_START)).toBe(1);
+        expect(evaluateBezelTaperMask(1)).toBe(0);
+
+        const midpoint = (BEZEL_TAPER_START + 1) * 0.5;
+        expect(evaluateBezelTaperMask(midpoint)).toBeCloseTo(0.5, 6);
+
+        let previous = 1;
+        for (let step = 1; step <= 20; step += 1) {
+            const depth = BEZEL_TAPER_START + ((1 - BEZEL_TAPER_START) * step) / 20;
+            const current = evaluateBezelTaperMask(depth);
+            expect(current).toBeLessThanOrEqual(previous);
+            previous = current;
+        }
+        const eps = 1e-4;
+        const startSlope = (evaluateBezelTaperMask(BEZEL_TAPER_START + eps) - 1) / eps;
+        const endSlope = (0 - evaluateBezelTaperMask(1 - eps)) / eps;
+        expect(Math.abs(startSlope)).toBeLessThan(1e-4);
+        expect(Math.abs(endSlope)).toBeLessThan(1e-4);
     });
 });

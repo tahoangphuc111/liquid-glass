@@ -129,6 +129,13 @@ function formatExplicitSaturation(saturation: number): string {
     return saturation === 1 ? "" : ` saturate(${saturation})`;
 }
 
+function resolveAutoVibrancyPercent(blur: number, maxPercent: number): number {
+    if (!Number.isFinite(blur) || blur <= 0) return 100;
+    const clamped = Math.min(1, blur / 1.5);
+    const smoothRamp = clamped * clamped * (3 - 2 * clamped);
+    return Math.round(100 + (maxPercent - 100) * smoothRamp);
+}
+
 export function formatGlassFilterStyle(
     filterId: string,
     blur: number,
@@ -136,7 +143,13 @@ export function formatGlassFilterStyle(
     saturation?: number,
 ): string {
     const amount = resolveGlassSaturation(saturation);
-    const satPart = amount === undefined && USE_CSS_SATURATION && blur >= 1 ? "saturate(200%) " : "";
+    let satPart = "";
+    if (amount === undefined && USE_CSS_SATURATION && blur > 0) {
+        const autoPercent = resolveAutoVibrancyPercent(blur, 200);
+        if (autoPercent > 100) {
+            satPart = `saturate(${autoPercent}%) `;
+        }
+    }
     const filter = `${satPart}url(#${filterId})${amount === undefined ? "" : formatExplicitSaturation(amount)}`;
     if (PREBLUR_MODE === "css" && blur > 0 && qualityTier < 2) {
         const effectiveBlur = qualityTier === 1 ? (blur * 0.5).toFixed(2) : blur;
@@ -153,7 +166,11 @@ export function formatCssFallbackFilter(saturation?: number, blur?: number): str
             : `blur(8px)${formatExplicitSaturation(amount)} brightness(1.04)`;
     }
     const blurPart = `blur(${(blur * 3.5).toFixed(1)}px)`;
-    return blurPart + (amount === undefined ? (blur >= 1 ? " saturate(180%)" : "") : formatExplicitSaturation(amount));
+    if (amount !== undefined) {
+        return blurPart + formatExplicitSaturation(amount);
+    }
+    const autoPercent = resolveAutoVibrancyPercent(blur, 180);
+    return autoPercent > 100 ? `${blurPart} saturate(${autoPercent}%)` : blurPart;
 }
 
 export function formatGlassCoreFilter(filter?: string, saturation?: number): string {
@@ -219,9 +236,9 @@ export function resolveGlassTheme(
 export const DEFAULT_ABBE_NUMBER = 58.5;
 export const MIN_ABBE_NUMBER = 10;
 export const MAX_ABBE_NUMBER = 120;
-export const DEFAULT_CHROMATIC_ABERRATION = 0.35;
-export const CHROMATIC_BASE_SPREAD = 0.65;
-export const MAX_CHROMATIC_SPREAD = 0.58;
+export const DEFAULT_CHROMATIC_ABERRATION = 0.22;
+export const CHROMATIC_BASE_SPREAD = 0.42;
+export const MAX_CHROMATIC_SPREAD = 0.42;
 export const CHROMATIC_RED_SHIFT_RATIO = 0.72;
 export const CHROMATIC_BLUE_SHIFT_RATIO = 1.28;
 export const MIN_CHROMATIC_IOR_SPREAD = 0.35;

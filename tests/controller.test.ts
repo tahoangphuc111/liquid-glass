@@ -348,7 +348,7 @@ describe("LiquidGlass controller and engine selection", () => {
         glass.update({ pill: true, blur: 0.6 });
         expect(targetEl.getAttribute("data-lg-pill")).toBe("true");
         expect(targetEl.style.getPropertyValue("--lg-radius")).toBe("");
-        expect(targetEl.style.getPropertyValue("--lg-filter")).toBe("blur(2.1px)");
+        expect(targetEl.style.getPropertyValue("--lg-filter")).toBe("blur(2.1px) saturate(128%)");
 
         glass.update({ blur: 2 });
         expect(targetEl.style.getPropertyValue("--lg-filter")).toBe("blur(7.0px) saturate(180%)");

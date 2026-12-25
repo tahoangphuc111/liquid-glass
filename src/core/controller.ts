@@ -1103,8 +1103,15 @@ export function createLiquidGlassController(
             explicitPixelRatio ??
             sharpnessPixelRatio ??
             Math.min(2, rawDeviceDpr);
+        const keepWarmTransferResolution = Boolean(
+            webglRenderer?.hasWarmTransferCache &&
+                coalescenceSnapshot.peers.length === 0 &&
+                coalescenceSnapshot.requiredBleedPx === 0,
+        );
         const effectivePixelRatio =
-            useDragResolution && (radius > 0 || explicitPixelRatio !== undefined || sharpnessPixelRatio !== undefined)
+            useDragResolution &&
+            !keepWarmTransferResolution &&
+            (radius > 0 || explicitPixelRatio !== undefined || sharpnessPixelRatio !== undefined)
                 ? Math.min(baseDpr, Math.max(0.75, baseDpr * 0.7))
                 : (explicitPixelRatio ?? sharpnessPixelRatio);
 
@@ -1134,7 +1141,13 @@ export function createLiquidGlassController(
         frame.ior = config.ior;
         frame.blur = config.blur;
         frame.sharpness = config.sharpness;
-        frame.saturation = config.saturation ?? (isDarkTheme && config.blur >= 1 ? 1.32 : undefined);
+        const autoDarkSaturation = (() => {
+            if (!isDarkTheme || config.blur <= 0) return undefined;
+            const ramp = Math.min(1, config.blur / 1.5);
+            const smoothRamp = ramp * ramp * (3 - 2 * ramp);
+            return 1.05 + (1.32 - 1.05) * smoothRamp;
+        })();
+        frame.saturation = config.saturation ?? autoDarkSaturation;
         frame.surface = config.surface;
         frame.tintColor = tintColor;
         frame.tintOpacity = tintOpacity;

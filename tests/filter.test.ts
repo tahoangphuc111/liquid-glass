@@ -73,7 +73,7 @@ describe("SVG displacement filter builder", () => {
         expect(tier1Filter.querySelector("feDisplacementMap")?.getAttribute("in2")).toBe("disp_map_t1");
     });
 
-    it("builds a 2-pass prismatic chromatic aberration SVG graph reusing a single feImage", () => {
+    it("builds a 3-channel alpha-conserving prismatic chromatic aberration SVG graph reusing a single feImage", () => {
         const { filterNode: offFilter } = buildFilterElement(
             "lg-ca-off",
             "0%",
@@ -112,17 +112,24 @@ describe("SVG displacement filter builder", () => {
         );
         expect(onFilter.querySelectorAll("feImage")).toHaveLength(1);
         const dispNodes = onFilter.querySelectorAll("feDisplacementMap");
-        expect(dispNodes).toHaveLength(2);
+        expect(dispNodes).toHaveLength(3);
         expect(dispNodes[0].getAttribute("in2")).toBe("disp_map");
         expect(dispNodes[1].getAttribute("in2")).toBe("disp_map");
+        expect(dispNodes[2].getAttribute("in2")).toBe("disp_map");
         expect(Number(dispNodes[0].getAttribute("scale"))).toBeLessThan(50);
-        expect(Number(dispNodes[1].getAttribute("scale"))).toBeGreaterThan(50);
+        expect(Number(dispNodes[1].getAttribute("scale"))).toBe(50);
+        expect(Number(dispNodes[2].getAttribute("scale"))).toBeGreaterThan(50);
 
         const matrices = onFilter.querySelectorAll("feColorMatrix");
-        expect(matrices).toHaveLength(2);
-        const composite = onFilter.querySelector("feComposite");
-        expect(composite?.getAttribute("operator")).toBe("arithmetic");
-        expect(composite?.getAttribute("result")).toBe("displaced");
+        expect(matrices).toHaveLength(3);
+        const composites = onFilter.querySelectorAll("feComposite");
+        expect(composites).toHaveLength(3);
+        expect(composites[0]?.getAttribute("operator")).toBe("arithmetic");
+        expect(composites[0]?.getAttribute("k1")).toBe("-1");
+        expect(composites[1]?.getAttribute("operator")).toBe("arithmetic");
+        expect(composites[2]?.getAttribute("operator")).toBe("in");
+        expect(composites[2]?.getAttribute("in2")).toBe("disp_base");
+        expect(composites[2]?.getAttribute("result")).toBe("displaced");
 
         const { filterNode: tinyScaleFilter } = buildFilterElement(
             "lg-ca-tiny",
@@ -206,7 +213,7 @@ describe("SVG displacement filter builder", () => {
         expect(t0Record?.blobUrl).toBe(offRecord?.blobUrl);
         expect(t0Record?.archetype?.effectiveScale).toBe(2);
         expect(t1Record?.archetype?.effectiveScale).toBeLessThan(1);
-        expect(t1Record?.node?.querySelectorAll("feDisplacementMap")).toHaveLength(2);
+        expect(t1Record?.node?.querySelectorAll("feDisplacementMap")).toHaveLength(3);
 
         releaseSharedFilter("ca_t0_off_test", offRecord ?? undefined);
         releaseSharedFilter("ca_t0_test", t0Record ?? undefined);
@@ -233,7 +240,7 @@ describe("SVG displacement filter builder", () => {
             expect(records[0]!.archetype).toBe(records[1]!.archetype);
             for (const [index, cap] of [10, 6].entries()) {
                 const passes = records[index]!.node!.querySelectorAll("feDisplacementMap");
-                expect(passes).toHaveLength(2);
+                expect(passes).toHaveLength(3);
                 const strongestScale = Math.max(...Array.from(passes, (pass) => Number(pass.getAttribute("scale"))));
                 expect(strongestScale).toBeLessThanOrEqual(cap);
                 expect(strongestScale).toBeGreaterThan(cap - 0.03);
@@ -410,17 +417,20 @@ describe("SVG displacement filter builder", () => {
         );
 
         const dispNodes = filterNode.querySelectorAll("feDisplacementMap");
-        expect(dispNodes.length).toBe(2);
+        expect(dispNodes.length).toBe(3);
         const warmScale = Number.parseFloat(dispNodes[0]!.getAttribute("scale")!);
-        const coolScale = Number.parseFloat(dispNodes[1]!.getAttribute("scale")!);
+        const baseScale = Number.parseFloat(dispNodes[1]!.getAttribute("scale")!);
+        const coolScale = Number.parseFloat(dispNodes[2]!.getAttribute("scale")!);
         expect(warmScale).toBeLessThan(50);
+        expect(baseScale).toBe(50);
         expect(coolScale).toBeGreaterThan(50);
         expect(50 - warmScale).toBeLessThan(coolScale - 50);
 
         const matrices = filterNode.querySelectorAll("feColorMatrix");
-        expect(matrices.length).toBe(2);
-        expect(matrices[0]!.getAttribute("values")).toBe("1 0 0 0 0  0 0.5 0 0 0  0 0 0 0 0  0 0 0 1 0");
-        expect(matrices[1]!.getAttribute("values")).toBe("0 0 0 0 0  0 0.5 0 0 0  0 0 1 0 0  0 0 0 1 0");
+        expect(matrices.length).toBe(3);
+        expect(matrices[0]!.getAttribute("values")).toBe("1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1");
+        expect(matrices[1]!.getAttribute("values")).toBe("0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1");
+        expect(matrices[2]!.getAttribute("values")).toBe("0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1");
 
         sharedFilters.set("mock-preload-key", {
             key: "mock-preload-key",
@@ -624,10 +634,12 @@ describe("SVG displacement filter builder", () => {
         const expectedHigh = resolveChromaticChannelScales(40, resolveEffectiveChromaticAberration(true, 28, 2.417));
 
         expect(lowPasses[0]).toBeCloseTo(expectedLow.redScale, 2);
-        expect(lowPasses[1]).toBeCloseTo(expectedLow.blueScale, 2);
+        expect(lowPasses[1]).toBeCloseTo(40, 2);
+        expect(lowPasses[2]).toBeCloseTo(expectedLow.blueScale, 2);
         expect(highPasses[0]).toBeCloseTo(expectedHigh.redScale, 2);
-        expect(highPasses[1]).toBeCloseTo(expectedHigh.blueScale, 2);
-        expect(highPasses[1]! - highPasses[0]!).toBeGreaterThan(lowPasses[1]! - lowPasses[0]!);
+        expect(highPasses[1]).toBeCloseTo(40, 2);
+        expect(highPasses[2]).toBeCloseTo(expectedHigh.blueScale, 2);
+        expect(highPasses[2]! - highPasses[0]!).toBeGreaterThan(lowPasses[2]! - lowPasses[0]!);
 
         const svgDefs = document.createElementNS(SVG_NS, "defs");
         const diamondCapRecord = acquireSharedFilter({
@@ -652,7 +664,7 @@ describe("SVG displacement filter builder", () => {
             const scales = Array.from(diamondCapRecord.node!.querySelectorAll("feDisplacementMap"), (node) =>
                 Number(node.getAttribute("scale")),
             );
-            expect(scales).toHaveLength(2);
+            expect(scales).toHaveLength(3);
             expect(Math.max(...scales)).toBeLessThanOrEqual(10);
             expect(Math.max(...scales)).toBeGreaterThan(9.9);
         } finally {
@@ -754,9 +766,9 @@ describe("SVG displacement filter builder", () => {
                 0,
             )!;
             const pooledNode = firstRec.node!;
-            expect(pooledNode.querySelectorAll("feDisplacementMap")).toHaveLength(2);
+            expect(pooledNode.querySelectorAll("feDisplacementMap")).toHaveLength(3);
             const initialCoolScale = Number(
-                pooledNode.querySelectorAll("feDisplacementMap")[1]!.getAttribute("scale"),
+                pooledNode.querySelectorAll("feDisplacementMap")[2]!.getAttribute("scale"),
             );
 
             firstRec.ready = true;
@@ -775,7 +787,7 @@ describe("SVG displacement filter builder", () => {
             expect(sharedFilters.has("chroma_pool_1")).toBe(false);
             expect(sharedFilters.get("chroma_pool_1_high")).toBe(firstRec);
             const updatedCoolScale = Number(
-                pooledNode.querySelectorAll("feDisplacementMap")[1]!.getAttribute("scale"),
+                pooledNode.querySelectorAll("feDisplacementMap")[2]!.getAttribute("scale"),
             );
             expect(updatedCoolScale).toBeGreaterThan(initialCoolScale);
 

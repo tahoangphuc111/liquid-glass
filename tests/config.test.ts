@@ -83,11 +83,12 @@ describe("LiquidGlass configuration and helpers", () => {
         expect(pickMapScale(340, 145, 16, 0, 0.6, false)).toBe(0.0625);
     });
 
-    it("formats backdrop-filter CSS strings per quality tier", () => {
+    it("formats backdrop-filter CSS strings per quality tier with smooth vibrancy ramp", () => {
         expect(formatGlassFilterStyle("lg-1", 2.5, 0)).toBe("blur(2.5px) saturate(200%) url(#lg-1)");
         expect(formatGlassFilterStyle("lg-1", 4, 1)).toBe("blur(2.00px) saturate(200%) url(#lg-1)");
-        expect(formatGlassFilterStyle("lg-1", 0.6, 0)).toBe("blur(0.6px) url(#lg-1)");
-        expect(formatGlassFilterStyle("lg-1", 0.6, 2)).toBe("url(#lg-1)");
+        expect(formatGlassFilterStyle("lg-1", 0.6, 0)).toBe("blur(0.6px) saturate(135%) url(#lg-1)");
+        expect(formatGlassFilterStyle("lg-1", 1.0, 0)).toBe("blur(1px) saturate(174%) url(#lg-1)");
+        expect(formatGlassFilterStyle("lg-1", 0.6, 2)).toBe("saturate(135%) url(#lg-1)");
         expect(formatGlassFilterStyle("lg-1", 0, 2)).toBe("url(#lg-1)");
         expect(formatGlassFilterStyle("lg-1", 4, 2)).toBe("saturate(200%) url(#lg-1)");
     });

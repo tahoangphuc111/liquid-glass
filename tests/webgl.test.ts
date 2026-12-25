@@ -253,14 +253,18 @@ describe("optical transfer caching", () => {
         }
     });
 
-    it("defers compiling cache shaders until storage fits the shared device budget", () => {
+    it("defers compiling cache shaders until storage fits the shared device budget and allocates RGBA16F geometry", () => {
         vi.stubGlobal("navigator", { deviceMemory: 4 });
         const first = setup();
         const second = setup();
-        const params = { ...frame, width: 600, height: 500, bezel: 160, pixelRatio: 1 };
+        const params = { ...frame, width: 800, height: 500, bezel: 200, pixelRatio: 1 };
         try {
             for (let index = 0; index < 3; index++) first.renderer.render(params);
             expect(first.gl.createFramebuffer).toHaveBeenCalledOnce();
+            const halfFloatTarget = vi.mocked(first.gl.texImage2D).mock.calls.find(
+                (call) => call[2] === first.gl.RGBA16F && call[7] === first.gl.HALF_FLOAT,
+            );
+            expect(halfFloatTarget).toBeDefined();
             for (let index = 0; index < 3; index++) second.renderer.render(params);
             expect(second.gl.createProgram).toHaveBeenCalledOnce();
             expect(second.gl.createFramebuffer).not.toHaveBeenCalled();
@@ -273,6 +277,29 @@ describe("optical transfer caching", () => {
             first.renderer.dispose();
             second.renderer.dispose();
             vi.unstubAllGlobals();
+        }
+    });
+
+    it("activates OpticalTransferCache with EXT_color_buffer_half_float even when EXT_color_buffer_float is absent", () => {
+        const { gl } = createMockWebglContext({ transferCache: true });
+        const gl2 = gl as unknown as WebGL2RenderingContext;
+        vi.mocked(gl.getExtension).mockImplementation((name: string) =>
+            name === "EXT_color_buffer_half_float" ? ({} as ReturnType<WebGLRenderingContext["getExtension"]>) : null,
+        );
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockImplementation((type) =>
+            type === "webgl2" ? (gl as unknown as RenderingContext) : null,
+        );
+        const renderer = GlassWebglRenderer.create(canvas)!;
+        try {
+            for (let i = 0; i < 3; i++) renderer.render(frame);
+            expect(renderer.hasWarmTransferCache).toBe(true);
+            const allocatedHalfFloat = (vi.mocked(gl.texImage2D).mock.calls as unknown[][]).some(
+                (call) => call[2] === gl2.RGBA16F && call[7] === gl2.HALF_FLOAT,
+            );
+            expect(allocatedHalfFloat).toBe(true);
+        } finally {
+            renderer.dispose();
         }
     });
 
@@ -860,7 +887,9 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
         expect(fragSrc).toContain("float hairlineWidth = max(0.95 / dprScale, 1.68 * invDpr);");
         expect(fragSrc).toContain("float rimT = clamp((rimY - 0.68) / 0.32, 0.0, 1.0);");
         expect(fragSrc).toContain("float rimHighlight = clamp(rawRim / (1.0 + 0.18 * rawRim), 0.0, 1.0);");
-        expect(fragSrc).toContain("vibrantScene = uHighlight.w >= 2.199");
+        expect(fragSrc).toContain("float frostFactor = smoothstep(0.0, 3.2, uHighlight.w);");
+        expect(fragSrc).toContain("srgbToLinear");
+        expect(fragSrc).not.toContain("uHighlight.w >= 2.199");
         expect(fragSrc).not.toContain("step(q.yx, q.xy)");
 
         const sceneCanvas = document.createElement("canvas");

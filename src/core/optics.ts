@@ -76,6 +76,13 @@ let lastWebglLutIorRounded = -1;
 let lastWebglLutSize = 0;
 let lastWebglLutData: Uint8Array | null = null;
 
+export const BEZEL_TAPER_START = 0.72;
+
+export function evaluateBezelTaperMask(depth: number): number {
+    const fade = Math.min(1, Math.max(0, (depth - BEZEL_TAPER_START) / (1 - BEZEL_TAPER_START)));
+    return 1 - fade * fade * fade * (fade * (6 * fade - 15) + 10);
+}
+
 function evaluateSurfaceGeometrySample(
     depth: number,
     surface: GlassSurface,
@@ -108,8 +115,7 @@ function evaluateSurfaceGeometrySample(
         height = 0.30 * circleHeight + 0.70 * squircleHeight;
         slope = u * (0.30 / circleHeight + (0.70 * u2) / (squircleRoot * squircleHeight));
     }
-    const fade = Math.min(1, Math.max(0, (clampedDepth - 0.90) * 10));
-    const taperMask = 1 - fade * fade * (3 - 2 * fade);
+    const taperMask = evaluateBezelTaperMask(clampedDepth);
     const denom = 1 + clampedDepth * (0.725 + 0.21 * clampedDepth);
     const tilt = taperMask / (denom * denom);
 
@@ -956,8 +962,7 @@ export function evaluateSvgSurfaceTerms(
         slope = complement * (0.30 / circleHeight + (0.70 * complementSq) / (squircleRoot * squircleHeight));
     }
 
-    const fade = Math.min(1, Math.max(0, (depth - 0.90) * 10));
-    const taperMask = 1 - fade * fade * (3 - 2 * fade);
+    const taperMask = evaluateBezelTaperMask(depth);
     const invNorm = 1 / Math.sqrt(1 + slope * slope);
     const sinI = slope * invNorm;
     const cosI = invNorm;

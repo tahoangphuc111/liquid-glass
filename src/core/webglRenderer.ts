@@ -13,6 +13,7 @@ import {
     resolveSurfaceId,
 } from "./config.js";
 import {
+    BEZEL_TAPER_START,
     buildSeparableGaussianKernel,
     buildWebglOpticalLut,
     OPTICAL_LUT_SIZE,
@@ -207,11 +208,14 @@ float edgeCoverage(float sd, vec2 gradient) {
     return mix(clampedCov, softCov, 0.35 * curveBlend);
 }
 
+vec2 decodeLut16(vec4 texel) {
+    return vec2(dot(texel.rg, DECODE_LUT16), dot(texel.ba, DECODE_LUT16)) - 1.0;
+}
+
 vec2 sampleOpticalLut16Row(float u0, float frac, float rowV) {
     vec4 t0 = texture2D(uOpticalLut, vec2(u0, rowV));
     vec4 t1 = texture2D(uOpticalLut, vec2(u0 + uLutScale.y, rowV));
-    vec4 t = mix(t0, t1, frac);
-    return vec2(dot(t.rg, DECODE_LUT16), dot(t.ba, DECODE_LUT16)) - 1.0;
+    return mix(decodeLut16(t0), decodeLut16(t1), frac);
 }
 
 vec2 sampleOpticalLut16(float depthT) {
@@ -235,6 +239,49 @@ vec4 evalSvgSurfaceDisplacementTerms(float depthInBezel) {
         row0.x,
         row1.y
     );
+}
+
+#if !defined(LG_TRANSFER_BUILD) && !defined(LG_TRANSFER_SAMPLE)
+vec4 evalSvgSurfaceDisplacementTermsWithDeriv(
+    float depthInBezel,
+    out float dUnitTanDDepth,
+    out float dHeightDDepth
+) {
+    float duffyS = sqrt(clamp(depthInBezel, 0.0, 1.0));
+    float fIdx = duffyS * uLutScale.x;
+    float i0 = min(floor(fIdx), uLutScale.x - 1.0);
+    float frac = fIdx - i0;
+    float u0 = (i0 + 0.5) * uLutScale.y;
+    float u1 = u0 + uLutScale.y;
+    vec2 row0Lo = decodeLut16(texture2D(uOpticalLut, vec2(u0, 0.25)));
+    vec2 row0Hi = decodeLut16(texture2D(uOpticalLut, vec2(u1, 0.25)));
+    vec2 row1Lo = decodeLut16(texture2D(uOpticalLut, vec2(u0, 0.75)));
+    vec2 row1Hi = decodeLut16(texture2D(uOpticalLut, vec2(u1, 0.75)));
+    vec2 row0 = mix(row0Lo, row0Hi, frac);
+    vec2 row1 = mix(row1Lo, row1Hi, frac);
+    float chainScale = uLutScale.x / (2.0 * max(duffyS, 0.025));
+    dUnitTanDDepth = (row0Hi.y - row0Lo.y) * WEBGL_LUT_UNIT_TAN_SCALE * chainScale;
+    dHeightDDepth = (row1Hi.x - row1Lo.x) * WEBGL_LUT_HEIGHT_SCALE * chainScale;
+    return vec4(
+        row0.y * WEBGL_LUT_UNIT_TAN_SCALE,
+        row1.x * WEBGL_LUT_HEIGHT_SCALE,
+        row0.x,
+        row1.y
+    );
+}
+#endif
+
+vec3 srgbToLinear(vec3 srgbColor) {
+    vec3 clampedColor = clamp(srgbColor, 0.0, 1.0);
+    return clampedColor * (clampedColor * (clampedColor * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+vec3 linearToSrgb(vec3 linearColor) {
+    vec3 safeLinear = max(linearColor, vec3(0.0));
+    vec3 root2 = sqrt(safeLinear);
+    vec3 root4 = sqrt(root2);
+    vec3 root8 = sqrt(root4);
+    return clamp(0.662002687 * root2 + 0.684122060 * root4 - 0.323583601 * root8 - 0.022541147 * safeLinear, 0.0, 1.0);
 }
 
 vec2 sminPoly(float aDist, float bDist, float kSmooth) {
@@ -281,6 +328,23 @@ vec4 sampleSceneTex(vec2 uv) {
 #endif
 }
 
+vec4 sampleSceneTexAniso(vec2 uv, vec2 radialDir, float radialScale) {
+#ifdef LG_WEBGL2
+    float radialStretch = clamp(radialScale, 1.0, 5.5) - 1.0;
+    vec2 jacobianX = vec2(
+        1.0 + radialStretch * radialDir.x * radialDir.x,
+        radialStretch * radialDir.x * radialDir.y
+    ) * (uPixelSize.x * uUvPerCssPx);
+    vec2 jacobianY = vec2(
+        radialStretch * radialDir.x * radialDir.y,
+        1.0 + radialStretch * radialDir.y * radialDir.y
+    ) * (uPixelSize.y * uUvPerCssPx);
+    return textureGrad(uSceneTex, uv, jacobianX, jacobianY);
+#else
+    return texture2D(uSceneTex, uv);
+#endif
+}
+
 vec4 sampleSceneTexFootprint(vec2 uv, vec2 footprintUv) {
 #ifdef LG_WEBGL2
     vec2 baseGrad = uUvPerCssPx * uPixelSize;
@@ -299,7 +363,7 @@ vec3 sampleGaussian13Tap(vec2 baseUv, vec2 basis1, vec2 basis2, vec2 mipFootprin
     vec2 ring3A = basis1 * 3.0;
     vec2 ring3B = basis2 * 3.0;
     vec2 centerUv = clampUv ? clamp(baseUv, 0.002, 0.998) : baseUv;
-    vec3 center = sampleSceneTexFootprint(centerUv, mipFootprint * 0.42).rgb;
+    vec3 center = srgbToLinear(sampleSceneTexFootprint(centerUv, mipFootprint * 0.42).rgb);
     vec2 ring1P = baseUv + ring1A;
     vec2 ring1M = baseUv - ring1A;
     vec2 ring1VP = baseUv + ring1B;
@@ -327,21 +391,23 @@ vec3 sampleGaussian13Tap(vec2 baseUv, vec2 basis1, vec2 basis2, vec2 mipFootprin
         outerM2 = clamp(outerM2, 0.002, 0.998);
     }
     vec3 ring1Sum =
-        sampleSceneTexFootprint(ring1P, mipFootprint).rgb +
-        sampleSceneTexFootprint(ring1M, mipFootprint).rgb +
-        sampleSceneTexFootprint(ring1VP, mipFootprint).rgb +
-        sampleSceneTexFootprint(ring1VM, mipFootprint).rgb;
+        srgbToLinear(sampleSceneTexFootprint(ring1P, mipFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(ring1M, mipFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(ring1VP, mipFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(ring1VM, mipFootprint).rgb);
     vec3 ring2Sum =
-        sampleSceneTexFootprint(diagP1, mipFootprint * 1.15).rgb +
-        sampleSceneTexFootprint(diagM1, mipFootprint * 1.15).rgb +
-        sampleSceneTexFootprint(diagP2, mipFootprint * 1.15).rgb +
-        sampleSceneTexFootprint(diagM2, mipFootprint * 1.15).rgb;
+        srgbToLinear(sampleSceneTexFootprint(diagP1, mipFootprint * 1.15).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(diagM1, mipFootprint * 1.15).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(diagP2, mipFootprint * 1.15).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(diagM2, mipFootprint * 1.15).rgb);
     vec3 ring3Sum =
-        sampleSceneTexFootprint(outerP1, mipFootprint * 1.35).rgb +
-        sampleSceneTexFootprint(outerM1, mipFootprint * 1.35).rgb +
-        sampleSceneTexFootprint(outerP2, mipFootprint * 1.35).rgb +
-        sampleSceneTexFootprint(outerM2, mipFootprint * 1.35).rgb;
-    return center * 0.14814815 + ring1Sum * 0.17777778 + ring2Sum * 0.02777778 + ring3Sum * 0.00740741;
+        srgbToLinear(sampleSceneTexFootprint(outerP1, mipFootprint * 1.35).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(outerM1, mipFootprint * 1.35).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(outerP2, mipFootprint * 1.35).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(outerM2, mipFootprint * 1.35).rgb);
+    return linearToSrgb(
+        center * 0.14814815 + ring1Sum * 0.17777778 + ring2Sum * 0.02777778 + ring3Sum * 0.00740741
+    );
 }
 #endif
 
@@ -355,21 +421,21 @@ vec3 sampleInteriorBlur5Tap(bool clampUv) {
     vec2 tap2P = vSceneUv + step2;
     vec2 tap2M = vSceneUv - step2;
     if (clampUv) {
-        vec3 centerG = sampleSceneTexFootprint(clamp(vSceneUv, 0.002, 0.998), blurFootprint * 0.38).rgb;
+        vec3 centerG = srgbToLinear(sampleSceneTexFootprint(clamp(vSceneUv, 0.002, 0.998), blurFootprint * 0.38).rgb);
         vec3 outerSum =
-            sampleSceneTexFootprint(clamp(tap1P, 0.002, 0.998), blurFootprint).rgb +
-            sampleSceneTexFootprint(clamp(tap1M, 0.002, 0.998), blurFootprint).rgb +
-            sampleSceneTexFootprint(clamp(tap2P, 0.002, 0.998), blurFootprint).rgb +
-            sampleSceneTexFootprint(clamp(tap2M, 0.002, 0.998), blurFootprint).rgb;
-        return centerG * 0.33333333 + outerSum * 0.16666667;
+            srgbToLinear(sampleSceneTexFootprint(clamp(tap1P, 0.002, 0.998), blurFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(tap1M, 0.002, 0.998), blurFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(tap2P, 0.002, 0.998), blurFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(tap2M, 0.002, 0.998), blurFootprint).rgb);
+        return linearToSrgb(centerG * 0.33333333 + outerSum * 0.16666667);
     }
-    vec3 centerG = sampleSceneTexFootprint(vSceneUv, blurFootprint * 0.38).rgb;
+    vec3 centerG = srgbToLinear(sampleSceneTexFootprint(vSceneUv, blurFootprint * 0.38).rgb);
     vec3 outerSum =
-        sampleSceneTexFootprint(tap1P, blurFootprint).rgb +
-        sampleSceneTexFootprint(tap1M, blurFootprint).rgb +
-        sampleSceneTexFootprint(tap2P, blurFootprint).rgb +
-        sampleSceneTexFootprint(tap2M, blurFootprint).rgb;
-    return centerG * 0.33333333 + outerSum * 0.16666667;
+        srgbToLinear(sampleSceneTexFootprint(tap1P, blurFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(tap1M, blurFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(tap2P, blurFootprint).rgb) +
+        srgbToLinear(sampleSceneTexFootprint(tap2M, blurFootprint).rgb);
+    return linearToSrgb(centerG * 0.33333333 + outerSum * 0.16666667);
 }
 
 vec3 sampleInteriorBlurScaled(float blurScale, bool clampUv) {
@@ -405,26 +471,31 @@ vec3 sampleSpectralCenter(
     vec2 chromaB,
     vec3 centerG,
     float chromaMix,
-    float dispersionPxSq
+    float dispersionPxSq,
+    vec2 radialDir,
+    float radialScale
 ) {
     if (chromaMix <= 0.0) return centerG;
     vec2 uvR = clamp(rayUv - chromaR, 0.002, 0.998);
     vec2 uvB = clamp(rayUv + chromaB, 0.002, 0.998);
-    float redSample = sampleSceneTex(uvR).r;
-    float blueSample = sampleSceneTex(uvB).b;
+    float redSample = sampleSceneTexAniso(uvR, radialDir, radialScale).r;
+    float blueSample = sampleSceneTexAniso(uvB, radialDir, radialScale).b;
     vec3 dualDispersed = vec3(redSample, centerG.g, blueSample);
     if (dispersionPxSq <= 2.25) {
         return mix(centerG, dualDispersed, chromaMix);
     }
     vec2 uvY = clamp(rayUv - chromaR * 0.35, 0.002, 0.998);
     vec2 uvC = clamp(rayUv + chromaB * 0.44, 0.002, 0.998);
-    vec2 sampleY = sampleSceneTex(uvY).rg;
-    vec2 sampleC = sampleSceneTex(uvC).gb;
-    vec3 quadDispersed = vec3(
-        redSample * 0.62 + sampleY.x * 0.38,
-        sampleY.y * 0.22 + centerG.g * 0.56 + sampleC.x * 0.22,
-        sampleC.y * 0.38 + blueSample * 0.62
-    );
+    vec2 sampleY = sampleSceneTexAniso(uvY, radialDir, radialScale).rg;
+    vec2 sampleC = sampleSceneTexAniso(uvC, radialDir, radialScale).gb;
+    vec3 dualLin = srgbToLinear(dualDispersed);
+    vec3 sampleYLin = srgbToLinear(vec3(sampleY, 0.0));
+    vec3 sampleCLin = srgbToLinear(vec3(0.0, sampleC));
+    vec3 quadDispersed = linearToSrgb(vec3(
+        dualLin.r * 0.62 + sampleYLin.r * 0.38,
+        sampleYLin.g * 0.22 + dualLin.g * 0.56 + sampleCLin.g * 0.22,
+        sampleCLin.b * 0.38 + dualLin.b * 0.62
+    ));
     float quadBlend = smoothstep(2.25, 6.25, dispersionPxSq);
     return mix(centerG, mix(dualDispersed, quadDispersed, quadBlend), chromaMix);
 }
@@ -453,11 +524,14 @@ vec3 sampleBlurredCauchySpectrum(
     vec2 sampleY = sampleSceneTex(uvY).rg;
     vec2 sampleC = sampleSceneTex(uvC).gb;
 #endif
-    vec3 quadDispersed = vec3(
-        baseColor.r * 0.62 + sampleY.x * 0.38,
-        sampleY.y * 0.22 + baseColor.g * 0.56 + sampleC.x * 0.22,
-        sampleC.y * 0.38 + baseColor.b * 0.62
-    );
+    vec3 baseLin = srgbToLinear(baseColor);
+    vec3 sampleYLin = srgbToLinear(vec3(sampleY, 0.0));
+    vec3 sampleCLin = srgbToLinear(vec3(0.0, sampleC));
+    vec3 quadDispersed = linearToSrgb(vec3(
+        baseLin.r * 0.62 + sampleYLin.r * 0.38,
+        sampleYLin.g * 0.22 + baseLin.g * 0.56 + sampleCLin.g * 0.22,
+        sampleCLin.b * 0.38 + baseLin.b * 0.62
+    ));
     float quadBlend = smoothstep(2.25, 6.25, dispersionPxSq);
     return mix(baseColor, quadDispersed, quadBlend);
 }
@@ -547,7 +621,9 @@ vec3 sampleBorderScene(
     vec2 sharpStep,
     float chromaMix,
     float dispersionPxSq,
-    float sharpness
+    float sharpness,
+    vec2 radialDir,
+    float radialScale
 ) {
     vec2 uvG = clamp(rayUv, 0.002, 0.998);
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
@@ -560,33 +636,36 @@ vec3 sampleBorderScene(
 #endif
     float blurExtent = max(blurUv.x, blurUv.y);
     if (blurExtent <= 0.00001) {
-        vec3 centerG = sampleSceneTex(uvG).rgb;
-        vec3 filteredG = centerG;
-        float rgssWeight = 0.0;
-        if (uHighlight.w <= 0.0001) {
-            vec2 invSharpStep = vec2(1.0) / max(sharpStep, vec2(1e-6));
-            float dispStrength = length(dispUv * invSharpStep) * 0.65;
-            rgssWeight = smoothstep(0.25, 3.8, dispStrength);
-            if (rgssWeight > 0.01) {
-                vec2 rgssRadius = sharpStep * (0.55 * rgssWeight);
-                vec2 rgssA = vec2(0.35, 0.85) * rgssRadius;
-                vec2 rgssB = vec2(-0.85, 0.35) * rgssRadius;
-                vec3 rgssSample = (
-                    sampleSceneTex(clamp(uvG + rgssA, 0.002, 0.998)).rgb +
-                    sampleSceneTex(clamp(uvG - rgssA, 0.002, 0.998)).rgb +
-                    sampleSceneTex(clamp(uvG + rgssB, 0.002, 0.998)).rgb +
-                    sampleSceneTex(clamp(uvG - rgssB, 0.002, 0.998)).rgb
-                ) * 0.25;
-                filteredG = mix(centerG, rgssSample, rgssWeight * 0.85);
-            }
+        vec3 filteredG = sampleSceneTexAniso(uvG, radialDir, radialScale).rgb;
+        float compressionSuppress = smoothstep(1.25, 3.2, radialScale);
+#ifndef LG_WEBGL2
+        if (uHighlight.w <= 0.0001 && compressionSuppress > 0.01) {
+            vec2 radialStep = radialDir * sharpStep * (0.65 * compressionSuppress);
+            vec3 radialPair = linearToSrgb(
+                0.5 * (
+                    srgbToLinear(sampleSceneTex(clamp(uvG + radialStep, 0.002, 0.998)).rgb) +
+                    srgbToLinear(sampleSceneTex(clamp(uvG - radialStep, 0.002, 0.998)).rgb)
+                )
+            );
+            filteredG = mix(filteredG, radialPair, compressionSuppress * 0.65);
         }
-        float effectiveSharpness = (uHighlight.w > 0.0001 ? sharpness * 0.55 : sharpness) * (1.0 - rgssWeight * 0.85);
+#endif
+        float effectiveSharpness = (uHighlight.w > 0.0001 ? sharpness * 0.55 : sharpness) * (1.0 - compressionSuppress * 0.85);
         vec3 crispG = effectiveSharpness > 0.005
             ? applySceneSharpening(uvG, filteredG, sharpStep, effectiveSharpness)
             : filteredG;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
         if (chromaMix <= 0.0) return crispG;
-        vec3 spectral = sampleSpectralCenter(rayUv, chromaR, chromaB, filteredG, chromaMix, dispersionPxSq);
+        vec3 spectral = sampleSpectralCenter(
+            rayUv,
+            chromaR,
+            chromaB,
+            filteredG,
+            chromaMix,
+            dispersionPxSq,
+            radialDir,
+            radialScale
+        );
         float greenDelta = crispG.g - filteredG.g;
         return clamp(mix(crispG + (spectral - filteredG), spectral + vec3(0.0, greenDelta, 0.0), chromaMix), 0.0, 1.0);
 #else
@@ -602,11 +681,13 @@ vec3 sampleBorderScene(
         vec2 tap2 = basis2 * 0.88;
         vec2 smallFootprint = max(abs(tap1), abs(tap2)) * 0.52;
         vec3 crossSum =
-            sampleSceneTexFootprint(clamp(uvG + tap1, 0.002, 0.998), smallFootprint).rgb +
-            sampleSceneTexFootprint(clamp(uvG - tap1, 0.002, 0.998), smallFootprint).rgb +
-            sampleSceneTexFootprint(clamp(uvG + tap2, 0.002, 0.998), smallFootprint).rgb +
-            sampleSceneTexFootprint(clamp(uvG - tap2, 0.002, 0.998), smallFootprint).rgb;
-        vec3 baseSmall = sampleSceneTexFootprint(uvG, smallFootprint * 0.4).rgb * 0.28 + crossSum * 0.18;
+            srgbToLinear(sampleSceneTexFootprint(clamp(uvG + tap1, 0.002, 0.998), smallFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(uvG - tap1, 0.002, 0.998), smallFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(uvG + tap2, 0.002, 0.998), smallFootprint).rgb) +
+            srgbToLinear(sampleSceneTexFootprint(clamp(uvG - tap2, 0.002, 0.998), smallFootprint).rgb);
+        vec3 baseSmall = linearToSrgb(
+            srgbToLinear(sampleSceneTexFootprint(uvG, smallFootprint * 0.4).rgb) * 0.28 + crossSum * 0.18
+        );
         vec3 smallSample = baseSmall;
 #if !defined(LG_TRANSFER_SAMPLE) || defined(LG_SAMPLE_CHROMA)
         if (chromaMix > 0.0) {
@@ -664,49 +745,148 @@ float spectralMix(vec2 shiftPx) {
     return smoothstep(0.0625, 0.5625, dot(shiftPx, shiftPx));
 }
 
-vec4 applyGlassMedium(vec3 sceneColor) {
-    float luma = dot(sceneColor, vec3(0.2126, 0.7152, 0.0722));
-    vec3 vibrantScene;
-    if (uSaturation < 0.0) {
-        vibrantScene = uHighlight.w >= 2.199
-            ? clamp(mix(vec3(luma), sceneColor, 2.05) * 1.03, 0.0, 1.0)
-            : sceneColor;
-    } else if (uSaturation == 1.0) {
-        vibrantScene = sceneColor;
-    } else {
-        vibrantScene = clamp(mix(vec3(luma), sceneColor, uSaturation), 0.0, 1.0);
-    }
-    return vec4(vibrantScene * uMedium.rgb + uTint.rgb * uMedium.a, luma);
+float computeWhiteRimFactor(
+    float baseRimTerms,
+    float ambientSheen,
+    float ambientSheenScale,
+    float sheenWeight
+) {
+    float rawRim = max(0.0, baseRimTerms * min(1.0, uHighlight.x * 2.5) * 1.15);
+    float rimHighlight = clamp(rawRim / (1.0 + 0.18 * rawRim), 0.0, 1.0);
+    float sheenHighlight = compressHighlight(ambientSheen * ambientSheenScale * uHighlight.x) * sheenWeight;
+    return clamp(max(rimHighlight, sheenHighlight), 0.0, 1.0);
 }
 
+#if !defined(LG_TRANSFER_BUILD) && !defined(LG_SAMPLE_NO_SCENE)
 vec3 applyHollowCoreVibrancy(vec3 sceneColor, float coreBlend) {
-    if (coreBlend <= 0.001 || uSaturation >= 0.0 || uHighlight.w >= 2.199) {
+    if (coreBlend <= 0.001 || uSaturation >= 0.0) {
         return sceneColor;
     }
-    float luma = dot(sceneColor, vec3(0.2126, 0.7152, 0.0722));
-    vec3 frosted = clamp(mix(vec3(luma), sceneColor, 2.00) * 1.03, 0.0, 1.0);
-    return mix(sceneColor, frosted, coreBlend);
+    float existingFrost = smoothstep(0.0, 3.2, uHighlight.w);
+    float extraFrost = max(0.0, coreBlend - existingFrost);
+    if (extraFrost <= 0.001) {
+        return sceneColor;
+    }
+    vec3 linearScene = srgbToLinear(sceneColor);
+    float linearLuma = dot(linearScene, vec3(0.2126, 0.7152, 0.0722));
+    float maxCh = max(linearScene.r, max(linearScene.g, linearScene.b));
+    float minCh = min(linearScene.r, min(linearScene.g, linearScene.b));
+    float softSat = mix(1.0, 1.68, 1.0 - 0.34 * (maxCh - minCh));
+    vec3 frostedLinear = max(vec3(0.0), mix(vec3(linearLuma), linearScene, softSat)) * 1.03;
+    return linearToSrgb(mix(linearScene, frostedLinear, extraFrost));
 }
 
-vec3 compositeInteriorScene(vec3 sceneColor, float ambientSheen, float studioShade) {
+vec4 applyGlassOpticalMedium(
+    vec3 sceneColor,
+    vec2 frameUv,
+    vec2 domeNormalXy,
+    float fresnelCosI,
+    float depthInBezel,
+    float surfaceHeight,
+    float bezel
+) {
+    vec3 sceneLin = srgbToLinear(sceneColor);
+    float lumaLin = dot(sceneLin, vec3(0.2126, 0.7152, 0.0722));
+    float srgbLuma = dot(sceneColor, vec3(0.2126, 0.7152, 0.0722));
+
+    vec3 vibrantLin;
+    if (uSaturation < 0.0) {
+        float frostFactor = smoothstep(0.0, 3.2, uHighlight.w);
+        float maxCh = max(sceneLin.r, max(sceneLin.g, sceneLin.b));
+        float minCh = min(sceneLin.r, min(sceneLin.g, sceneLin.b));
+        float chromaLevel = maxCh - minCh;
+        float targetSat = mix(1.05, 1.72, frostFactor);
+        float softSat = mix(1.0, targetSat, 1.0 - 0.34 * chromaLevel);
+        vibrantLin = max(vec3(0.0), mix(vec3(lumaLin), sceneLin, softSat)) * (1.0 + 0.032 * frostFactor);
+    } else if (uSaturation == 1.0) {
+        vibrantLin = sceneLin;
+    } else {
+        vibrantLin = srgbToLinear(clamp(mix(vec3(srgbLuma), sceneColor, uSaturation), 0.0, 1.0));
+    }
+
+    vec2 reflOffsetUv = domeNormalXy * (uUvPerCssPx * (bezel * 1.35 + uOptical.y * 0.22));
+    vec2 envUv = clamp(vSceneUv + reflOffsetUv, 0.004, 0.996);
+    vec2 envFootprint = uUvPerCssPx * max(16.0, max(bezel * 1.25, min(uSize.x, uSize.y) * 0.22));
+    vec3 envLin = srgbToLinear(sampleSceneTexFootprint(envUv, envFootprint).rgb);
+    float envLumaLin = dot(envLin, vec3(0.2126, 0.7152, 0.0722));
+    float localLumaLin = mix(lumaLin, envLumaLin, 0.65);
+
+    float safeIor = max(1.01, uOptical.x);
+    float sinTSq = max(0.0, 1.0 - fresnelCosI * fresnelCosI) / (safeIor * safeIor);
+    float cosT = sqrt(max(0.16, 1.0 - sinTSq));
+    float interiorRefThickness = max(1.0, uOptical.y + bezel);
+    float localPathThickness = (uOptical.y + bezel * clamp(surfaceHeight, 0.0, 1.25)) / cosT;
+    float relativePath = depthInBezel < 0.999
+        ? clamp(localPathThickness / interiorRefThickness, 0.62, 2.15)
+        : 1.0;
+
+    vec3 tintLin = srgbToLinear(uTint.rgb);
+    vec3 baseTransmittance = max(uMedium.rgb, vec3(1e-4));
+    vec3 pathTransmittance = depthInBezel < 0.999 && uTint.a > 0.001
+        ? pow(baseTransmittance, vec3(relativePath))
+        : uMedium.rgb;
+    float baseScatter = clamp(uMedium.a, 0.0, 0.92);
+    float pathScatter = depthInBezel < 0.999 && baseScatter > 0.001
+        ? 1.0 - pow(max(1.0 - baseScatter, 1e-4), mix(1.0, relativePath, 0.45))
+        : baseScatter;
+
+    float darkAdapt = 1.0 - smoothstep(0.025, 0.24, localLumaLin);
+    float brightAdapt = smoothstep(0.52, 0.90, localLumaLin);
+    float whiteTintMask = smoothstep(0.60, 0.92, dot(uTint.rgb, vec3(0.3333)));
+    float adaptStrength = clamp(max(uTint.a * 1.4, uHighlight.x * 0.35), 0.0, 1.0);
+    float adaptedScatter = pathScatter * mix(1.0, 0.62, darkAdapt * whiteTintMask);
+    float brightDensity = 1.0 - 0.045 * brightAdapt * adaptStrength;
+    float darkClarity = 1.0 + 0.07 * darkAdapt * adaptStrength;
+    vec3 transmittedLin = vibrantLin * pathTransmittance * (brightDensity * darkClarity)
+        + tintLin * adaptedScatter
+        + vec3(0.014, 0.016, 0.020) * (darkAdapt * adaptStrength * mix(0.25, 1.0, uTint.a));
+
+    if (depthInBezel < 0.999 && uHighlight.x > 0.001) {
+        vec2 causticAxis = normalize(vec2(-0.18 + uLightTilt.x * 0.35, -0.98 + uLightTilt.y * 0.35));
+        float causticAlign = max(0.0, dot(domeNormalXy, causticAxis));
+        float meniscusBody = smoothstep(0.12, 0.38, depthInBezel) * (1.0 - smoothstep(0.55, 0.96, depthInBezel));
+        float curvatureFocus = smoothstep(0.15, 0.72, 1.0 - fresnelCosI);
+        float causticGain = causticAlign * causticAlign * meniscusBody * curvatureFocus * min(1.0, uHighlight.x) * 0.16;
+        transmittedLin *= (1.0 + causticGain * (0.45 + 0.55 * smoothstep(0.04, 0.45, lumaLin)));
+    }
+
+    float reflIor = clamp(uOptical.x, 1.32, 1.56);
+    float reflSinTSq = max(0.0, 1.0 - fresnelCosI * fresnelCosI) / (reflIor * reflIor);
+    float reflCosT = sqrt(max(0.0, 1.0 - reflSinTSq));
+    float reflRs = (fresnelCosI - reflIor * reflCosT) / max(1e-5, fresnelCosI + reflIor * reflCosT);
+    float reflRp = (reflCosT - reflIor * fresnelCosI) / max(1e-5, reflCosT + reflIor * fresnelCosI);
+    float sceneFresnel = 0.5 * (reflRs * reflRs + reflRp * reflRp);
+    float bodyReflectMask = depthInBezel < 0.999 ? smoothstep(0.06, 0.24, depthInBezel) : 1.0;
+    float reflectWeight = clamp(
+        sceneFresnel * mix(0.65, 0.42, depthInBezel) * bodyReflectMask * min(1.0, uHighlight.x * 1.15),
+        0.0,
+        0.30
+    );
+    float skyGradient = smoothstep(0.20, 0.95, clamp(frameUv.y + domeNormalXy.y * 0.35 + uLightTilt.y * 0.15, 0.0, 1.0));
+    vec3 envReflectLin = envLin * (0.92 + 0.18 * skyGradient) + vec3(0.035) * (skyGradient * (0.35 + 0.65 * envLumaLin));
+    vec3 opticalLin = transmittedLin * (1.0 - reflectWeight) + envReflectLin * reflectWeight;
+
+    return vec4(linearToSrgb(opticalLin), srgbLuma);
+}
+
+vec3 compositeInteriorScene(vec3 sceneColor, vec2 frameUv, float ambientSheen, float studioShade) {
     vec3 activeScene = applyHollowCoreVibrancy(sceneColor, uHollow);
-    vec4 medium = applyGlassMedium(activeScene);
+    vec4 medium = applyGlassOpticalMedium(activeScene, frameUv, vec2(0.0), 1.0, 1.0, 1.0, 1.0);
     float lumaScale = smoothstep(0.10, 0.55, medium.a);
     vec3 shadedMedium = medium.rgb * (1.0 - studioShade * lumaScale * min(1.0, uHighlight.x * 1.4));
     float ambientSheenScale = mix(0.48, 1.0, smoothstep(0.06, 0.44, medium.a));
     float effectiveHighlight = compressHighlight((ambientSheen * ambientSheenScale) * uHighlight.x);
-    return clamp(mix(shadedMedium, vec3(1.0), effectiveHighlight * 0.72), 0.0, 1.0);
-}
-
-float computeWhiteRimFactor(float baseRimTerms, float ambientSheen, float ambientSheenScale) {
-    float rawRim = max(0.0, baseRimTerms * min(1.0, uHighlight.x * 2.5) * 1.15);
-    float rimHighlight = clamp(rawRim / (1.0 + 0.18 * rawRim), 0.0, 1.0);
-    float sheenHighlight = compressHighlight(ambientSheen * ambientSheenScale * uHighlight.x) * 0.72;
-    return clamp(max(rimHighlight, sheenHighlight), 0.0, 1.0);
+    return clamp(mix(shadedMedium, vec3(1.0), effectiveHighlight * 0.42), 0.0, 1.0);
 }
 
 vec3 compositeBorderScene(
     vec3 sceneColor,
+    vec2 frameUv,
+    vec2 domeNormalXy,
+    float fresnelCosI,
+    float depthInBezel,
+    float surfaceHeight,
+    float bezel,
     float ambientSheen,
     float studioShade,
     float baseRimTerms,
@@ -714,16 +894,25 @@ vec3 compositeBorderScene(
     float additiveGlow,
     vec3 interferenceTint
 ) {
-    vec4 medium = applyGlassMedium(sceneColor);
+    vec4 medium = applyGlassOpticalMedium(
+        sceneColor,
+        frameUv,
+        domeNormalXy,
+        fresnelCosI,
+        depthInBezel,
+        surfaceHeight,
+        bezel
+    );
     float lumaScale = smoothstep(0.10, 0.55, medium.a);
     vec3 shadedMedium = medium.rgb * (1.0 - studioShade * lumaScale * min(1.0, uHighlight.x * 1.4));
     float ambientSheenScale = mix(0.48, 1.0, smoothstep(0.06, 0.44, medium.a));
-    float whiteRimFactor = computeWhiteRimFactor(baseRimTerms, ambientSheen, ambientSheenScale);
+    float whiteRimFactor = computeWhiteRimFactor(baseRimTerms, ambientSheen, ambientSheenScale, 0.42);
     vec3 framedScene = mix(shadedMedium, vec3(0.0), outerStroke * (1.0 - whiteRimFactor) * 0.42 * uHighlight.z);
     vec3 litColor = mix(framedScene, vec3(1.0), whiteRimFactor);
     vec3 specularBoost = (vec3(1.0) - litColor * 0.35) * (additiveGlow * uHighlight.x);
     return clamp(litColor + specularBoost + interferenceTint, 0.0, 1.0);
 }
+#endif
 
 void main() {
     vec2 frameUv = vUv;
@@ -749,7 +938,7 @@ void main() {
         uHollow > 0.5 ? 0.0 : uSharpness,
         uHighlight.w > 0.00001 || uHollow > 0.5
     );
-    gl_FragColor = vec4(compositeInteriorScene(interiorScene, evalAmbientSheen(frameUv), evalStudioShade(frameUv)), 1.0);
+    gl_FragColor = vec4(compositeInteriorScene(interiorScene, frameUv, evalAmbientSheen(frameUv), evalStudioShade(frameUv)), 1.0);
     return;
 #endif
 #ifndef LG_TRANSFER_SAMPLE
@@ -795,7 +984,7 @@ void main() {
 #endif
     if (interior) {
 #ifdef LG_TRANSFER_BUILD
-        transferGeometry = vec4(0.0, 0.0, 0.4375, 1.0);
+        transferGeometry = vec4(0.0, 0.0, 0.0, 2017.0);
         transferLighting = vec4(0.0, evalAmbientSheen(frameUv), 0.0, 0.0);
         return;
 #else
@@ -824,7 +1013,7 @@ void main() {
 #endif
         sceneColor = sampleSharpInterior(vSceneUv, sceneColor, uHollow > 0.5 ? 0.0 : uSharpness, false);
 #endif
-        gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen, evalStudioShade(frameUv)), 1.0);
+        gl_FragColor = vec4(compositeInteriorScene(sceneColor, frameUv, ambientSheen, evalStudioShade(frameUv)), 1.0);
         return;
 #endif
 #endif
@@ -848,20 +1037,30 @@ void main() {
     }
 #endif
     vec4 geometry = texelFetch(uTransferGeometry, transferPixel, 0);
-    float edgeAA = geometry.w;
-    if (edgeAA == 0.0) {
+    float rawEdgeOptical = geometry.w;
+    if (rawEdgeOptical <= 0.0) {
         gl_FragColor = vec4(0.0);
         return;
+    }
+    float edgeAA = min(rawEdgeOptical, 1.0);
+    float depthInBezel = 0.02;
+    float fresnelCosI = 0.25;
+    if (rawEdgeOptical >= 1.5) {
+        float opticalCode = floor(rawEdgeOptical - 2.0 + 0.5);
+        float cosIQ = floor(opticalCode * (1.0 / 32.0) + 0.001);
+        float depthQ = opticalCode - cosIQ * 32.0;
+        fresnelCosI = clamp(cosIQ * (1.0 / 62.0), 0.0, 1.0);
+        depthInBezel = clamp(depthQ * (1.0 / 31.0), 0.0, 1.0);
     }
     vec4 lighting = texelFetch(uTransferLighting, transferPixel, 0);
     vec2 displacement = geometry.xy;
     float packedChromaClarity = geometry.z;
-    float packedInt = floor(packedChromaClarity);
-    float heightQ = floor(packedInt * (1.0 / 2048.0));
-    float surfaceHeight = heightQ * (1.25 / 511.0);
-    float chromaFactor = (packedInt - heightQ * 2048.0) * (1.0 / 2047.0);
+    float packedInt = floor(packedChromaClarity + 0.5);
+    float heightQ = floor(packedInt * (1.0 / 16.0) + 0.001);
+    float surfaceHeight = heightQ < 0.5 ? 1.0 : heightQ * (1.25 / 127.0);
+    float chromaFactor = heightQ < 0.5 ? 0.0 : (packedInt - heightQ * 16.0) * (1.0 / 15.0);
 #ifdef LG_SAMPLE_BLUR
-    float rimClarity = clamp(fract(packedChromaClarity) * (1.0 / 0.4375), 0.0, 1.0);
+    float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
 #endif
     float baseRimTerms = lighting.x * 2.0;
     float ambientSheen = lighting.y;
@@ -1060,7 +1259,7 @@ void main() {
                     true
                 );
             }
-            gl_FragColor = vec4(compositeInteriorScene(sceneColor, ambientSheen, evalStudioShade(frameUv)), 1.0);
+            gl_FragColor = vec4(compositeInteriorScene(sceneColor, frameUv, ambientSheen, evalStudioShade(frameUv)), 1.0);
             return;
         }
         float ambientSheen = evalAmbientSheen(frameUv);
@@ -1099,11 +1298,14 @@ void main() {
     float hairline = hairlineInv * hairlineInv * insideEdgeMask;
 
     float depthInBezel = clamp(-sd / bezel, 0.0, 1.0);
-    float inBezelMask = 1.0 - smoothstep(0.90, 1.0, depthInBezel);
+    float taperFade = clamp((depthInBezel - ${BEZEL_TAPER_START.toFixed(2)}) * ${(1 / (1 - BEZEL_TAPER_START)).toFixed(6)}, 0.0, 1.0);
+    float inBezelMask = 1.0 - taperFade * taperFade * taperFade * (taperFade * (6.0 * taperFade - 15.0) + 10.0);
 
     float refractedTilt = 0.0;
     float meniscusTilt = 0.0;
     vec2 svgTerms = vec2(0.0);
+    float dUnitTanDDepth = 0.0;
+    float dHeightDDepth = 0.0;
     vec3 domeNormal = vec3(0.0, 0.0, 1.0);
     vec2 dispDir = vec2(0.0);
     float specSharp1 = 0.0;
@@ -1119,7 +1321,11 @@ void main() {
             vec2 blendedNormal = mix(rawBezelNormal, edgeNormal, clamp(proximityFactor * 2.2 + saddleBlend, 0.0, 1.0));
             bezelNormal = blendedNormal * inversesqrt(max(dot(blendedNormal, blendedNormal), 1e-8));
         }
+#ifdef LG_TRANSFER_BUILD
         vec4 opticalSample = evalSvgSurfaceDisplacementTerms(depthInBezel);
+#else
+        vec4 opticalSample = evalSvgSurfaceDisplacementTermsWithDeriv(depthInBezel, dUnitTanDDepth, dHeightDDepth);
+#endif
         svgTerms = opticalSample.xy;
         refractedTilt = svgTerms.x;
         float xyMag = opticalSample.z;
@@ -1225,19 +1431,21 @@ void main() {
 #endif
 
 #ifdef LG_TRANSFER_BUILD
-    float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
-    float packedChromaClarity = 0.4375;
+    float packedChromaClarity = 0.0;
     if (depthInBezel < 1.0) {
-        float heightQ = max(1.0, floor(clamp(svgTerms.y / 1.25, 0.0, 1.0) * 511.0 + 0.5));
-        float chromaQ = floor(clamp(chromaFactor, 0.0, 1.0) * 2047.0 + 0.5);
-        packedChromaClarity = heightQ * 2048.0 + chromaQ + clamp(rimClarity, 0.0, 1.0) * 0.4375;
+        float heightQ = max(1.0, floor(clamp(svgTerms.y / 1.25, 0.0, 1.0) * 127.0 + 0.5));
+        float chromaQ = floor(clamp(chromaFactor, 0.0, 1.0) * 15.0 + 0.5);
+        packedChromaClarity = heightQ * 16.0 + chromaQ;
     }
-    transferGeometry = vec4(displacement, packedChromaClarity, edgeAA);
+    float packedEdgeOptical = edgeAA < 0.999
+        ? clamp(edgeAA, 0.0005, 0.995)
+        : (2.0 + floor(clamp(fresnelCosI, 0.0, 1.0) * 62.0 + 0.5) * 32.0 + floor(clamp(depthInBezel, 0.0, 1.0) * 31.0 + 0.5));
+    transferGeometry = vec4(displacement, packedChromaClarity, packedEdgeOptical);
     transferLighting = vec4(clamp(baseRimTerms * 0.5, 0.0, 1.0), ambientSheen, additiveGlow, outerStroke);
 #else
 #ifdef LG_SPECIALIZED
 #ifdef LG_SAMPLE_NO_SCENE
-    float highlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0);
+    float highlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0, 0.72);
     float darkWeight = outerStroke * (1.0 - highlight) * 0.42 * uHighlight.z;
     float specAlpha = additiveGlow * uHighlight.x * 0.85;
     float fallbackAlpha = clamp(max(uTint.a, max(max(highlight * 0.92, darkWeight), specAlpha)), 0.0, 0.96) * edgeAA;
@@ -1247,10 +1455,32 @@ void main() {
     return;
 #else
     vec2 sceneUv = vSceneUv;
+    float activeBezel = max(1.0, uGeom.w);
 #ifdef LG_TRANSFER_SAMPLE
-    vec2 dispPx = displacement * ((max(1.0, uGeom.w) * surfaceHeight + uOptical.y) * uOptical.z);
+    vec2 dispPx = displacement * ((activeBezel * surfaceHeight + uOptical.y) * uOptical.z);
+    float unitDispLenSq = dot(displacement, displacement);
+    vec2 radialDir = unitDispLenSq > 1e-8 ? (-displacement * inversesqrt(unitDispLenSq)) : vec2(0.0, 1.0);
+    float dispPxLen = length(dispPx);
+    float radialScale = depthInBezel < 0.999 && dispPxLen > 0.05
+        ? clamp(1.0 + dispPxLen / max(1.0, activeBezel * (0.12 + 0.45 * depthInBezel)), 1.0, 5.5)
+        : 1.0;
+    vec2 domeNormalXy = depthInBezel < 0.999
+        ? radialDir * sqrt(max(0.0, 1.0 - fresnelCosI * fresnelCosI))
+        : vec2(0.0);
 #else
     vec2 dispPx = displacement * uOptical.z;
+    vec2 radialDir = edgeNormal;
+    float surfaceHeight = depthInBezel < 1.0 ? svgTerms.y : 1.0;
+    float dDispDDepth = depthInBezel < 1.0
+        ? 0.5 * uOptical.z * coalesceDispScale * (
+              (activeBezel * svgTerms.y + uOptical.y) * dUnitTanDDepth +
+              activeBezel * dHeightDDepth * refractedTilt
+          )
+        : 0.0;
+    float radialScale = depthInBezel < 1.0
+        ? clamp(abs(1.0 + dDispDDepth / activeBezel), 1.0, 5.5)
+        : 1.0;
+    vec2 domeNormalXy = domeNormal.xy;
 #endif
     vec2 dispUv = dispPx * uUvPerCssPx;
     vec2 uvG = sceneUv + dispUv;
@@ -1264,7 +1494,7 @@ void main() {
     float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
     bool inHollowCore = uHollow > 0.5 && depthInBezel >= 1.0;
 #else
-    bool inHollowCore = uHollow > 0.5 && packedInt < 0.5;
+    bool inHollowCore = uHollow > 0.5 && heightQ < 0.5;
 #endif
     vec2 blurUv = vec2(0.0);
     vec3 sceneColor;
@@ -1278,7 +1508,18 @@ void main() {
             float dispAaPx = min(1.45, length(dispPx) * 0.065) * mix(1.0, 0.48, uSharpness);
             blurUv = max(uBezelBlurUv * mix(0.65, 1.0, rimClarity), uUvPerCssPx * dispAaPx);
         }
-        sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+        sceneColor = sampleBorderScene(
+            uvG,
+            dispUv,
+            chromaSpread,
+            blurUv,
+            sharpStep,
+            chromaMix,
+            dispersionPxSq,
+            uSharpness,
+            radialDir,
+            radialScale
+        );
         if (inHollowCore) {
             sceneColor = applyHollowCoreVibrancy(sceneColor, 1.0);
         }
@@ -1286,20 +1527,48 @@ void main() {
 #else
     vec3 sceneColor;
 #ifdef LG_SAMPLE_HOLLOW
-    if (packedInt < 0.5) {
+    if (heightQ < 0.5) {
         vec3 hollowRaw = uUseInteriorTex > 1.5
             ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
             : sampleInteriorBlur();
         sceneColor = applyHollowCoreVibrancy(sampleSharpInterior(vSceneUv, hollowRaw, 0.0, true), 1.0);
     } else {
-        sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, vec2(0.0), sharpStep, chromaMix, dispersionPxSq, uSharpness);
+        sceneColor = sampleBorderScene(
+            uvG,
+            dispUv,
+            chromaSpread,
+            vec2(0.0),
+            sharpStep,
+            chromaMix,
+            dispersionPxSq,
+            uSharpness,
+            radialDir,
+            radialScale
+        );
     }
 #else
-    sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, vec2(0.0), sharpStep, chromaMix, dispersionPxSq, uSharpness);
+    sceneColor = sampleBorderScene(
+        uvG,
+        dispUv,
+        chromaSpread,
+        vec2(0.0),
+        sharpStep,
+        chromaMix,
+        dispersionPxSq,
+        uSharpness,
+        radialDir,
+        radialScale
+    );
 #endif
 #endif
     vec3 finalColor = compositeBorderScene(
         sceneColor,
+        frameUv,
+        domeNormalXy,
+        fresnelCosI,
+        depthInBezel,
+        surfaceHeight,
+        activeBezel,
         ambientSheen,
         evalStudioShade(frameUv),
         baseRimTerms,
@@ -1313,6 +1582,16 @@ void main() {
 #else
     if (uHasSceneTex > 0.5) {
         vec2 dispPx = displacement * uOptical.z;
+        float surfaceHeight = depthInBezel < 1.0 ? svgTerms.y : 1.0;
+        float dDispDDepth = depthInBezel < 1.0
+            ? 0.5 * uOptical.z * coalesceDispScale * (
+                  (bezel * svgTerms.y + uOptical.y) * dUnitTanDDepth +
+                  bezel * dHeightDDepth * refractedTilt
+              )
+            : 0.0;
+        float radialScale = depthInBezel < 1.0
+            ? clamp(abs(1.0 + dDispDDepth / bezel), 1.0, 5.5)
+            : 1.0;
         vec2 blurUv = vec2(0.0);
         if (uHighlight.w > 0.0 && max(uBezelBlurUv.x, uBezelBlurUv.y) > 0.00001) {
             float rimClarity = smoothstep(0.08, 0.62, depthInBezel);
@@ -1335,7 +1614,18 @@ void main() {
                 : sampleInteriorBlurScaled(uInteriorBlurScale, uDirectBlurClamp > 0.5);
             sceneColor = applyHollowCoreVibrancy(sampleSharpInterior(vSceneUv, hollowRaw, 0.0, true), 1.0);
         } else {
-            sceneColor = sampleBorderScene(uvG, dispUv, chromaSpread, blurUv, sharpStep, chromaMix, dispersionPxSq, uSharpness);
+            sceneColor = sampleBorderScene(
+                uvG,
+                dispUv,
+                chromaSpread,
+                blurUv,
+                sharpStep,
+                chromaMix,
+                dispersionPxSq,
+                uSharpness,
+                edgeNormal,
+                radialScale
+            );
             if (hollowBlend > 0.001) {
                 vec3 hollowRaw = uUseInteriorTex > 1.5
                     ? texture2D(uInteriorTex, clamp(vSceneUv, 0.002, 0.998)).rgb
@@ -1352,6 +1642,12 @@ void main() {
 
         vec3 finalColor = compositeBorderScene(
             sceneColor,
+            frameUv,
+            domeNormal.xy,
+            fresnelCosI,
+            depthInBezel,
+            surfaceHeight,
+            bezel,
             ambientSheen,
             evalStudioShade(frameUv),
             baseRimTerms,
@@ -1363,7 +1659,7 @@ void main() {
         return;
     }
 
-    float fallbackHighlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0);
+    float fallbackHighlight = computeWhiteRimFactor(baseRimTerms, ambientSheen, 1.0, 0.72);
     float darkWeight = outerStroke * (1.0 - fallbackHighlight) * 0.42 * uHighlight.z;
     float specAlpha = additiveGlow * uHighlight.x * 0.85;
     float fallbackAlpha = clamp(max(uTint.a, max(max(fallbackHighlight * 0.92, darkWeight), specAlpha)), 0.0, 0.96) * edgeAA;
@@ -1399,36 +1695,53 @@ vec2 clampTexelUv(vec2 uv) {
     return clamp(uv, uHalfTexel, vec2(1.0) - uHalfTexel);
 }
 
+vec3 srgbToLinear(vec3 srgbColor) {
+    vec3 clampedColor = clamp(srgbColor, 0.0, 1.0);
+    return clampedColor * (clampedColor * (clampedColor * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+vec3 linearToSrgb(vec3 linearColor) {
+    vec3 safeLinear = max(linearColor, vec3(0.0));
+    vec3 root2 = sqrt(safeLinear);
+    vec3 root4 = sqrt(root2);
+    vec3 root8 = sqrt(root4);
+    return clamp(0.662002687 * root2 + 0.684122060 * root4 - 0.323583601 * root8 - 0.022541147 * safeLinear, 0.0, 1.0);
+}
+
+vec3 sampleLinearSource(vec2 uv) {
+    return srgbToLinear(texture2D(uSourceTex, uv).rgb);
+}
+
 vec3 sampleBoxRow4(vec2 baseUv, float stepX, float stepX3, float offsetY) {
     float clampedY = clamp(baseUv.y + offsetY, uHalfTexel.y, 1.0 - uHalfTexel.y);
     float minX = uHalfTexel.x;
     float maxX = 1.0 - uHalfTexel.x;
     return
-        texture2D(uSourceTex, vec2(clamp(baseUv.x - stepX3, minX, maxX), clampedY)).rgb +
-        texture2D(uSourceTex, vec2(clamp(baseUv.x - stepX, minX, maxX), clampedY)).rgb +
-        texture2D(uSourceTex, vec2(clamp(baseUv.x + stepX, minX, maxX), clampedY)).rgb +
-        texture2D(uSourceTex, vec2(clamp(baseUv.x + stepX3, minX, maxX), clampedY)).rgb;
+        sampleLinearSource(vec2(clamp(baseUv.x - stepX3, minX, maxX), clampedY)) +
+        sampleLinearSource(vec2(clamp(baseUv.x - stepX, minX, maxX), clampedY)) +
+        sampleLinearSource(vec2(clamp(baseUv.x + stepX, minX, maxX), clampedY)) +
+        sampleLinearSource(vec2(clamp(baseUv.x + stepX3, minX, maxX), clampedY));
 }
 
 void main() {
     if (uPassMode < 0.5) {
         vec2 offset = uTexelStep * 0.5;
         vec3 sum =
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, -offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, -offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, offset.y))).rgb;
-        gl_FragColor = vec4(sum * 0.25, 1.0);
+            sampleLinearSource(clampTexelUv(vUv + vec2(-offset.x, -offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(offset.x, -offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(-offset.x, offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(offset.x, offset.y)));
+        gl_FragColor = vec4(linearToSrgb(sum * 0.25), 1.0);
         return;
     }
     if (uPassMode < 1.5) {
         vec2 offset = uTexelStep;
         vec3 sum =
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, -offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, -offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(-offset.x, offset.y))).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv + vec2(offset.x, offset.y))).rgb;
-        gl_FragColor = vec4(sum * 0.25, 1.0);
+            sampleLinearSource(clampTexelUv(vUv + vec2(-offset.x, -offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(offset.x, -offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(-offset.x, offset.y))) +
+            sampleLinearSource(clampTexelUv(vUv + vec2(offset.x, offset.y)));
+        gl_FragColor = vec4(linearToSrgb(sum * 0.25), 1.0);
         return;
     }
     if (uPassMode < 2.5) {
@@ -1441,39 +1754,39 @@ void main() {
             sampleBoxRow4(vUv, stepX, stepX3, -stepY) +
             sampleBoxRow4(vUv, stepX, stepX3, stepY) +
             sampleBoxRow4(vUv, stepX, stepX3, stepY3);
-        gl_FragColor = vec4(sum * 0.0625, 1.0);
+        gl_FragColor = vec4(linearToSrgb(sum * 0.0625), 1.0);
         return;
     }
-    vec3 accum = texture2D(uSourceTex, clampTexelUv(vUv)).rgb * uCenterWeight;
+    vec3 accum = sampleLinearSource(clampTexelUv(vUv)) * uCenterWeight;
     if (uPairWeights.x > 0.0) {
         vec2 delta1 = uTexelStep * uPairOffsets.x;
         accum += (
-            texture2D(uSourceTex, clampTexelUv(vUv + delta1)).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv - delta1)).rgb
+            sampleLinearSource(clampTexelUv(vUv + delta1)) +
+            sampleLinearSource(clampTexelUv(vUv - delta1))
         ) * uPairWeights.x;
     }
     if (uPairWeights.y > 0.0) {
         vec2 delta2 = uTexelStep * uPairOffsets.y;
         accum += (
-            texture2D(uSourceTex, clampTexelUv(vUv + delta2)).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv - delta2)).rgb
+            sampleLinearSource(clampTexelUv(vUv + delta2)) +
+            sampleLinearSource(clampTexelUv(vUv - delta2))
         ) * uPairWeights.y;
     }
     if (uPairWeights.z > 0.0) {
         vec2 delta3 = uTexelStep * uPairOffsets.z;
         accum += (
-            texture2D(uSourceTex, clampTexelUv(vUv + delta3)).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv - delta3)).rgb
+            sampleLinearSource(clampTexelUv(vUv + delta3)) +
+            sampleLinearSource(clampTexelUv(vUv - delta3))
         ) * uPairWeights.z;
     }
     if (uPairWeights.w > 0.0) {
         vec2 delta4 = uTexelStep * uPairOffsets.w;
         accum += (
-            texture2D(uSourceTex, clampTexelUv(vUv + delta4)).rgb +
-            texture2D(uSourceTex, clampTexelUv(vUv - delta4)).rgb
+            sampleLinearSource(clampTexelUv(vUv + delta4)) +
+            sampleLinearSource(clampTexelUv(vUv - delta4))
         ) * uPairWeights.w;
     }
-    gl_FragColor = vec4(accum, 1.0);
+    gl_FragColor = vec4(linearToSrgb(accum), 1.0);
 }
 `;
 
@@ -1656,6 +1969,7 @@ export class GlassWebglRenderer {
     private blurHalfTexture: WebGLTexture | null = null;
     private blurHalfWidth = 0;
     private blurHalfHeight = 0;
+    private blurHalfMipmapped = false;
     private cachedBlurSigmaKeyX = -1;
     private cachedBlurSigmaKeyY = -1;
     private cachedBlurDownscale = -1;
@@ -1665,6 +1979,7 @@ export class GlassWebglRenderer {
     private blurDownsampleFailed = false;
     private interiorProgram: WebGLProgram | null = null;
     private interiorUSizeLoc: WebGLUniformLocation | null = null;
+    private interiorUOpticalLoc: WebGLUniformLocation | null = null;
     private interiorUTintLoc: WebGLUniformLocation | null = null;
     private interiorUMediumLoc: WebGLUniformLocation | null = null;
     private interiorUSaturationLoc: WebGLUniformLocation | null = null;
@@ -1689,6 +2004,8 @@ export class GlassWebglRenderer {
     private interiorHeight = 0;
     private lastInteriorFrameW = -1;
     private lastInteriorFrameH = -1;
+    private lastInteriorIor = -1;
+    private lastInteriorThickness = -1;
     private lastInteriorBlurPx = -1;
     private lastInteriorMedium: GlassMediumCoefficients | null = null;
     private lastInteriorHighlight = -1;
@@ -1924,6 +2241,10 @@ export class GlassWebglRenderer {
 
     get hasSceneTexture(): boolean {
         return this.hasSceneTextureData;
+    }
+
+    get hasWarmTransferCache(): boolean {
+        return Boolean(this.transferCache?.isGeometryCached);
     }
 
     setSceneCanvas(sourceCanvas: HTMLCanvasElement | null, sharpness = 0): void {
@@ -2321,6 +2642,11 @@ export class GlassWebglRenderer {
                 gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
             }
+            if (this.blurHalfMipmapped) {
+                gl.bindTexture(gl.TEXTURE_2D, this.blurHalfTexture);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                this.blurHalfMipmapped = false;
+            }
 
             gl.viewport(0, 0, blurWidth, blurHeight);
             if (this.programState.activeProgram !== this.blurDownsampleProgram) {
@@ -2451,6 +2777,11 @@ export class GlassWebglRenderer {
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
             gl.bindTexture(gl.TEXTURE_2D, this.blurHalfTexture);
+            if (this.supportsMipmapGeneration() && blurDownscale >= 0.5) {
+                gl.generateMipmap(gl.TEXTURE_2D);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+                this.blurHalfMipmapped = true;
+            }
             this.boundSceneTexture = this.blurHalfTexture;
         }
 
@@ -2537,6 +2868,7 @@ export class GlassWebglRenderer {
             const blurScaleLoc = gl.getUniformLocation(prog, "uInteriorBlurScale");
             if (blurScaleLoc) gl.uniform1f(blurScaleLoc, 1);
             this.interiorUSizeLoc = gl.getUniformLocation(prog, "uSize");
+            this.interiorUOpticalLoc = gl.getUniformLocation(prog, "uOptical");
             this.interiorUTintLoc = gl.getUniformLocation(prog, "uTint");
             this.interiorUMediumLoc = gl.getUniformLocation(prog, "uMedium");
             this.interiorUSaturationLoc = gl.getUniformLocation(prog, "uSaturation");
@@ -2605,13 +2937,14 @@ export class GlassWebglRenderer {
         const { relX, relY, relW, relH } = frame.sceneRect;
         const useBlurHalf = activeSceneTex === this.blurHalfTexture;
         const effectivePreBlurVar = useBlurHalf ? preBlurVarianceSrcPxSq : 0;
-        const vibrancyFlag = blurRadiusPx >= 2.199 ? 1 : 0;
-        const interiorKeyBlur = coarseBlurCss * 1000 + effectivePreBlurVar + vibrancyFlag * 0.125;
+        const interiorKeyBlur = coarseBlurCss * 1000 + effectivePreBlurVar;
         const hollowFlag = effectiveHollow ? 1 : 0;
         const interiorParamsChanged =
             !this.hasInteriorKey ||
             frame.width !== this.lastInteriorFrameW ||
             frame.height !== this.lastInteriorFrameH ||
+            frame.ior !== this.lastInteriorIor ||
+            frame.thickness !== this.lastInteriorThickness ||
             interiorKeyBlur !== this.lastInteriorBlurPx ||
             saturation !== this.lastInteriorSaturation ||
             sharpness !== this.lastInteriorSharpness ||
@@ -2657,6 +2990,12 @@ export class GlassWebglRenderer {
 
             if (this.interiorUSizeLoc && (frame.width !== this.lastInteriorFrameW || frame.height !== this.lastInteriorFrameH)) {
                 gl.uniform2f(this.interiorUSizeLoc, frame.width, frame.height);
+            }
+            if (
+                this.interiorUOpticalLoc &&
+                (frame.ior !== this.lastInteriorIor || frame.thickness !== this.lastInteriorThickness)
+            ) {
+                gl.uniform4f(this.interiorUOpticalLoc, frame.ior, frame.thickness, 0, 0);
             }
             const interiorPixelSizeX = frame.width / interiorW;
             const interiorPixelSizeY = frame.height / interiorH;
@@ -2747,6 +3086,8 @@ export class GlassWebglRenderer {
             this.hasInteriorKey = true;
             this.lastInteriorFrameW = frame.width;
             this.lastInteriorFrameH = frame.height;
+            this.lastInteriorIor = frame.ior;
+            this.lastInteriorThickness = frame.thickness;
             this.lastInteriorBlurPx = interiorKeyBlur;
             this.lastInteriorSaturation = saturation;
             this.lastInteriorSharpness = sharpness;
@@ -2934,6 +3275,8 @@ export class GlassWebglRenderer {
             const needsMipmaps =
                 (frame.blur > 0 && this.blurDownsampleFailed) ||
                 (isClearHollow && !hollowSceneTex) ||
+                scaleRatio > 0 ||
+                frame.highlight > 0 ||
                 texelsX > targetWidth ||
                 texelsY > targetHeight;
             if (needsMipmaps || this.sceneTextureMipmapped) {
@@ -3428,6 +3771,7 @@ export class GlassWebglRenderer {
         }
         this.blurHalfWidth = 0;
         this.blurHalfHeight = 0;
+        this.blurHalfMipmapped = false;
         this.interiorWidth = 0;
         this.interiorHeight = 0;
         this.hasInteriorKey = false;

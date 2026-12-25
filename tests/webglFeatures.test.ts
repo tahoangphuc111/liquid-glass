@@ -520,6 +520,51 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         }
     });
 
+    it("keeps full resolution and avoids OpticalTransferCache thrashing when dragging after cache warms up", () => {
+        vi.useFakeTimers();
+        const { gl } = createMockGl();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((type: string) =>
+            type === "webgl2" ? (gl as unknown as RenderingContext) : null,
+        );
+        let emit!: Parameters<typeof springPhysics.createInteractiveSpring>[0];
+        let settle!: () => void;
+        vi.spyOn(springPhysics, "createInteractiveSpring").mockImplementation((onFrame, onRest) => {
+            emit = onFrame;
+            settle = onRest;
+            return {
+                press() {}, release() {}, setTilt() {}, setDrag() {}, impulseDrag() {}, setReducedMotion() {}, destroy() {},
+            };
+        });
+        const element = document.body.appendChild(document.createElement("button"));
+        setBox(element, 100, 48);
+        const glass = createLiquidGlass(element, { engine: "webgl", pixelRatio: 2, pill: true, draggable: true });
+        const canvas = element.querySelector<HTMLCanvasElement>(".lg-webgl-canvas")!;
+        try {
+            // Warm up OpticalTransferCache over 3+ stable frames before dragging
+            for (let step = 0; step < 4; step += 1) {
+                glass.setLightTilt?.(step * 0.05, 0);
+                vi.advanceTimersByTime(32);
+            }
+            const fboAttachmentsBeforeDrag = vi.mocked(gl.framebufferTexture2D).mock.calls.length;
+            expect(fboAttachmentsBeforeDrag).toBe(2);
+            expect(canvas.width).toBe(200);
+
+            emit({ scaleX: 1, scaleY: 1, glow: 0, tiltHorizontal: 0.2, tiltVertical: 0,
+                dragX: 8, dragY: 0, velocityX: 12, velocityY: 0, stretchMatrix: [1, 0, 0, 1] });
+            vi.advanceTimersByTime(32);
+            expect(canvas.width).toBe(200);
+            expect(vi.mocked(gl.framebufferTexture2D).mock.calls.length).toBe(fboAttachmentsBeforeDrag);
+
+            settle();
+            vi.advanceTimersByTime(32);
+            expect(canvas.width).toBe(200);
+            expect(vi.mocked(gl.framebufferTexture2D).mock.calls.length).toBe(fboAttachmentsBeforeDrag);
+        } finally {
+            glass.destroy();
+            vi.useRealTimers();
+        }
+    });
+
     it("refreshes glass and slider textures when a captured backdrop repaints the same canvas", () => {
         vi.useFakeTimers();
         const panelGl = createMockGl().gl;
@@ -1154,8 +1199,14 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         expect(joined).toContain("bevelDepthShade");
         expect(joined).toContain("verticalRimBias");
         expect(joined).toContain("vec3(0.8185, 1.0, 1.1565) * interferencePhase");
-        expect(joined).toContain("vibrantScene * uMedium.rgb + uTint.rgb * uMedium.a");
-        expect(joined).not.toContain("opticalTransmittance = exp(");
+        expect(joined).toContain("applyGlassOpticalMedium");
+        expect(joined).toContain("pathTransmittance");
+        expect(joined).toContain("sceneFresnel");
+        expect(joined).toContain("causticGain");
+        expect(joined).toContain("darkAdapt");
+        expect(joined).toContain("brightAdapt");
+        expect(joined).toContain("srgbToLinear");
+        expect(joined).toContain("linearToSrgb");
         expect(joined).toContain("chromaSpread * 0.72");
         expect(joined).toContain("chromaSpread * 1.28");
 
@@ -1359,7 +1410,7 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         }
     });
 
-    it("uses framebuffer pixel coverage, rotated-grid bezel supersampling, and trilinear scene mipmaps on WebGL2", () => {
+    it("uses framebuffer pixel coverage, anisotropic Jacobian textureGrad AA, and trilinear scene mipmaps on WebGL2", () => {
         const { gl, uniform2fCalls } = createMockGl();
         const generateMipmap = vi.fn();
         const texSubImage2D = vi.fn();
@@ -1381,7 +1432,9 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         expect(fragmentSource).toContain("float curveBlend = smoothstep(0.0, 0.35, rawMinor / rawMajor);");
         expect(fragmentSource).toContain("float edgeAaLimit = 0.78 * length(uPixelSize);");
         expect(fragmentSource).toContain("textureGrad(uSceneTex, uv, gradX, gradY)");
-        expect(fragmentSource).toContain("rgssSample");
+        expect(fragmentSource).toContain("sampleSceneTexAniso");
+        expect(fragmentSource).toContain("textureGrad(uSceneTex, uv, jacobianX, jacobianY)");
+        expect(fragmentSource).not.toContain("rgssSample");
         expect(fragmentSource).toContain("mix(1.0, 0.48, uSharpness)");
 
         const frame: GlassFrameParams = {
@@ -1414,23 +1467,28 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         sceneCanvas.height = 360;
         renderer.setSceneCanvas(sceneCanvas, 1);
 
-        const magnified = { ...frame, sceneRect: { relX: 0, relY: 0, relW: 0.02, relH: 0.02 } };
-        const minified = { ...frame, sceneRect: { ...magnified.sceneRect, relH: 1 } };
-        renderer.render(magnified);
+        const flatNoHighlight = {
+            ...frame,
+            scaleRatio: 0,
+            highlight: 0,
+            sceneRect: { relX: 0, relY: 0, relW: 0.02, relH: 0.02 },
+        };
+        const refracting = { ...frame, sceneRect: { relX: 0, relY: 0, relW: 0.02, relH: 0.02 } };
+        renderer.render(flatNoHighlight);
         renderer.setSceneCanvas(sceneCanvas, 1);
-        renderer.render(magnified);
+        renderer.render(flatNoHighlight);
         expect(texSubImage2D).toHaveBeenCalledTimes(1);
         expect(generateMipmap).not.toHaveBeenCalled();
 
-        renderer.render(minified);
-        renderer.render(minified);
+        renderer.render(refracting);
+        renderer.render(refracting);
         expect(gl.texParameteri).toHaveBeenCalledWith(0x0de1, 0x2801, 0x2703);
         expect(generateMipmap).toHaveBeenCalledTimes(1);
         renderer.setSceneCanvas(sceneCanvas, 1);
-        renderer.render(magnified);
+        renderer.render(flatNoHighlight);
         expect(vi.mocked(gl.texParameteri).mock.calls.at(-1)).toEqual([0x0de1, 0x2801, gl.LINEAR]);
         expect(generateMipmap).toHaveBeenCalledTimes(1);
-        renderer.render(minified);
+        renderer.render(refracting);
         expect(generateMipmap).toHaveBeenCalledTimes(2);
 
         renderer.dispose();
