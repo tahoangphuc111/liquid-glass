@@ -61,9 +61,11 @@ describe("Build packaging helpers", () => {
     });
 
     it("keeps Vitest LIQUID_GLASS_STYLES in exact parity with tsup CSS compaction", () => {
-        const stylesSourcePath = path.resolve(process.cwd(), "src/styles.css");
-        const rawStylesCss = readFileSync(stylesSourcePath, "utf8");
-        expect(LIQUID_GLASS_STYLES).toBe(compactCssSafely(rawStylesCss));
+        const core = compactCssSafely(readFileSync("src/styles.css", "utf8"));
+        const lite = compactCssSafely(readFileSync("src/lite.css", "utf8"));
+        expect(LIQUID_GLASS_STYLES).toBe(core + lite);
+        expect(lite).toContain("[data-lg-lite]");
+        expect(lite).not.toMatch(/@import|url\(|blur\(|mask-image|--lg-styles-loaded/);
     });
 
     it("detects React client chunks and ignores core non-React chunks", () => {

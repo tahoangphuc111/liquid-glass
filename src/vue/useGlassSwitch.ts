@@ -40,24 +40,32 @@ export function useGlassSwitch(
     const engine = ref<GlassEngine>("css");
     const value = ref<string>(initialOptions.value ?? initialOptions.defaultValue ?? "");
     const activeIndex = ref<number>(0);
+    let disposed = false;
     let instance: LiquidGlassSwitchInstance | null = null;
     let boundGliderElement: HTMLElement | null | undefined = undefined;
     let prevMergedOptions: LiquidGlassSwitchOptions | null = null;
 
+    const syncSelection = () => {
+        const current = instance;
+        if (!current) return;
+        value.value = current.value;
+        activeIndex.value = current.activeIndex;
+    };
+
     const handleChange = (nextValue: string, nextIndex: number, itemElement: HTMLElement) => {
         value.value = nextValue;
         activeIndex.value = nextIndex;
+        const owner = instance;
         const currentOptions = toValue(options);
         currentOptions.onChange?.(nextValue, nextIndex, itemElement);
         if (currentOptions.value !== undefined) {
             queueMicrotask(() => {
-                if (!instance) return;
+                if (!instance || instance !== owner) return;
                 const latestControlled = toValue(options).value;
                 if (latestControlled === undefined) return;
                 if (instance.value !== latestControlled) {
                     instance.update({ value: latestControlled });
-                    value.value = instance.value;
-                    activeIndex.value = instance.activeIndex;
+                    syncSelection();
                 }
             });
         }
@@ -129,22 +137,29 @@ export function useGlassSwitch(
             instance.element !== element ||
             boundGliderElement !== nextGliderElement
         ) {
+            const mountOptions = instance?.element === element && mergedOptions.value === undefined
+                ? { ...mergedOptions, defaultValue: instance.value }
+                : mergedOptions;
             instance?.destroy();
-            instance = createGlassSwitch(element, mergedOptions);
+            instance = null;
+            if (disposed) return;
+            const created = createGlassSwitch(element, mountOptions);
+            // The initial engine callback may synchronously unmount this owner.
+            if (disposed) return created.destroy();
+            instance = created;
             boundGliderElement = nextGliderElement;
             prevMergedOptions = mergedOptions;
             engine.value = instance.engine;
-            value.value = instance.value;
-            activeIndex.value = instance.activeIndex;
+            syncSelection();
         } else {
             const patch = computeStructuralOptionPatch(prevMergedOptions, mergedOptions);
             prevMergedOptions = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instance.update(patch);
+                if (!instance) return;
             }
             engine.value = instance.engine;
-            value.value = instance.value;
-            activeIndex.value = instance.activeIndex;
+            syncSelection();
         }
     };
 
@@ -163,6 +178,7 @@ export function useGlassSwitch(
     );
 
     onBeforeUnmount(() => {
+        disposed = true;
         instance?.destroy();
         instance = null;
         boundGliderElement = undefined;
@@ -174,8 +190,7 @@ export function useGlassSwitch(
             return;
         }
         instance.setValue(nextValue, animate);
-        value.value = instance.value;
-        activeIndex.value = instance.activeIndex;
+        syncSelection();
     };
 
     const setActiveIndex = (nextIndex: number, animate = true) => {
@@ -183,15 +198,19 @@ export function useGlassSwitch(
             return;
         }
         instance.setActiveIndex(nextIndex, animate);
-        value.value = instance.value;
-        activeIndex.value = instance.activeIndex;
+        syncSelection();
     };
 
     const refresh = () => {
         if (!instance) return;
         instance.refresh();
-        value.value = instance.value;
-        activeIndex.value = instance.activeIndex;
+        if (!instance) return;
+        // Re-measuring the items can select a fallback while the controlled value is unchanged.
+        const controlled = toValue(options).value;
+        if (controlled !== undefined && instance.value !== controlled) {
+            instance.update({ value: controlled });
+        }
+        syncSelection();
     };
 
     const setLightTilt = (horizontal: number, vertical: number) => {

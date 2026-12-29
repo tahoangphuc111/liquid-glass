@@ -319,7 +319,7 @@ export const LiquidGlassSwitch = defineComponent({
                                     "a",
                                     {
                                         key: item.value,
-                                        href: item.href,
+                                        href: item.disabled ? undefined : item.href,
                                         class: "lg-switch-item",
                                         "data-switch-value": item.value,
                                         role: "tab",

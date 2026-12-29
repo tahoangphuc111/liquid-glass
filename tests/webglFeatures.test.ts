@@ -540,7 +540,6 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         const glass = createLiquidGlass(element, { engine: "webgl", pixelRatio: 2, pill: true, draggable: true });
         const canvas = element.querySelector<HTMLCanvasElement>(".lg-webgl-canvas")!;
         try {
-            // Warm up OpticalTransferCache over 3+ stable frames before dragging
             for (let step = 0; step < 4; step += 1) {
                 glass.setLightTilt?.(step * 0.05, 0);
                 vi.advanceTimersByTime(32);
@@ -780,6 +779,105 @@ describe("WebGL pool, dynamic light tilt, and Kawase blur", () => {
         expect(navEl.querySelector(".lg-webgl-canvas")).not.toBeNull();
 
         instance.destroy();
+    });
+
+    it("only measures the independently scrolled glass once across a burst of scrolls", () => {
+        vi.useFakeTimers();
+        setMaxActiveWebglContextsForTesting(8);
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(createMockGl().gl);
+        const cards = Array.from({ length: 8 }, () => {
+            const scroller = document.body.appendChild(document.createElement("section"));
+            const el = scroller.appendChild(document.createElement("div"));
+            setBox(el, 80, 32);
+            return { scroller, el, instance: createLiquidGlass(el, { engine: "webgl", coalesce: false }) };
+        });
+        try {
+            vi.advanceTimersByTime(64);
+            const reads = cards.map(card => vi.spyOn(card.el, "getBoundingClientRect"));
+            for (let i = 0; i < 32; i++) cards[3]!.scroller.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(reads.map(read => read.mock.calls.length)).toEqual([0, 0, 0, 1, 0, 0, 0, 0]);
+            window.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(reads.map(read => read.mock.calls.length)).toEqual([1, 1, 1, 2, 1, 1, 1, 1]);
+        } finally {
+            cards.forEach(card => card.instance.destroy());
+            vi.useRealTimers();
+        }
+    });
+
+    it("measures a WebGL surface for scroll events in its own window", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(createMockGl().gl);
+        const frame = document.body.appendChild(document.createElement("iframe"));
+        const view = frame.contentWindow!;
+        const el = view.document.body.appendChild(view.document.createElement("div"));
+        setBox(el, 80, 32);
+        const instance = createLiquidGlass(el, { engine: "webgl", coalesce: false });
+        try {
+            vi.advanceTimersByTime(64);
+            const read = vi.spyOn(el, "getBoundingClientRect");
+            view.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(read).toHaveBeenCalledOnce();
+            window.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(read).toHaveBeenCalledOnce();
+        } finally {
+            instance.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("moves WebGL scroll observation after adoption and refresh", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(createMockGl().gl);
+        const frame = document.body.appendChild(document.createElement("iframe"));
+        const view = frame.contentWindow!;
+        const el = document.body.appendChild(document.createElement("div"));
+        setBox(el, 80, 32);
+        const instance = createLiquidGlass(el, { engine: "webgl", coalesce: false });
+        try {
+            vi.advanceTimersByTime(64);
+            view.document.body.append(el);
+            instance.refresh();
+            vi.advanceTimersByTime(64);
+            const read = vi.spyOn(el, "getBoundingClientRect");
+            window.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(read).not.toHaveBeenCalled();
+            view.dispatchEvent(new Event("scroll"));
+            vi.advanceTimersByTime(32);
+            expect(read).toHaveBeenCalledOnce();
+        } finally {
+            instance.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("continues a WebGL batch when one surface cannot be measured", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(createMockGl().gl);
+        const cards = Array.from({ length: 2 }, () => {
+            const el = document.body.appendChild(document.createElement("div"));
+            setBox(el, 80, 32);
+            return { el, instance: createLiquidGlass(el, { engine: "webgl", coalesce: false }) };
+        });
+        try {
+            vi.advanceTimersByTime(64);
+            const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+            const failure = new Error("layout unavailable");
+            vi.spyOn(cards[0]!.el, "getBoundingClientRect").mockImplementationOnce(() => { throw failure; });
+            const read = vi.spyOn(cards[1]!.el, "getBoundingClientRect");
+            window.dispatchEvent(new Event("resize"));
+            vi.advanceTimersByTime(32);
+            expect(read).toHaveBeenCalledOnce();
+            expect(warning).toHaveBeenCalledWith(expect.any(String), failure);
+            expect(cards[1]!.instance.engine).toBe("webgl");
+        } finally {
+            cards.forEach(card => card.instance.destroy());
+            vi.useRealTimers();
+        }
     });
 
     it("reuses a composited frame while its inputs are unchanged", () => {

@@ -1,9 +1,13 @@
+import { notifySubscribers } from "./subscriptions.js";
+
 const JANK_WINDOW_MS = 1000;
 const QUALITY_RECOVERY_MS = 3000;
 const MAX_RECOVERY_COOLDOWN_MS = 30000;
 const BOUNCE_BACK_WINDOW_MS = 10000;
 const ACTIVE_FRAME_JANK_THRESHOLD_MS = 42;
 const ACTIVE_FRAME_IDLE_GAP_MS = 500;
+const OVERLOAD_RECOVERY_MS = 10000;
+const OVERLOAD_FRAME_COUNT = 6;
 
 export type TierChangeListener = (tier: number, prevTier: number) => void;
 
@@ -11,6 +15,7 @@ let prevJankOlder = -Infinity;
 let prevJankNewer = -Infinity;
 let jankStreakCount = 0;
 let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let recoveryEpoch = 0;
 let recoveryAt = 0;
 let recoveryCooldownMs = QUALITY_RECOVERY_MS;
 let lastUpgradeAt = 0;
@@ -19,7 +24,58 @@ let hasLoafSupport = false;
 let lastActiveRenderTimestamp = -Infinity;
 let minQualityTier = 0;
 let onTierChange: TierChangeListener | null = null;
-const tierChangeListeners = new Set<TierChangeListener>();
+let tierCallbackId = 0;
+const tierTransitions: Array<{ tier: number; previous: number; cutoff: number }> = [];
+const tierChangeListeners = new Map<TierChangeListener, number>();
+let lastListenerId = 0;
+
+const overloadFrames: number[] = [];
+let overloadTimer: ReturnType<typeof setTimeout> | null = null;
+let overloadRecoveryAt = 0;
+let observingCooldown = false;
+const pressureListeners = new Set<() => void>();
+export let isRenderOverloaded = false;
+
+export function subscribeRenderPressure(listener: () => void): () => void {
+    const subscription = () => listener();
+    pressureListeners.add(subscription);
+    return () => {
+        if (!pressureListeners.delete(subscription)) return;
+        if (!pressureListeners.size && observingCooldown) disconnectLoafTelemetry();
+    };
+}
+
+export function notifyRenderPressure(): void {
+    notifySubscribers(pressureListeners, undefined);
+}
+
+function setOverloaded(value: boolean): void {
+    if (isRenderOverloaded === value) return;
+    isRenderOverloaded = value;
+    overloadFrames.length = 0;
+    queueMicrotask(() => {
+        if (isRenderOverloaded === value) notifyRenderPressure();
+    });
+}
+
+function recoverAfterOverload(): void {
+    const remaining = overloadRecoveryAt - Date.now();
+    if (remaining > 0) {
+        overloadTimer = setTimeout(recoverAfterOverload, remaining);
+        return;
+    }
+    overloadTimer = null;
+    if (observingCooldown) disconnectLoafTelemetry();
+    lastUpgradeAt = Date.now();
+    setOverloaded(false);
+    scheduleQualityRecovery();
+}
+
+function scheduleOverloadRecovery(): void {
+    const delay = Math.max(OVERLOAD_RECOVERY_MS, recoveryCooldownMs);
+    overloadRecoveryAt = Date.now() + delay;
+    overloadTimer ??= setTimeout(recoverAfterOverload, delay);
+}
 
 export let qualityTier = 0;
 export let isGlassDowngraded = false;
@@ -37,13 +93,16 @@ export function setMinimumQualityTier(tier: number): void {
 }
 
 export function setTierChangeCallback(callback: TierChangeListener | null): void {
+    if (onTierChange === callback) return;
     onTierChange = callback;
+    tierCallbackId = ++lastListenerId;
 }
 
 export function addTierChangeListener(listener: TierChangeListener): () => void {
-    tierChangeListeners.add(listener);
+    const id = tierChangeListeners.get(listener) ?? ++lastListenerId;
+    tierChangeListeners.set(listener, id);
     return () => {
-        tierChangeListeners.delete(listener);
+        if (tierChangeListeners.get(listener) === id) tierChangeListeners.delete(listener);
     };
 }
 
@@ -51,9 +110,16 @@ export function removeTierChangeListener(listener: TierChangeListener): void {
     tierChangeListeners.delete(listener);
 }
 
+function changeTierWithRecovery(tier: number): void {
+    const epoch = recoveryEpoch;
+    applyQualityTier(tier);
+    // A tier listener may have paused telemetry or destroyed the last owner.
+    if (epoch === recoveryEpoch) scheduleQualityRecovery();
+}
+
 function recoverQualityAfterQuietPeriod(): void {
     recoveryTimer = null;
-    if (isGlassDowngraded || qualityTier <= minQualityTier) return;
+    if (isGlassDowngraded || isRenderOverloaded || qualityTier <= minQualityTier) return;
 
     const remaining = recoveryAt - Date.now();
     if (remaining > 0) {
@@ -63,12 +129,11 @@ function recoverQualityAfterQuietPeriod(): void {
     jankStreakCount = 0;
     prevJankOlder = -Infinity;
     prevJankNewer = -Infinity;
-    applyQualityTier(Math.max(minQualityTier, qualityTier - 1));
-    scheduleQualityRecovery();
+    changeTierWithRecovery(Math.max(minQualityTier, qualityTier - 1));
 }
 
 export function scheduleQualityRecovery(): void {
-    if (isGlassDowngraded || qualityTier <= minQualityTier) return;
+    if (isGlassDowngraded || isRenderOverloaded || qualityTier <= minQualityTier) return;
     recoveryAt = Date.now() + recoveryCooldownMs;
     recoveryTimer ??= setTimeout(recoverQualityAfterQuietPeriod, recoveryCooldownMs);
 }
@@ -91,19 +156,32 @@ export function applyQualityTier(tier: number): void {
             recoveryCooldownMs = Math.min(MAX_RECOVERY_COOLDOWN_MS, recoveryCooldownMs * 2);
         }
     }
+    overloadFrames.length = 0;
     qualityTier = clampedTier;
-    if (onTierChange) {
-        try {
-            onTierChange(clampedTier, prevTier);
-        } catch {
+    // A listener can synchronously request another tier. Finish delivering this
+    // transition to the current subscribers before announcing the next one.
+    tierTransitions.push({ tier: clampedTier, previous: prevTier, cutoff: lastListenerId });
+    if (tierTransitions.length > 1) return;
+    try {
+        for (const { tier, previous, cutoff } of tierTransitions) {
+            try {
+                if (tierCallbackId <= cutoff) onTierChange?.(tier, previous);
+            } catch (error) {
+                console.error("[LiquidGlass] Quality transition failed", error);
+            }
+            // Map iteration skips removals. New and re-added listeners occur
+            // after the cutoff captured when this tier actually changed.
+            for (const [listener, id] of tierChangeListeners) {
+                if (id > cutoff) break;
+                try {
+                    listener(tier, previous);
+                } catch (error) {
+                    console.error("[LiquidGlass] Quality listener failed", error);
+                }
+            }
         }
-    }
-    for (const listener of Array.from(tierChangeListeners)) {
-        if (!tierChangeListeners.has(listener)) continue;
-        try {
-            listener(clampedTier, prevTier);
-        } catch {
-        }
+    } finally {
+        tierTransitions.length = 0;
     }
 }
 
@@ -130,10 +208,32 @@ export function recordActiveRenderFrame(timestamp?: number, isBurstStart = false
     }
 }
 
+export function recordRenderDuration(start: number, end: number): void {
+    if (end - start > ACTIVE_FRAME_JANK_THRESHOLD_MS && !loafObserver && typeof document !== "undefined" && !document.hidden) {
+        recordJankFrame(end);
+    }
+}
+
 export function recordJankFrame(timestamp: number): void {
     if (!Number.isFinite(timestamp) || isGlassDowngraded) return;
+    if (isRenderOverloaded) {
+        scheduleOverloadRecovery();
+        return;
+    }
     if (qualityTier > minQualityTier) scheduleQualityRecovery();
-    if (qualityTier >= 2) return;
+    if (qualityTier >= 2) {
+        if (timestamp < (overloadFrames.at(-1) ?? -Infinity)) overloadFrames.length = 0;
+        while (overloadFrames.length && timestamp - overloadFrames[0]! > JANK_WINDOW_MS) overloadFrames.shift();
+        overloadFrames.push(timestamp);
+        if (overloadFrames.length >= OVERLOAD_FRAME_COUNT) {
+            if (lastUpgradeAt && Date.now() - lastUpgradeAt <= BOUNCE_BACK_WINDOW_MS) {
+                recoveryCooldownMs = Math.min(MAX_RECOVERY_COOLDOWN_MS, Math.max(OVERLOAD_RECOVERY_MS, recoveryCooldownMs) * 2);
+            }
+            setOverloaded(true);
+            scheduleOverloadRecovery();
+        }
+        return;
+    }
 
     if (
         jankStreakCount >= 2 &&
@@ -142,8 +242,7 @@ export function recordJankFrame(timestamp: number): void {
         jankStreakCount = 0;
         prevJankOlder = -Infinity;
         prevJankNewer = -Infinity;
-        applyQualityTier(qualityTier + 1);
-        scheduleQualityRecovery();
+        changeTierWithRecovery(qualityTier + 1);
         return;
     }
 
@@ -163,10 +262,14 @@ export function recordJankFrame(timestamp: number): void {
 
 export function downgradeLiquidGlass(): void {
     isGlassDowngraded = true;
+    if (overloadTimer !== null) clearTimeout(overloadTimer);
+    overloadTimer = null;
+    setOverloaded(false);
     disconnectLoafTelemetry();
 }
 
 export function initLoafTelemetry(): void {
+    observingCooldown = false;
     if (recoveryTimer === null && qualityTier > minQualityTier && !isGlassDowngraded) {
         scheduleQualityRecovery();
     }
@@ -176,6 +279,7 @@ export function initLoafTelemetry(): void {
             const observer = new PerformanceObserver((list) => {
                 if (typeof document !== "undefined" && document.hidden) return;
                 for (const entry of list.getEntries()) {
+                    if (loafObserver !== observer) break;
                     const loaf = entry as PerformanceEntry & { blockingDuration?: number };
                     if (loaf.duration > 50 && ((loaf.blockingDuration ?? 0) > 0 || loaf.duration > 85)) {
                         recordJankFrame(loaf.startTime + loaf.duration);
@@ -192,7 +296,10 @@ export function initLoafTelemetry(): void {
     }
 }
 
-export function disconnectLoafTelemetry(): void {
+export function disconnectLoafTelemetry(keepDuringOverload = false): void {
+    observingCooldown = keepDuringOverload && isRenderOverloaded && loafObserver !== null && pressureListeners.size > 0;
+    if (observingCooldown) return;
+    recoveryEpoch++;
     if (loafObserver) {
         loafObserver.disconnect();
         loafObserver = null;
@@ -219,5 +326,11 @@ export function resetTelemetryForTesting(): void {
     qualityUpgrades = 0;
     qualityDowngrades = 0;
     tierChangeListeners.clear();
+    pressureListeners.clear();
+    if (overloadTimer !== null) clearTimeout(overloadTimer);
+    overloadTimer = null;
+    overloadRecoveryAt = 0;
+    isRenderOverloaded = false;
+    overloadFrames.length = 0;
     disconnectLoafTelemetry();
 }

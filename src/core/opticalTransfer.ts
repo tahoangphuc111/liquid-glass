@@ -35,7 +35,10 @@ export function canAllocateOpticalTransfer(
     bytesPerPixel = HALF_FLOAT_BYTES_PER_PIXEL,
 ): boolean {
     const pixelCount = width * height;
-    return width > 0 && height > 0 && width <= maxTextureSize && height <= maxTextureSize &&
+    return Number.isInteger(width) && Number.isInteger(height) &&
+        Number.isSafeInteger(bytesPerPixel) && bytesPerPixel > 0 &&
+        Number.isSafeInteger(replacingBytes) && replacingBytes >= 0 && replacingBytes <= totalAllocatedBytes &&
+        width > 0 && height > 0 && width <= maxTextureSize && height <= maxTextureSize &&
         pixelCount <= MAX_CACHE_PIXELS &&
         totalAllocatedBytes - replacingBytes + pixelCount * bytesPerPixel <= getMaxTransferCacheBytes();
 }
@@ -299,13 +302,7 @@ function finishProgramCompile(
     return program;
 }
 
-function createBuildEntry(
-    gl: WebGL2RenderingContext,
-    buildProgram: WebGLProgram,
-    programState: SharedGlProgramState,
-): BuildProgramEntry {
-    gl.useProgram(buildProgram);
-    programState.activeProgram = buildProgram;
+function initializeBuildUniforms(gl: WebGL2RenderingContext, buildProgram: WebGLProgram): void {
     gl.uniform1i(gl.getUniformLocation(buildProgram, "uOpticalLut"), 1);
     const buildBleedLoc = gl.getUniformLocation(buildProgram, "uCoalesceBleed");
     if (buildBleedLoc) gl.uniform4f(buildBleedLoc, 0, 0, 0, 0);
@@ -313,8 +310,9 @@ function createBuildEntry(
     if (halfPrimaryLoc) gl.uniform4f(halfPrimaryLoc, HALF_PRIMARY_X, HALF_PRIMARY_Y, HALF_PRIMARY_Z, 0);
     const halfSecondaryLoc = gl.getUniformLocation(buildProgram, "uHalfSecondary");
     if (halfSecondaryLoc) gl.uniform4f(halfSecondaryLoc, HALF_SECONDARY_X, HALF_SECONDARY_Y, HALF_SECONDARY_Z, 0);
-    gl.activeTexture(gl.TEXTURE0);
+}
 
+function createBuildEntry(gl: WebGL2RenderingContext, buildProgram: WebGLProgram): BuildProgramEntry {
     return {
         program: buildProgram,
         uTransferLayoutLoc: gl.getUniformLocation(buildProgram, "uTransferLayout"),
@@ -461,7 +459,6 @@ export class OpticalTransferCache {
     private geometryTexture: WebGLTexture | null = null;
     private lightingTexture: WebGLTexture | null = null;
     private texturesBoundToUnits = false;
-    private fboFormatValidated = false;
     private geomKeyValid = false;
     private lastGeomTargetW = 0;
     private lastGeomTargetH = 0;
@@ -475,6 +472,7 @@ export class OpticalTransferCache {
     private lastGeomSurface = "";
     private lastGeomCornerStyle = "";
     private lastGeomIor = 0;
+    private lastOpticalTexture: WebGLTexture | null = null;
     private lastGeomInteriorMargin = 0;
     width = 0;
     height = 0;
@@ -546,7 +544,7 @@ export class OpticalTransferCache {
         if (!parallelExt) {
             const buildProgram = finishProgramCompile(gl, pendingBuild);
             if (!buildProgram) return null;
-            buildEntry = createBuildEntry(gl, buildProgram, programState);
+            buildEntry = createBuildEntry(gl, buildProgram);
             remainingPending = null;
         }
 
@@ -592,7 +590,7 @@ export class OpticalTransferCache {
             this.dispose();
             return null;
         }
-        this.buildEntry = createBuildEntry(gl, program, this.programState);
+        this.buildEntry = createBuildEntry(gl, program);
         return this.buildEntry;
     }
 
@@ -661,33 +659,12 @@ export class OpticalTransferCache {
         this.width = 0;
         this.height = 0;
         this.geomKeyValid = false;
+        this.lastOpticalTexture = null;
         this.texturesBoundToUnits = false;
-        this.fboFormatValidated = false;
     }
 
-    private ensureStorage(targetWidth: number, targetHeight: number): boolean {
-        if (
-            targetWidth === this.width &&
-            targetHeight === this.height &&
-            this.geometryTexture !== null &&
-            this.lightingTexture !== null
-        ) {
-            return true;
-        }
+    private allocateStorage(targetWidth: number, targetHeight: number): boolean {
         if (!this.framebuffer) return false;
-
-        if (
-            !canAllocateOpticalTransfer(
-                targetWidth,
-                targetHeight,
-                this.maxTextureSize,
-                this.allocatedBytes,
-                this.bytesPerPixel,
-            )
-        ) {
-            this.releaseStorage();
-            return false;
-        }
         const requiredBytes = targetWidth * targetHeight * this.bytesPerPixel;
 
         const { gl } = this;
@@ -739,22 +716,19 @@ export class OpticalTransferCache {
         gl.texImage2D(gl.TEXTURE_2D, 0, rgba8Format, targetWidth, targetHeight, 0, gl.RGBA, unsignedByteType, null);
         this.texturesBoundToUnits = true;
 
-        if (createdTextures || !this.fboFormatValidated) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+        if (createdTextures) {
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.geometryTexture, 0);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.lightingTexture, 0);
             gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
-            const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.activeTexture(gl.TEXTURE0);
-
-            if (status !== gl.FRAMEBUFFER_COMPLETE) {
-                this.dispose();
-                return false;
-            }
-            this.fboFormatValidated = true;
-        } else {
-            gl.activeTexture(gl.TEXTURE0);
+        }
+        // Redefining either attached image can invalidate a previously complete framebuffer.
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.activeTexture(gl.TEXTURE0);
+        if (status !== gl.FRAMEBUFFER_COMPLETE) {
+            this.dispose();
+            return false;
         }
 
         totalAllocatedBytes += requiredBytes - this.allocatedBytes;
@@ -813,7 +787,13 @@ export class OpticalTransferCache {
             }
         }
 
-        if (!this.ensureStorage(targetWidth, storageHeight)) return false;
+        const needsStorage = !this.geometryTexture || targetWidth !== this.width || storageHeight !== this.height;
+        if (needsStorage && !canAllocateOpticalTransfer(
+            targetWidth, storageHeight, this.maxTextureSize, this.allocatedBytes, this.bytesPerPixel,
+        )) {
+            this.releaseStorage();
+            return false;
+        }
 
         const buildEntry = this.pollBuildEntry();
         if (!buildEntry) return false;
@@ -827,6 +807,8 @@ export class OpticalTransferCache {
         );
         const sampleEntry = this.getOrCompileSampleEntry(variantKey);
         if (!sampleEntry) return false;
+        // Pending or failed variants must not reserve the shared texture budget.
+        if (needsStorage && !this.allocateStorage(targetWidth, storageHeight)) return false;
 
         const { gl } = this;
         const surfaceId = resolveSurfaceId(frame.surface);
@@ -834,6 +816,8 @@ export class OpticalTransferCache {
         const squircleFlag = cornerStyle === "squircle" ? 1 : 0;
         const geomChanged =
             !this.geomKeyValid ||
+            opticalTexture !== this.lastOpticalTexture ||
+            opticalLutSize !== buildEntry.lastLutSize ||
             targetWidth !== this.lastGeomTargetW ||
             targetHeight !== this.lastGeomTargetH ||
             frame.width !== this.lastGeomFrameW ||
@@ -859,6 +843,7 @@ export class OpticalTransferCache {
             gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, opticalTexture);
             if (buildEntry.lastLutSize !== opticalLutSize) {
+                if (buildEntry.lastLutSize === -1) initializeBuildUniforms(gl, buildEntry.program);
                 buildEntry.lastLutSize = opticalLutSize;
                 if (buildEntry.uLutScaleLoc) {
                     gl.uniform2f(
@@ -887,6 +872,7 @@ export class OpticalTransferCache {
             gl.activeTexture(gl.TEXTURE0);
             if (storageHeight !== targetHeight) gl.viewport(0, 0, targetWidth, targetHeight);
             this.geomKeyValid = true;
+            this.lastOpticalTexture = opticalTexture;
             this.lastGeomTargetW = targetWidth;
             this.lastGeomTargetH = targetHeight;
             this.lastGeomFrameW = frame.width;
@@ -1140,6 +1126,15 @@ export class OpticalTransferCache {
         }
     }
 
+    private deleteLinkedProgram(program: WebGLProgram): void {
+        // WebGL defers deletion of a current program until it is unbound.
+        if (this.programState.activeProgram === program) {
+            this.gl.useProgram(null);
+            this.programState.activeProgram = null;
+        }
+        this.gl.deleteProgram(program);
+    }
+
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
@@ -1149,7 +1144,7 @@ export class OpticalTransferCache {
         }
         this.releaseStorage();
         if (this.buildEntry) {
-            this.gl.deleteProgram(this.buildEntry.program);
+            this.deleteLinkedProgram(this.buildEntry.program);
             this.buildEntry = null;
         }
         if (this.pendingBuild) {
@@ -1165,7 +1160,7 @@ export class OpticalTransferCache {
         }
         this.pendingSampleCompiles.clear();
         for (const entry of this.sampleEntries.values()) {
-            this.gl.deleteProgram(entry.program);
+            this.deleteLinkedProgram(entry.program);
         }
         this.sampleEntries.clear();
         this.failedVariants.clear();

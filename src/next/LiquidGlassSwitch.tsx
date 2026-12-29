@@ -6,7 +6,7 @@ import {
     useEffect,
     useLayoutEffect,
     useRef,
-    useState,
+    useSyncExternalStore,
     type ComponentPropsWithoutRef,
     type ElementType,
     type ForwardedRef,
@@ -42,17 +42,19 @@ export type NextLiquidGlassSwitchProps<ElementTag extends ElementType = "nav"> =
 const NON_HTTP_ORIGIN = "__non_http__";
 const INVALID_URL_ORIGIN = "__invalid__";
 
-function extractUrlOrigin(rawUrl: string): string | null {
+function getUrlBase(): string {
+    return typeof window !== "undefined" && window.location?.href
+        ? window.location.href
+        : "http://localhost";
+}
+
+function extractUrlOrigin(rawUrl: string, routeOrigin?: string | null): string | null {
     const trimmed = rawUrl.trim();
     if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed) && !trimmed.startsWith("//")) {
         return null;
     }
     try {
-        const base =
-            typeof window !== "undefined" && window.location?.href
-                ? window.location.href
-                : "http://localhost";
-        const parsed = new URL(trimmed, base);
+        const parsed = new URL(trimmed, routeOrigin ?? getUrlBase());
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
             return NON_HTTP_ORIGIN;
         }
@@ -62,7 +64,7 @@ function extractUrlOrigin(rawUrl: string): string | null {
     }
 }
 
-function normalizePathname(rawPath: string): string {
+function normalizePathname(rawPath: string, routeOrigin?: string | null): string {
     const trimmed = rawPath.trim();
     if (trimmed.startsWith("?") || trimmed.startsWith("#")) {
         return "";
@@ -70,13 +72,16 @@ function normalizePathname(rawPath: string): string {
     let cleanPath = trimmed.split(/[?#]/, 1)[0] ?? "/";
     try {
         if (cleanPath.includes("://") || cleanPath.startsWith("//")) {
-            const base =
-                typeof window !== "undefined" && window.location?.href
-                    ? window.location.href
-                    : "http://localhost";
-            cleanPath = new URL(cleanPath, base).pathname;
+            cleanPath = new URL(cleanPath, routeOrigin ?? getUrlBase()).pathname;
+        } else if (
+            /[^\x21-\x7e]/.test(cleanPath) ||
+            /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(cleanPath)
+        ) {
+            // Resolve dot segments and encode spaces and Unicode without decoding escaped slashes.
+            cleanPath = new URL(cleanPath, "http://localhost/").pathname;
         }
     } catch {
+        return "";
     }
     const collapsed = cleanPath.replace(/\/{2,}/g, "/");
     const withLeadingSlash = collapsed.startsWith("/") ? collapsed : `/${collapsed}`;
@@ -87,11 +92,10 @@ function normalizePathname(rawPath: string): string {
 }
 
 const historyListeners = new Set<() => void>();
-let historyPatched = false;
-let originalPushState: History["pushState"] | null = null;
-let originalReplaceState: History["replaceState"] | null = null;
-let patchedPushState: History["pushState"] | null = null;
-let patchedReplaceState: History["replaceState"] | null = null;
+const historyMethods = ["pushState", "replaceState"] as const;
+type HistoryWrite = History[(typeof historyMethods)[number]];
+// Routers can save a wrapper and later reinstall it, even across subscriptions.
+const originalByWrapper = new WeakMap<HistoryWrite, HistoryWrite>();
 let historyNotificationQueued = false;
 
 function notifyHistoryListenersDeferred(): void {
@@ -113,43 +117,42 @@ function notifyHistoryListenersDeferred(): void {
     }
 }
 
-function ensureHistoryPatched(): void {
-    if (historyPatched || typeof window === "undefined" || !window.history) return;
-    historyPatched = true;
-    originalPushState = window.history.pushState;
-    originalReplaceState = window.history.replaceState;
-    const nativePushState = originalPushState;
-    const nativeReplaceState = originalReplaceState;
-    patchedPushState = function (this: History, ...args) {
-        const result = nativePushState.apply(this, args);
+function subscribeToHistory(listener: () => void): () => void {
+    const { history } = window;
+    // A router may have replaced just one method since the previous subscription.
+    for (const method of historyMethods) {
+        const original = history[method];
+        if (originalByWrapper.has(original)) continue;
+        const wrapper: HistoryWrite = function (this: History, ...args) {
+            const result = original.apply(this, args);
+            notifyHistoryListenersDeferred();
+            return result;
+        };
+        history[method] = wrapper;
+        originalByWrapper.set(wrapper, original);
+        // Existing subscribers may have missed navigation during the replacement.
         notifyHistoryListenersDeferred();
-        return result;
+    }
+    historyListeners.add(listener);
+    window.addEventListener("popstate", listener);
+    return () => {
+        window.removeEventListener("popstate", listener);
+        historyListeners.delete(listener);
+        if (historyListeners.size > 0) return;
+        for (const method of historyMethods) {
+            const original = originalByWrapper.get(history[method]);
+            if (original) history[method] = original;
+        }
     };
-    patchedReplaceState = function (this: History, ...args) {
-        const result = nativeReplaceState.apply(this, args);
-        notifyHistoryListenersDeferred();
-        return result;
-    };
-    window.history.pushState = patchedPushState;
-    window.history.replaceState = patchedReplaceState;
 }
 
-function restoreHistoryIfUnused(): void {
-    if (!historyPatched || historyListeners.size > 0 || typeof window === "undefined" || !window.history) {
-        return;
-    }
-    if (originalPushState && window.history.pushState === patchedPushState) {
-        window.history.pushState = originalPushState;
-    }
-    if (originalReplaceState && window.history.replaceState === patchedReplaceState) {
-        window.history.replaceState = originalReplaceState;
-    }
-    originalPushState = null;
-    originalReplaceState = null;
-    patchedPushState = null;
-    patchedReplaceState = null;
-    historyPatched = false;
+function readPathname(): string {
+    return typeof window === "undefined" ? "" : window.location.pathname;
 }
+
+const noPathname = () => null;
+const pendingRouteRef = { current: null };
+const skipHistory = () => () => {};
 
 export function resolveSwitchValueForPathname(
     items: readonly NextLiquidGlassSwitchItem[],
@@ -183,7 +186,7 @@ export function resolveSwitchValueForPathname(
         if (!item.href) {
             continue;
         }
-        const hrefOrigin = extractUrlOrigin(item.href);
+        const hrefOrigin = extractUrlOrigin(item.href, pathnameOrigin);
         if (hrefOrigin !== null) {
             if (hrefOrigin === NON_HTTP_ORIGIN || hrefOrigin === INVALID_URL_ORIGIN) {
                 continue;
@@ -193,7 +196,7 @@ export function resolveSwitchValueForPathname(
                 continue;
             }
         }
-        const normalizedHref = normalizePathname(item.href);
+        const normalizedHref = normalizePathname(item.href, pathnameOrigin);
         if (!normalizedHref) {
             continue;
         }
@@ -308,38 +311,21 @@ const NextLiquidGlassSwitchImpl = forwardRef<
         value === undefined &&
         Boolean(items?.some((item) => Boolean(item.href)));
 
-    const [clientPathname, setClientPathname] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (!needsRouteSync || typeof window === "undefined") {
-            return;
-        }
-        const syncLocation = () => {
-            setClientPathname(window.location.pathname);
-        };
-        syncLocation();
-        ensureHistoryPatched();
-        historyListeners.add(syncLocation);
-        window.addEventListener("popstate", syncLocation);
-        return () => {
-            historyListeners.delete(syncLocation);
-            restoreHistoryIfUnused();
-            window.removeEventListener("popstate", syncLocation);
-        };
-    }, [needsRouteSync]);
-
-    const initialClientPathname =
-        needsRouteSync && clientPathname === null && typeof window !== "undefined"
-            ? window.location.pathname
-            : "";
-    const activePathname = pathname ?? clientPathname ?? initialClientPathname;
+    const clientPathname = useSyncExternalStore<string | null>(
+        needsRouteSync ? subscribeToHistory : skipHistory,
+        needsRouteSync ? readPathname : noPathname,
+        noPathname,
+    );
+    const activePathname = pathname ?? clientPathname;
     const matchedRouteValue =
         value === undefined && items && activePathname
             ? resolveSwitchValueForPathname(items, activePathname)
             : undefined;
     const resolvedValue = value ?? matchedRouteValue;
 
-    const { refresh } = useGlassSwitch(containerRef, {
+    // Wait for the first client snapshot so hydration doesn't animate from the default tab.
+    const targetRef = needsRouteSync && clientPathname === null ? pendingRouteRef : containerRef;
+    const { refresh } = useGlassSwitch(targetRef, {
         value: resolvedValue,
         defaultValue: defaultValue ?? items?.[0]?.value,
         orientation,
@@ -411,25 +397,27 @@ const NextLiquidGlassSwitchImpl = forwardRef<
     }, [className, as]);
 
     const Component = (as ?? "nav") as ElementType;
-    const LinkTag = (linkComponent ?? "a") as ElementType;
     const classes = className ? `lg-switch ${className}` : "lg-switch";
 
     return (
         <Component ref={setMergedRef} className={classes} {...restProps}>
             {items
-                ? items.map((item: NextLiquidGlassSwitchItem) =>
-                      item.href ? (
+                ? items.map((item: NextLiquidGlassSwitchItem) => {
+                      // A router Link requires a destination. Disabled tabs must be inert even before hydration.
+                      const LinkTag = item.disabled ? "a" : linkComponent ?? "a";
+                      const linkPrefetch = item.prefetch ?? prefetch;
+                      return item.href ? (
                           <LinkTag
                               key={item.value}
-                              href={item.href}
+                              href={item.disabled ? undefined : item.href}
                               className="lg-switch-item"
                               data-switch-value={item.value}
                               role="tab"
                               aria-disabled={item.disabled ? "true" : undefined}
                               tabIndex={item.disabled ? -1 : undefined}
                               aria-label={item.ariaLabel}
-                              {...(linkComponent && (item.prefetch ?? prefetch) !== undefined
-                                  ? { prefetch: item.prefetch ?? prefetch }
+                              {...(typeof LinkTag !== "string" && linkPrefetch !== undefined
+                                  ? { prefetch: linkPrefetch }
                                   : {})}
                           >
                               {item.icon}
@@ -450,8 +438,8 @@ const NextLiquidGlassSwitchImpl = forwardRef<
                               {item.icon}
                               <span>{item.label}</span>
                           </button>
-                      ),
-                  )
+                      );
+                  })
                 : children}
         </Component>
     );

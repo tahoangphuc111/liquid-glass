@@ -32,6 +32,8 @@ export function setMaxActiveWebglContextsForTesting(limit: number | null): void 
 export function resetWebglPoolForTesting(): void {
     activeEntries.clear();
     standbyEntries.clear();
+    visibleLinks.clear();
+    newestVisible = null;
     maxActiveContextsOverride = null;
     sequenceCounter = 0;
 }
@@ -67,30 +69,69 @@ function findEvictionCandidate(allowEvictVisible: boolean): WebglPoolEntry | nul
     return offscreenCandidate ?? visibleCandidate;
 }
 
+// Keep active slots in the same recency order. Eviction must not make an
+// older slot more recent than the users already waiting for a context.
+interface VisibleLink {
+    entry: WebglPoolEntry;
+    newer: VisibleLink | null;
+    older: VisibleLink | null;
+}
+
+const visibleLinks = new Map<symbol, VisibleLink>();
+let newestVisible: VisibleLink | null = null;
+
+function unlinkVisible(token: symbol): void {
+    const link = visibleLinks.get(token);
+    if (!link) return;
+    if (link.newer) link.newer.older = link.older;
+    else newestVisible = link.older;
+    if (link.older) link.older.newer = link.newer;
+    visibleLinks.delete(token);
+}
+
+function touchSlot(entry: WebglPoolEntry): void {
+    entry.lastUsedOrder = ++sequenceCounter;
+    unlinkVisible(entry.token);
+    if (!entry.isVisible) return;
+    const link = { entry, newer: null, older: newestVisible };
+    if (newestVisible) newestVisible.newer = link;
+    newestVisible = link;
+    visibleLinks.set(entry.token, link);
+}
+
 function findBestStandbyCandidate(excluded?: Set<symbol>): WebglPoolEntry | null {
-    let bestVisible: WebglPoolEntry | null = null;
-    for (const candidate of standbyEntries.values()) {
-        if (candidate.isVisible && (!excluded || !excluded.has(candidate.token))) {
-            if (!bestVisible || candidate.lastUsedOrder > bestVisible.lastUsedOrder) {
-                bestVisible = candidate;
-            }
-        }
+    // Normally skip at most the active context budget (2 or 8).
+    for (let link = newestVisible; link; link = link.older) {
+        const { token } = link.entry;
+        if (standbyEntries.has(token) && !excluded?.has(token)) return link.entry;
     }
-    return bestVisible;
+    return null;
+}
+
+function restoreStandby(entry: WebglPoolEntry): void {
+    standbyEntries.delete(entry.token);
+    unlinkVisible(entry.token);
+    // Successful restoration re-enters acquireWebglSlot and updates recency.
+    entry.restoreWebgl();
 }
 
 function promoteStandbyIfPossible(): void {
     if (promotingStandby) return;
     promotingStandby = true;
     let failedTokens: Set<symbol> | undefined;
+    let failure: { error: unknown } | undefined;
     try {
         const maxContexts = resolveMaxActiveContexts();
         while (activeEntries.size < maxContexts) {
             const candidate = findBestStandbyCandidate(failedTokens);
             if (!candidate) break;
-            standbyEntries.delete(candidate.token);
-            candidate.restoreWebgl();
-            if (standbyEntries.has(candidate.token) || !activeEntries.has(candidate.token)) {
+            try {
+                restoreStandby(candidate);
+            } catch (error) {
+                // Finish filling free slots before forwarding the first callback error.
+                failure ??= { error };
+            }
+            if (standbyEntries.has(candidate.token)) {
                 failedTokens ??= new Set();
                 failedTokens.add(candidate.token);
             }
@@ -98,11 +139,27 @@ function promoteStandbyIfPossible(): void {
     } finally {
         promotingStandby = false;
     }
+    if (failure) throw failure.error;
+}
+
+function evict(entry: WebglPoolEntry): void {
+    activeEntries.delete(entry.token);
+    standbyEntries.set(entry.token, entry);
+    try {
+        entry.evictToCss();
+    } catch (error) {
+        try {
+            promoteStandbyIfPossible();
+        } catch (restoreError) {
+            console.error("[LiquidGlass] WebGL rollback failed", restoreError);
+        }
+        throw error;
+    }
 }
 
 export function acquireWebglSlot(entry: WebglPoolEntry, allowEvictVisible = !useSmallMemoryBudget()): boolean {
     const maxContexts = resolveMaxActiveContexts();
-    entry.lastUsedOrder = ++sequenceCounter;
+    touchSlot(entry);
     standbyEntries.delete(entry.token);
 
     if (activeEntries.has(entry.token)) {
@@ -125,9 +182,21 @@ export function acquireWebglSlot(entry: WebglPoolEntry, allowEvictVisible = !use
         return false;
     }
 
-    activeEntries.delete(candidate.token);
-    standbyEntries.set(candidate.token, candidate);
-    candidate.evictToCss();
+    try {
+        evict(candidate);
+    } catch (error) {
+        if (!activeEntries.has(entry.token) && !standbyEntries.has(entry.token)) unlinkVisible(entry.token);
+        throw error;
+    }
+    // The evicted controller can re-enter acquisition via onEngineChange.
+    if (activeEntries.has(entry.token)) return true;
+    if (standbyEntries.has(entry.token)) return false;
+    // Only a visible request can evict. A nested release removes its recency
+    // link even though the incoming slot has not yet entered either map.
+    if (!visibleLinks.has(entry.token)) {
+        promoteStandbyIfPossible();
+        return false;
+    }
 
     if (activeEntries.size < maxContexts) {
         activeEntries.set(entry.token, entry);
@@ -140,13 +209,13 @@ export function acquireWebglSlot(entry: WebglPoolEntry, allowEvictVisible = !use
 
 export function updateWebglSlotVisibility(entry: WebglPoolEntry, isVisible: boolean): void {
     entry.isVisible = isVisible;
-    entry.lastUsedOrder = ++sequenceCounter;
+    if (!standbyEntries.has(entry.token) && !activeEntries.has(entry.token)) return;
+    touchSlot(entry);
 
     if (isVisible) {
         if (standbyEntries.has(entry.token)) {
             if (activeEntries.size < resolveMaxActiveContexts() || findEvictionCandidate(false) !== null) {
-                standbyEntries.delete(entry.token);
-                entry.restoreWebgl();
+                restoreStandby(entry);
             }
         }
         return;
@@ -155,9 +224,7 @@ export function updateWebglSlotVisibility(entry: WebglPoolEntry, isVisible: bool
     if (activeEntries.has(entry.token)) {
         const waitingVisible = findBestStandbyCandidate();
         if (waitingVisible) {
-            activeEntries.delete(entry.token);
-            standbyEntries.set(entry.token, entry);
-            entry.evictToCss();
+            evict(entry);
             promoteStandbyIfPossible();
         }
     }
@@ -172,6 +239,7 @@ export function releaseWebglSlot(entry: WebglPoolEntry, removeStandby = true): v
     if (removeStandby) {
         standbyEntries.delete(entry.token);
     }
+    if (wasActive || removeStandby) unlinkVisible(entry.token);
     if (wasActive) {
         promoteStandbyIfPossible();
     }

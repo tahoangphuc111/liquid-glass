@@ -812,6 +812,128 @@ describe("sceneCapture upgrades and visibility gating", () => {
         ]);
     });
 
+    it.each(["pre", "pre-wrap", "pre-line", "break-spaces"])(
+        "draws %s line fragments and blank lines at their original baselines", whiteSpace => {
+            const source = document.body.appendChild(document.createElement("section"));
+            source.style.whiteSpace = whiteSpace;
+            source.textContent = "Line A\nLine B\n\nLine C";
+            setRect(source, 160, 100);
+            const canvas = document.createElement("canvas");
+            const ctx = createMockCanvas2dContext();
+            ctx.measureText = vi.fn((text: string) => ({ width: text.length * 10 }));
+            vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+            const range = document.createRange();
+            // A line break can have its own zero-width box. A space can also
+            // occupy its own range fragment in the middle of a line.
+            Object.defineProperty(range, "getClientRects", { value: () => [
+                new DOMRect(0, 0, 60, 20), new DOMRect(60, 0, 0, 20),
+                new DOMRect(0, 20, 40, 20), new DOMRect(40, 20, 10, 20),
+                new DOMRect(50, 20, 10, 20), new DOMRect(60, 20, 0, 20),
+                new DOMRect(0, 40, 0, 20), new DOMRect(0, 60, 60, 20),
+            ] });
+            expect(captureDomToCanvas(source, canvas, range, 1)).toBe(true);
+            expect(ctx.fillText.mock.calls).toEqual([
+                ["Line A", 0, 10], ["Line B", 0, 30], ["Line C", 0, 70],
+            ]);
+        },
+    );
+
+    it.each(["pre-line", "pre-wrap", "break-spaces"])(
+        "anchors %s at explicit breaks even when canvas measures a different wrap", whiteSpace => {
+            const source = document.body.appendChild(document.createElement("section"));
+            source.style.whiteSpace = whiteSpace;
+            source.textContent = "one two\nend";
+            setRect(source, 120, 80);
+            const canvas = document.createElement("canvas");
+            const ctx = createMockCanvas2dContext();
+            ctx.measureText = vi.fn((text: string) => ({ width: text.length * 10 }));
+            vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+            const range = document.createRange();
+            const rows = [0, 20, 40].map(top => new DOMRect(0, top, 30, 20));
+            let after = 1;
+            Object.defineProperty(range, "getClientRects", { value: () => [
+                ...rows.slice(0, after), new DOMRect(30, (after - 1) * 20, 0, 20), ...rows.slice(after),
+            ] });
+            expect(captureDomToCanvas(source, canvas, range, 1)).toBe(true);
+            expect(ctx.fillText.mock.calls[0]).toEqual(["one two", 0, 10]);
+            expect(ctx.fillText.mock.calls[1]).toEqual(["end", 0, 30]);
+
+            // Identical text and widths can have a different hard break after reflow.
+            ctx.fillText.mockClear();
+            after = 2;
+            expect(captureDomToCanvas(source, canvas, range, 1)).toBe(true);
+            expect(ctx.fillText.mock.calls).toEqual([["one", 0, 10], ["two", 0, 30], ["end", 0, 50]]);
+        },
+    );
+
+    it.each([
+        ["", true], ["column-count: 2", false], ["writing-mode: vertical-rl", false],
+        ["transform: rotate(20deg)", false], ["background-clip: text", false],
+    ])("bounds native text geometry only for ordinary horizontal blocks (%s)", (css, bounded) => {
+        const source = document.body.appendChild(document.createElement("section"));
+        source.style.cssText = "white-space:pre;display:block;" + css;
+        const line = "0123456789\n";
+        const count = 8192;
+        source.textContent = line.repeat(count).trimEnd();
+        setRect(source, 160, 60);
+        vi.spyOn(source, "getClientRects").mockReturnValue([new DOMRect(0, 0, 160, 60)] as unknown as DOMRectList);
+        const canvas = document.createElement("canvas");
+        const context = createMockCanvas2dContext();
+        vi.spyOn(canvas, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+        const range = document.createRange();
+        let boxes = 0;
+        Object.defineProperty(range, "getClientRects", {
+            value() {
+                const length = Math.ceil(range.endOffset / line.length);
+                boxes += length;
+                return Array.from({ length }, (_, index) => new DOMRect(0, index * 20 - 1480, 100, 20));
+            },
+        });
+        expect(captureDomToCanvas(source, canvas, range, 1)).toBe(true);
+        expect(context.fillText.mock.calls.some(([, , y]) => y === 10)).toBe(true);
+        if (bounded) expect(boxes).toBeLessThan(count / 4);
+        else expect(boxes).toBe(count);
+    });
+
+    it("rechecks the row boundary before reusing a seek offset after reflow", () => {
+        const source = document.body.appendChild(document.createElement("section"));
+        source.style.cssText = "display:block;white-space:normal;text-transform:none;direction:ltr";
+        source.textContent = "abcdefghij".repeat(3200);
+        setRect(source, 200, 60);
+        vi.spyOn(source, "getClientRects").mockReturnValue([new DOMRect(0, 0, 200, 60)] as unknown as DOMRectList);
+        const canvas = document.createElement("canvas");
+        const ctx = createMockCanvas2dContext();
+        ctx.measureText = vi.fn((s: string) => ({ width: s.length * 10 }));
+        vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+        const range = document.createRange();
+        let probes = 0;
+        let columns = 20;
+        let scroll = 8000;
+        Object.defineProperty(range, "getClientRects", {
+            value() {
+                probes++;
+                const first = Math.floor(range.startOffset / columns);
+                const end = Math.ceil(range.endOffset / columns);
+                return Array.from({ length: end - first }, (_, i) =>
+                    new DOMRect(0, (first + i) * 20 - scroll, columns * 10, 20));
+            },
+        });
+        function draw() {
+            probes = 0;
+            expect(captureDomToCanvas(source, canvas, range, 1)).toBe(true);
+            expect(range.startOffset).toBe((scroll / 20 - 4) * columns);
+            return probes;
+        }
+        expect(draw()).toBeGreaterThan(10);
+        expect(draw()).toBe(3);
+        columns = 15;
+        expect(draw()).toBeGreaterThan(10);
+        expect(draw()).toBe(3);
+        scroll = 5000;
+        expect(draw()).toBeGreaterThan(10);
+        expect(draw()).toBe(3);
+    });
+
     it("skips canvas draws for clipped lines in long text", () => {
         const source = document.body.appendChild(document.createElement("section"));
         const paragraph = source.appendChild(document.createElement("pre"));
@@ -860,6 +982,62 @@ describe("sceneCapture upgrades and visibility gating", () => {
             low.destroy();
             rounded?.destroy();
             invalid?.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("enforces area limits after rounding both fitted dimensions", () => {
+        vi.stubGlobal("navigator", { hardwareConcurrency: 8, deviceMemory: 8 });
+        vi.stubGlobal("devicePixelRatio", 1);
+        try {
+            for (const [w, h, ratio, sharpness, cap] of [
+                [1930, 1847, undefined, 0, 8_388_608],
+                [1851, 1770, 4, 0, 16_000_000],
+                [2018, 1693, 4, 0.5, 12_194_304],
+                [2080, 1620, 4, 0.1, 9_149_747],
+            ] as const) {
+                const { texWidth, texHeight } = resolveCaptureDimensions(w, h, ratio, 12, sharpness);
+                expect(texWidth * texHeight).toBeLessThanOrEqual(cap);
+                expect(texWidth * texHeight).toBeGreaterThan(cap - 4096);
+                expect(resolveCaptureDimensions(h, w, ratio, 12, sharpness)).toEqual({
+                    texWidth: texHeight, texHeight: texWidth,
+                });
+            }
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it.each([2, 2.5])("preserves the larger explicit budget at ratio %s across joins and releases", ratio => {
+        vi.useFakeTimers();
+        vi.stubGlobal("navigator", { hardwareConcurrency: 8, deviceMemory: 8 });
+        vi.stubGlobal("devicePixelRatio", 1);
+        try {
+            vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() =>
+                createMockCanvas2dContext() as unknown as RenderingContext);
+            const source = document.body.appendChild(document.createElement("div"));
+            setRect(source, 1800, 600);
+            const auto = acquireSharedSceneCapture(source, () => ({ radius: 1 }));
+            vi.advanceTimersByTime(32);
+            const initial = auto.canvas!.width;
+            expect(initial).toBe(3072);
+            const fixed = acquireSharedSceneCapture(source, () => ({ pixelRatio: ratio }));
+            try {
+                const expected = resolveCaptureDimensions(1800, 600, ratio).texWidth;
+                vi.advanceTimersByTime(32);
+                expect(auto.canvas!.width).toBe(expected);
+                fixed.scheduleCapture();
+                vi.advanceTimersByTime(32);
+                expect(auto.canvas!.width).toBe(expected);
+                fixed.destroy();
+                vi.advanceTimersByTime(32);
+                expect(auto.canvas!.width).toBe(initial);
+            } finally {
+                fixed.destroy();
+                auto.destroy();
+            }
+        } finally {
+            vi.unstubAllGlobals();
             vi.useRealTimers();
         }
     });
@@ -1280,6 +1458,62 @@ describe("sceneCapture upgrades and visibility gating", () => {
         }
     });
 
+    it("allows visible descendants to override hidden wrappers while preserving their clips and opacity", () => {
+        const scene = document.body.appendChild(document.createElement("section"));
+        scene.innerHTML = `
+            <div style="visibility:hidden;overflow:hidden;opacity:0.5;background:red">hidden
+                <div style="background:yellow">
+                    <b style="visibility:visible;opacity:0.5;background:blue"></b>
+                    <canvas width="10" height="10"></canvas>
+                </div>
+            </div>
+            <div style="opacity:0"><b style="visibility:visible;background:red"></b></div>
+            <div style="display:none"><b style="visibility:visible;background:red"></b></div>
+            <i style="background:lime"></i>`;
+        const context = createMockCanvas2dContext();
+        const out = document.createElement("canvas");
+        context.canvas = out;
+        // Exercise the no-scratch fallback. Group compositing has separate pixel tests.
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+        vi.spyOn(out, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+        setRect(scene, 120, 32);
+        for (const el of scene.querySelectorAll("*")) setRect(el, 40, 32);
+        const fills: Array<[string, number]> = [];
+        context.fillRect.mockImplementation(() => { fills.push([context.fillStyle, context.globalAlpha]); });
+        const range = document.createRange();
+        const text = vi.spyOn(range, "setStart");
+        expect(captureDomToCanvas(scene, out, range, 1, 0)).toBe(true);
+        expect(fills.slice(1)).toEqual([["rgb(0, 0, 255)", 0.25], ["rgb(0, 255, 0)", 1]]);
+        expect(context.clip).toHaveBeenCalledOnce();
+        expect(context.drawImage).not.toHaveBeenCalled();
+        expect(text).not.toHaveBeenCalled();
+    });
+
+    it("omits hidden backdrop layers and paints only visible boxes for content-visibility hidden", () => {
+        const outer = document.body.appendChild(document.createElement("div"));
+        outer.style.cssText = "background:white";
+        outer.innerHTML = `<section style="visibility:hidden;background:red">
+            <div style="visibility:hidden;background:yellow">
+                <b style="visibility:visible;content-visibility:hidden;background:blue">skip<i style="background:lime"></i></b>
+            </div>
+        </section>`;
+        const scene = outer.querySelector("section")!;
+        for (const el of outer.querySelectorAll("*")) setRect(el, 120, 32);
+        const context = createMockCanvas2dContext();
+        const out = document.createElement("canvas");
+        context.canvas = out;
+        vi.spyOn(out, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+        const fills: string[] = [];
+        context.fillRect.mockImplementation(() => { fills.push(context.fillStyle); });
+        const capture = (source: HTMLElement) => {
+            fills.length = 0;
+            expect(captureDomToCanvas(source, out, document.createRange(), 1, 0)).toBe(true);
+            expect(fills).toEqual(["rgb(255, 255, 255)", "rgb(0, 0, 255)"]);
+        };
+        capture(scene);
+        capture(scene.querySelector("div")!);
+    });
+
     it("multiplies ancestor opacity down nested subtrees and clips rounded canvas elements", () => {
         const scene = document.createElement("div");
         const group = document.createElement("div");
@@ -1617,7 +1851,7 @@ describe("sceneCapture upgrades and visibility gating", () => {
         const webkitText = document.createElement("span");
         webkitText.style.backgroundColor = "rgb(11, 22, 33)";
         webkitText.style.backgroundImage = "linear-gradient(90deg, #ff0000, #0000ff)";
-        webkitText.textContent = "WebKit   \n   Gradient   Text";
+        webkitText.textContent = "WebKit   \n   Gradient\u00a0  Text";
 
         const origGetComputedStyle = window.getComputedStyle.bind(window);
         vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
@@ -1721,7 +1955,7 @@ describe("sceneCapture upgrades and visibility gating", () => {
 
         expect(solidFills).not.toContain("rgb(11, 22, 33)");
 
-        expect(drawnTexts).toContain("WebKit Gradient Text");
+        expect(drawnTexts).toContain("WebKit Gradient\u00a0 Text");
         expect(drawnTexts).toContain("keep   spaces");
     });
 
@@ -1860,6 +2094,441 @@ describe("sceneCapture upgrades and visibility gating", () => {
             lowRounded.destroy();
             autoRounded.destroy();
             vi.useRealTimers();
+        }
+    });
+
+    describe("shared capture transitions", () => {
+        function setup() {
+            vi.useFakeTimers();
+            vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+                createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+            );
+            const source = document.body.appendChild(document.createElement("section"));
+            setRect(source, 200, 100);
+            return source;
+        }
+
+        afterEach(() => { vi.useRealTimers(); });
+
+        it("bounds a quality callback that removes and reinserts itself", () => {
+            const source = setup();
+            let calls = 0;
+            const lease = acquireSharedSceneCapture(source, () => {
+                // Bound the broken live iterator so a regression cannot hang the suite.
+                if (++calls < 32) {
+                    lease.setActive?.(false);
+                    lease.setActive?.(true);
+                }
+                return 1;
+            });
+            try {
+                vi.advanceTimersByTime(160);
+                expect(calls).toBe(1);
+                expect(lease.canvas?.width).toBe(200);
+            } finally {
+                lease.destroy();
+            }
+        });
+
+        it.each(["pause", "release"])("ignores earlier quality after a reentrant %s", (action) => {
+            const source = setup();
+            const high = acquireSharedSceneCapture(source, () => 3);
+            const low = acquireSharedSceneCapture(source, () => {
+                if (action === "pause") high.setActive?.(false);
+                else high.destroy();
+                return 1;
+            });
+            const widths: number[] = [];
+            low.subscribe(canvas => widths.push(canvas.width));
+            try {
+                vi.advanceTimersByTime(160);
+                expect(widths).toEqual([200]);
+            } finally {
+                high.destroy();
+                low.destroy();
+            }
+        });
+
+        it("keeps a dirty frame when the last lease pauses inside quality negotiation", () => {
+            const source = setup();
+            let pause = false;
+            const lease = acquireSharedSceneCapture(source, () => {
+                if (pause) lease.setActive?.(false);
+                return 1;
+            });
+            const widths: number[] = [];
+            lease.subscribe(canvas => widths.push(canvas.width));
+            try {
+                vi.advanceTimersByTime(32);
+                setRect(source, 180, 100);
+                pause = true;
+                lease.scheduleCapture();
+                vi.advanceTimersByTime(32);
+                expect(widths).toEqual([200]);
+                pause = false;
+                lease.setActive?.(true);
+                vi.advanceTimersByTime(160);
+                expect(widths).toEqual([200, 180]);
+            } finally {
+                lease.destroy();
+            }
+        });
+
+        it("defers a new consumer to the next frame without publishing a partial result", () => {
+            const source = setup();
+            const quality = vi.fn(() => 3);
+            let joined: ReturnType<typeof acquireSharedSceneCapture> | undefined;
+            const lease = acquireSharedSceneCapture(source, () => {
+                joined ??= acquireSharedSceneCapture(source, quality);
+                return 1;
+            });
+            const widths: number[] = [];
+            lease.subscribe(canvas => widths.push(canvas.width));
+            try {
+                vi.advanceTimersByTime(16);
+                expect(quality).not.toHaveBeenCalled();
+                vi.advanceTimersByTime(160);
+                expect(quality).toHaveBeenCalledOnce();
+                expect(widths).toEqual([600]);
+            } finally {
+                joined?.destroy();
+                lease.destroy();
+            }
+        });
+
+        it("retains a throttled content change alongside an idle quality check", () => {
+            const source = setup();
+            const lease = acquireSharedSceneCapture(source, () => 1);
+            const painted = vi.fn();
+            lease.subscribe(painted);
+            try {
+                vi.advanceTimersByTime(32);
+                source.dispatchEvent(new Event("scroll"));
+                const peer = acquireSharedSceneCapture(source, () => 1);
+                peer.destroy();
+                lease.setActive?.(false);
+                vi.advanceTimersByTime(160);
+                expect(painted).toHaveBeenCalledOnce();
+                lease.setActive?.(true);
+                vi.advanceTimersByTime(160);
+                expect(painted).toHaveBeenCalledTimes(2);
+            } finally {
+                lease.destroy();
+            }
+        });
+
+        it("shrinks after the large lease is released while idle", () => {
+            const source = setup();
+            const low = acquireSharedSceneCapture(source, () => 1);
+            const high = acquireSharedSceneCapture(source, () => 3);
+            const widths: number[] = [];
+            low.subscribe(canvas => widths.push(canvas.width));
+            try {
+                vi.advanceTimersByTime(32);
+                low.setActive?.(false);
+                high.destroy();
+                vi.advanceTimersByTime(160);
+                expect(low.canvas?.width).toBe(600);
+                low.setActive?.(true);
+                vi.advanceTimersByTime(160);
+                expect(widths).toEqual([600, 200]);
+            } finally {
+                low.destroy();
+                high.destroy();
+            }
+        });
+
+        it("skips identical fitted frames while still repainting a dirty source", () => {
+            const source = setup();
+            const layout = vi.spyOn(source, "getBoundingClientRect");
+            const auto = acquireSharedSceneCapture(source, () => ({ radius: 12 }));
+            const painted = vi.fn();
+            auto.subscribe(painted);
+            try {
+                vi.advanceTimersByTime(32);
+                for (let i = 0; i < 8; i++) {
+                    const low = acquireSharedSceneCapture(source, () => 0.5);
+                    vi.advanceTimersByTime(32);
+                    low.destroy();
+                    vi.advanceTimersByTime(32);
+                }
+                expect(painted).toHaveBeenCalledOnce();
+                expect(layout).toHaveBeenCalledOnce();
+                setRect(source, 300, 200);
+                auto.scheduleCapture();
+                vi.advanceTimersByTime(32);
+                expect(painted).toHaveBeenCalledTimes(2);
+                expect(auto.canvas?.width).toBe(resolveCaptureDimensions(300, 200, undefined, 12).texWidth);
+            } finally {
+                auto.destroy();
+            }
+        });
+
+        it("retries a failed paint when a new equal-quality lease joins", () => {
+            const source = setup();
+            vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValueOnce(null);
+            const first = acquireSharedSceneCapture(source, () => 1);
+            vi.advanceTimersByTime(32);
+            expect(first.canvas).toBeNull();
+            const second = acquireSharedSceneCapture(source, () => 1);
+            try {
+                vi.advanceTimersByTime(32);
+                expect(second.canvas?.width).toBe(200);
+            } finally {
+                first.destroy();
+                second.destroy();
+            }
+        });
+
+        it("keeps a cancelled equal-quality check conditional across idle", () => {
+            const source = setup();
+            const lease = acquireSharedSceneCapture(source, () => 1);
+            const painted = vi.fn();
+            lease.subscribe(painted);
+            try {
+                vi.advanceTimersByTime(32);
+                for (let i = 0; i < 10; i++) {
+                    lease.setActive?.(false);
+                    lease.setActive?.(true);
+                    lease.setActive?.(false);
+                    lease.setActive?.(true);
+                    vi.advanceTimersByTime(32);
+                }
+                expect(painted).toHaveBeenCalledOnce();
+            } finally {
+                lease.destroy();
+            }
+        });
+    });
+
+    it("negotiates shared quality once per frame across a visibility and teardown burst", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+        );
+        const source = document.body.appendChild(document.createElement("section"));
+        setRect(source, 200, 100);
+        const quality = vi.fn(() => ({ radius: 12, pixelRatio: 1 }));
+        const leases = Array.from({ length: 128 }, () => acquireSharedSceneCapture(source, quality));
+        const listener = vi.fn();
+        leases[0]!.subscribe(listener);
+        try {
+            vi.advanceTimersByTime(32);
+            quality.mockClear();
+            for (const lease of leases) lease.setActive?.(false);
+            for (const lease of leases) lease.setActive?.(true);
+            for (const lease of leases.slice(64)) lease.destroy();
+            vi.advanceTimersByTime(32);
+            expect(quality.mock.calls.length).toBeLessThanOrEqual(128);
+            expect(listener).toHaveBeenCalledOnce();
+            leases[1]!.destroy();
+            leases[0]!.scheduleCapture();
+            vi.advanceTimersByTime(32);
+            expect(listener).toHaveBeenCalledTimes(2);
+            leases[0]!.scheduleCapture();
+            leases[2]!.destroy();
+            vi.advanceTimersByTime(32);
+            expect(listener).toHaveBeenCalledTimes(3);
+        } finally {
+            for (const lease of leases) lease.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it("preserves automatic sharp capture when a low-scale client joins, in either order", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+        );
+        try {
+            for (const reverse of [false, true]) {
+                const source = document.body.appendChild(document.createElement("section"));
+                setRect(source, 160, 80);
+                const sharp = () => ({ radius: 0, sharpness: 1 });
+                const low = () => ({ radius: 0, pixelRatio: 0.5 });
+                const a = acquireSharedSceneCapture(source, reverse ? sharp : low);
+                vi.advanceTimersByTime(32);
+                const b = acquireSharedSceneCapture(source, reverse ? low : sharp);
+                a.scheduleCapture();
+                vi.advanceTimersByTime(32);
+                expect(a.canvas?.width).toBe(resolveCaptureDimensions(160, 80, undefined, 0, 1).texWidth);
+                (reverse ? a : b).destroy();
+                vi.advanceTimersByTime(32);
+                expect((reverse ? b : a).canvas?.width).toBe(80);
+                a.destroy();
+                b.destroy();
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("isolates failing shared listeners and quality callbacks and lets other leases recover", () => {
+        vi.useFakeTimers();
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+        );
+        const source = document.body.appendChild(document.createElement("section"));
+        setRect(source, 100, 50);
+        const a = acquireSharedSceneCapture(source, () => { throw new Error("quality"); });
+        const b = acquireSharedSceneCapture(source, () => 1);
+        const healthy = vi.fn();
+        try {
+            a.subscribe(() => { throw new Error("listener"); });
+            b.subscribe(healthy);
+            vi.advanceTimersByTime(32);
+            expect(healthy).toHaveBeenCalledOnce();
+            expect(log).toHaveBeenCalledTimes(2);
+            a.destroy();
+            b.scheduleCapture();
+            vi.advanceTimersByTime(32);
+            expect(healthy).toHaveBeenCalledTimes(2);
+            expect(b.canvas?.width).toBe(100);
+        } finally {
+            a.destroy();
+            b.destroy();
+            vi.useRealTimers();
+        }
+    });
+    it("delivers a subscription added during a capture once and skips cancelled listeners", () => {
+        vi.useFakeTimers();
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+        );
+        const source = document.body.appendChild(document.createElement("main"));
+        setRect(source, 200, 100);
+        const capture = createSceneCaptureController(source);
+        const added = vi.fn();
+        const removed = vi.fn();
+        const first = vi.fn().mockImplementationOnce(() => {
+            cancel();
+            capture.subscribe(added);
+        });
+        capture.subscribe(first);
+        const cancel = capture.subscribe(removed);
+        try {
+            vi.advanceTimersByTime(32);
+            expect(added).toHaveBeenCalledOnce();
+            capture.scheduleCapture();
+            vi.advanceTimersByTime(32);
+            expect(added).toHaveBeenCalledTimes(2);
+            expect(removed).not.toHaveBeenCalled();
+        } finally {
+            capture.destroy();
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["theme batch", "new observer", "nested svg", "detached subtree", "foreignObject"])(
+        "invalidates cached SVG pixels after a change in a %s", async (mode) => {
+            vi.useFakeTimers();
+            vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+                createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+            );
+            const createURL = vi.fn(() => "blob:sample");
+            Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createURL });
+            Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+            globalThis.Image = class {
+                naturalWidth = 32;
+                naturalHeight = 32;
+                onload?: () => void;
+                set src(_value: string) { this.onload?.(); }
+            } as unknown as typeof Image;
+            const source = document.body.appendChild(document.createElement("section"));
+            source.innerHTML = mode === "foreignObject"
+                ? "<div><svg><foreignObject><span>Label</span></foreignObject></svg></div>"
+                : mode === "nested svg"
+                ? "<div><svg><svg><rect/></svg></svg></div>" : "<div><svg><rect/></svg></div>";
+            const wrapper = source.firstElementChild!;
+            const shape = source.querySelector("rect, span")!;
+            setRect(source, 200, 100);
+            setRect(wrapper, 100, 80);
+            setRect(source.querySelector("svg")!, 32, 32);
+            let capture = createSceneCaptureController(source);
+            try {
+                await vi.advanceTimersByTimeAsync(150);
+                expect(createURL).toHaveBeenCalledOnce();
+                if (mode === "theme batch") source.setAttribute("data-theme", "dark");
+                if (mode === "new observer") capture.destroy();
+                if (mode === "detached subtree") {
+                    wrapper.remove();
+                    await vi.advanceTimersByTimeAsync(150);
+                }
+                shape.setAttribute("fill", "blue");
+                if (mode === "detached subtree") source.append(wrapper);
+                if (mode === "new observer") capture = createSceneCaptureController(source);
+                await vi.advanceTimersByTimeAsync(200);
+                expect(createURL).toHaveBeenCalledTimes(2);
+            } finally {
+                capture.destroy();
+                vi.useRealTimers();
+            }
+        },
+    );
+
+});
+
+describe("capture setup and document signals", () => {
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        document.body.replaceChildren();
+    });
+
+    it("unwinds the source and document if document event setup fails", () => {
+        const source = document.body.appendChild(document.createElement("section"));
+        const attached = new Set<Element>();
+        vi.stubGlobal("ResizeObserver", class {
+            observe(el: Element) { attached.add(el); }
+            unobserve(el: Element) { attached.delete(el); }
+            disconnect() { attached.clear(); }
+        });
+        const stop = vi.spyOn(MutationObserver.prototype, "disconnect");
+        const removeSource = vi.spyOn(source, "removeEventListener");
+        const removeView = vi.spyOn(window, "removeEventListener");
+        const add = document.addEventListener;
+        const spy = vi.spyOn(document, "addEventListener").mockImplementation((name, listener, options) => {
+            if (name === "visibilitychange") throw new Error("failed setup");
+            add.call(document, name, listener, options);
+        });
+        expect(() => acquireSharedSceneCapture(source)).toThrow("failed setup");
+        expect(attached.size).toBe(0);
+        expect(stop).toHaveBeenCalledTimes(2);
+        expect(removeSource).toHaveBeenCalledWith("scroll", expect.any(Function), true);
+        expect(removeView).toHaveBeenCalledWith("resize", expect.any(Function));
+        spy.mockRestore();
+        acquireSharedSceneCapture(source).destroy();
+        expect(attached.size).toBe(0);
+    });
+
+    it("does not lose a second font completion just after an intervening capture", async () => {
+        vi.useFakeTimers();
+        const fonts = Object.assign(new EventTarget(), new Set());
+        const descriptor = Object.getOwnPropertyDescriptor(document, "fonts");
+        Object.defineProperty(document, "fonts", { value: fonts, configurable: true });
+        const source = document.body.appendChild(document.createElement("div"));
+        setRect(source, 100, 80);
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+            createMockCanvas2dContext() as unknown as CanvasRenderingContext2D,
+        );
+        const capture = createSceneCaptureController(source);
+        const listener = vi.fn();
+        capture.subscribe(listener);
+        try {
+            await vi.advanceTimersByTimeAsync(160);
+            fonts.dispatchEvent(new Event("loadingdone"));
+            await vi.advanceTimersByTimeAsync(20);
+            expect(listener).toHaveBeenCalledTimes(2);
+            fonts.dispatchEvent(new Event("loadingdone"));
+            fonts.dispatchEvent(new Event("loadingdone"));
+            await vi.advanceTimersByTimeAsync(180);
+            expect(listener).toHaveBeenCalledTimes(3);
+        } finally {
+            capture.destroy();
+            if (descriptor) Object.defineProperty(document, "fonts", descriptor);
+            else Reflect.deleteProperty(document, "fonts");
         }
     });
 });

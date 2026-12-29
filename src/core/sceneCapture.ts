@@ -1,11 +1,13 @@
 import { parseCssCornerRadiusPx, resolveSharpnessPixelRatio } from "./config.js";
-import { automaticRoundedPixelRatio, resizeCanvas, SMALL_SCENE_DIMENSION, useSmallMemoryBudget } from "./renderBudget.js";
+import { automaticRoundedPixelRatio, readDevicePixelRatio, resizeCanvas, SMALL_SCENE_DIMENSION, useSmallMemoryBudget } from "./renderBudget.js";
 import { parseCssColorToRgbaReadonly } from "./cssColor.js";
-import { observeSharedElementResize } from "./observer.js";
+import { observeSharedElementResize } from "./resize.js";
+import { curvedRepeatPattern } from "./sceneGradient.js";
 import { getSceneThemeEpoch, subscribeSceneCaptureSignals } from "./sceneCaptureSignals.js";
 import {
     prepareSceneTextLayouts,
     resolveWrappedTextLines,
+    reconcileClippedTextLines,
     type SceneTextLayouts,
 } from "./sceneTextLayout.js";
 import type { SceneCaptureController } from "./types.js";
@@ -44,11 +46,6 @@ class TwoGenCache<K, V> {
             return previousHit;
         }
         return undefined;
-    }
-
-    peek(key: K): V | undefined {
-        const hit = this.current.get(key);
-        return hit !== undefined ? hit : this.previous.get(key);
     }
 
     set(key: K, value: V): void {
@@ -120,10 +117,17 @@ function parseCssBlurPx(filterStr: string): number {
 function splitTopLevelArgs(inner: string): string[] {
     const parts: string[] = [];
     let depth = 0;
+    let quote = "";
     let start = 0;
     for (let index = 0; index < inner.length; index++) {
         const ch = inner[index];
-        if (ch === "(") depth++;
+        if (ch === "\\") {
+            index++;
+        } else if (quote) {
+            if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === "(") depth++;
         else if (ch === ")" && depth > 0) depth--;
         else if (ch === "," && depth === 0) {
             parts.push(inner.slice(start, index).trim());
@@ -155,10 +159,9 @@ function extractFunctionInner(source: string, fnName: string): { isRepeating: bo
         index++;
     }
     if (depth !== 0) return null;
-    return {
-        isRepeating,
-        inner: source.slice(start + openOffset, index - 1),
-    };
+    const inner = source.slice(start + openOffset, index - 1);
+    if (inner.trimEnd().endsWith(",")) return null;
+    return { isRepeating, inner };
 }
 
 interface ParsedGradientDirection {
@@ -279,6 +282,9 @@ function extractGradientStopColorAndRest(part: string): { colorToken: string; re
     };
 }
 
+const STOP_POSITION_PATTERN = new RegExp("^" + STOP_POSITION_TOKENS_PATTERN.source + "$", "i");
+const UNITLESS_ZERO_PATTERN = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?$/i;
+
 function getCachedStopTokens(cacheKey: string, args: readonly string[], angleStops: boolean): readonly ParsedStopToken[] {
     const cached = parsedGradientStopsCache.get(cacheKey);
     if (cached !== undefined) return cached;
@@ -286,48 +292,38 @@ function getCachedStopTokens(cacheKey: string, args: readonly string[], angleSto
     for (let idx = 0; idx < args.length; idx++) {
         const part = args[idx]!;
         const parsedStop = extractGradientStopColorAndRest(part);
-        if (!parsedStop) continue;
+        if (!parsedStop) {
+            // A standalone transition hint is not a color stop.
+            if (idx > 0 && idx < args.length - 1 && STOP_POSITION_PATTERN.test(part)) continue;
+            return [];
+        }
         const color = toCanvasCssColor(parsedStop.colorToken);
         const rest = parsedStop.rest;
         if (!rest) {
             tokens.push({ color, kind: "none", value: 0 });
             continue;
         }
-        const positionTokens = rest.match(STOP_POSITION_TOKENS_PATTERN) ?? [];
-        if (positionTokens.length === 0) {
-            tokens.push({ color, kind: "none", value: 0 });
-            continue;
-        }
-        const maxPositions = Math.min(2, positionTokens.length);
-        let emitted = false;
-        for (let posIdx = 0; posIdx < maxPositions; posIdx++) {
-            const trimmed = positionTokens[posIdx]!.trim().toLowerCase();
-            if (angleStops) {
-                const angleRad = parseCssAngleRadians(trimmed);
-                if (angleRad !== null) {
-                    tokens.push({ color, kind: "frac", value: angleRad / (Math.PI * 2) });
-                    emitted = true;
-                    continue;
-                }
+        const positions = rest.split(/\s+/, 3);
+        if (positions.length > 2) return [];
+        for (const position of positions) {
+            if (UNITLESS_ZERO_PATTERN.test(position)) {
+                tokens.push({ color, kind: "frac", value: 0 });
+                continue;
             }
-            if (!angleStops && trimmed.endsWith("px")) {
-                const px = Number.parseFloat(trimmed);
-                if (Number.isFinite(px)) {
-                    tokens.push({ color, kind: "px", value: px });
-                    emitted = true;
-                    continue;
-                }
+            if (!STOP_POSITION_PATTERN.test(position) || /\.(?:%|[a-z])/i.test(position)) return [];
+            const value = Number.parseFloat(position);
+            if (!Number.isFinite(value)) return [];
+            if (position.endsWith("%")) {
+                tokens.push({ color, kind: "frac", value: value / 100 });
+            } else if (angleStops) {
+                const angle = parseCssAngleRadians(position);
+                if (angle === null || !Number.isFinite(angle)) return [];
+                tokens.push({ color, kind: "frac", value: angle / (Math.PI * 2) });
+            } else if (position.toLowerCase().endsWith("px")) {
+                tokens.push({ color, kind: "px", value });
+            } else {
+                return [];
             }
-            if (trimmed.endsWith("%")) {
-                const pct = Number.parseFloat(trimmed);
-                if (Number.isFinite(pct)) {
-                    tokens.push({ color, kind: "frac", value: pct / 100 });
-                    emitted = true;
-                }
-            }
-        }
-        if (!emitted) {
-            tokens.push({ color, kind: "none", value: 0 });
         }
     }
     parsedGradientStopsCache.set(cacheKey, tokens);
@@ -338,18 +334,13 @@ function resolveGradientStopSeries(
     count: number,
     readExplicit: (index: number) => number | null,
     fallbackEnd: number,
-    clampUnit: boolean,
 ): number[] {
     const resolved = new Array<number>(count);
     if (count === 0) return resolved;
 
     const firstExplicit = readExplicit(0);
-    let maxExplicit =
-        firstExplicit !== null && Number.isFinite(firstExplicit)
-            ? clampUnit
-                ? Math.min(1, Math.max(0, firstExplicit))
-                : firstExplicit
-            : 0;
+    // CSS fixes up explicit positions and distributes gaps on the unbounded line.
+    let maxExplicit = firstExplicit !== null && Number.isFinite(firstExplicit) ? firstExplicit : 0;
     resolved[0] = maxExplicit;
     let anchorIndex = 0;
 
@@ -357,8 +348,7 @@ function resolveGradientStopSeries(
         const raw = readExplicit(index);
         let value: number | null = null;
         if (raw !== null && Number.isFinite(raw)) {
-            const clamped = clampUnit ? Math.min(1, Math.max(0, raw)) : raw;
-            maxExplicit = Math.max(maxExplicit, clamped);
+            maxExplicit = Math.max(maxExplicit, raw);
             value = maxExplicit;
         } else if (index === count - 1) {
             value = Math.max(maxExplicit, fallbackEnd);
@@ -383,88 +373,116 @@ function interpolateCssColorAt(colorA: string, colorB: string, t: number): strin
     const rgbaA = parseCssColorToRgbaReadonly(colorA);
     const rgbaB = parseCssColorToRgbaReadonly(colorB);
     if (!rgbaA || !rgbaB) return t < 0.5 ? colorA : colorB;
-    const clampedT = Math.min(1, Math.max(0, t));
-    const r = Math.round((rgbaA[0] + (rgbaB[0] - rgbaA[0]) * clampedT) * 255);
-    const g = Math.round((rgbaA[1] + (rgbaB[1] - rgbaA[1]) * clampedT) * 255);
-    const b = Math.round((rgbaA[2] + (rgbaB[2] - rgbaA[2]) * clampedT) * 255);
-    const a = rgbaA[3] + (rgbaB[3] - rgbaA[3]) * clampedT;
-    return a >= 0.999
-        ? `rgb(${r}, ${g}, ${b})`
-        : `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(4))})`;
+    const weightA = (1 - t) * rgbaA[3];
+    const weightB = t * rgbaB[3];
+    return formatGradientColor(
+        rgbaA[0] * weightA + rgbaB[0] * weightB,
+        rgbaA[1] * weightA + rgbaB[1] * weightB,
+        rgbaA[2] * weightA + rgbaB[2] * weightB,
+        weightA + weightB,
+    );
 }
+
+function formatGradientColor(red: number, green: number, blue: number, alpha: number): string {
+    if (alpha === 0) return "transparent";
+    const r = Math.round((red / alpha) * 255);
+    const g = Math.round((green / alpha) * 255);
+    const b = Math.round((blue / alpha) * 255);
+    return alpha >= 1
+        ? `rgb(${r}, ${g}, ${b})`
+        : `rgba(${r}, ${g}, ${b}, ${Number(alpha.toFixed(4))})`;
+}
+
+function averageCollapsedStops(stops: readonly GradientStopSpec[]): string | null {
+    // A zero-length repeat averages equally spaced segments, counting each endpoint once.
+    let red = 0;
+    let green = 0;
+    let blue = 0;
+    let alpha = 0;
+    const last = stops.length - 1;
+    for (let i = 0; i <= last; i++) {
+        const rgba = parseCssColorToRgbaReadonly(stops[i]!.color);
+        if (!rgba) return null;
+        const weight = rgba[3] * (i === 0 || i === last ? 1 : 2);
+        red += rgba[0] * weight;
+        green += rgba[1] * weight;
+        blue += rgba[2] * weight;
+        alpha += weight;
+    }
+    const total = 2 * last;
+    return formatGradientColor(red / total, green / total, blue / total, alpha / total);
+}
+
+function addClippedGradientStops(
+    gradient: CanvasGradient,
+    stops: readonly { color: string }[],
+    positions: readonly number[],
+    lineLen = 1,
+    shift = 0,
+): void {
+    const last = stops.length - 1;
+    if (positions[last]! + shift < 0) {
+        gradient.addColorStop(0, stops[last]!.color);
+        return;
+    }
+    if (positions[0]! + shift > lineLen) {
+        gradient.addColorStop(1, stops[0]!.color);
+        return;
+    }
+    let prev = positions[0]! + shift;
+    for (let i = 0; i <= last; i++) {
+        const pos = positions[i]! + shift;
+        const color = stops[i]!.color;
+        if (prev < 0 && pos > 0) {
+            gradient.addColorStop(0, interpolateCssColorAt(stops[i - 1]!.color, color, -prev / (pos - prev)));
+        }
+        if (pos > lineLen) {
+            if (prev < lineLen) {
+                const t = (lineLen - prev) / (pos - prev);
+                gradient.addColorStop(1, interpolateCssColorAt(stops[i - 1]!.color, color, t));
+            }
+            break;
+        }
+        if (pos >= 0) gradient.addColorStop(pos / lineLen, color);
+        prev = pos;
+    }
+}
+
+const MAX_GRADIENT_CYCLES = 96;
 
 function addResolvedGradientStops(
     gradient: CanvasGradient,
-    stops: GradientStopSpec[],
+    stops: readonly GradientStopSpec[],
     lineLen: number,
     isRepeating: boolean,
+    extent = lineLen,
 ): boolean {
     if (!isRepeating) {
-        const fractions = resolveGradientStopFractions(stops);
-        for (let index = 0; index < stops.length; index++) {
-            const pos = fractions[index]!;
-            try {
-                gradient.addColorStop(Math.min(1, Math.max(0, pos)), stops[index]!.color);
-            } catch {
-                return false;
-            }
-        }
+        const fractions = resolveGradientStopSeries(stops.length, (idx) => stops[idx]!.posFrac, 1);
+        addClippedGradientStops(gradient, stops, fractions, extent / lineLen);
         return true;
     }
 
-    const safeLineLen = Math.max(1e-4, lineLen);
-    const resolvedPx = resolveGradientStopSeries(
-        stops.length,
-        (idx) => stops[idx]!.posPx,
-        safeLineLen,
-        false,
-    );
-    const firstPx = resolvedPx[0] ?? 0;
-    const lastPx = resolvedPx[stops.length - 1] ?? safeLineLen;
-    const minPeriod = safeLineLen <= 2 ? 0.02 : 4;
-    const period = Math.max(minPeriod, lastPx - firstPx);
-    const firstCycle = Math.floor(-lastPx / period) + 1;
-    const lastCycle = Math.min(firstCycle + 95, Math.floor((safeLineLen - firstPx) / period));
-
-    let prevPos: number | null = null;
-    let prevColor = "";
-    for (let cycle = firstCycle; cycle <= lastCycle; cycle++) {
-        const basePx = cycle * period;
-        for (let index = 0; index < stops.length; index++) {
-            const pos = (resolvedPx[index]! + basePx) / safeLineLen;
-            const color = stops[index]!.color;
-            if (prevPos !== null && prevPos < 0 && pos > 0) {
-                const boundaryT = -prevPos / (pos - prevPos);
-                try {
-                    gradient.addColorStop(0, interpolateCssColorAt(prevColor, color, boundaryT));
-                } catch {
-                    return false;
-                }
-            }
-            if (prevPos !== null && prevPos < 1 && pos > 1) {
-                const boundaryT = (1 - prevPos) / (pos - prevPos);
-                try {
-                    gradient.addColorStop(1, interpolateCssColorAt(prevColor, color, boundaryT));
-                } catch {
-                    return false;
-                }
-            }
-            if (pos >= 0 && pos <= 1) {
-                try {
-                    gradient.addColorStop(pos, color);
-                } catch {
-                    return false;
-                }
-            }
-            prevPos = pos;
-            prevColor = color;
-        }
+    const positions = resolveGradientStopSeries(stops.length, (idx) => stops[idx]!.posPx, lineLen);
+    const first = positions[0]!;
+    const period = positions[positions.length - 1]! - first;
+    if (period === 0) {
+        const color = averageCollapsedStops(stops);
+        if (color === null) return false;
+        gradient.addColorStop(0, color);
+        return true;
+    }
+    if (!Number.isFinite(period)) return false;
+    // Use a local cycle counter so even very distant origins make progress.
+    const remainder = first % period;
+    const origin = remainder > 0 ? remainder - period : remainder;
+    for (let i = 0; i < positions.length; i++) positions[i] -= first;
+    for (let cycle = 0; cycle < MAX_GRADIENT_CYCLES; cycle++) {
+        const shift = origin + cycle * period;
+        if (shift >= extent) break;
+        addClippedGradientStops(gradient, stops, positions, extent, shift);
     }
     return true;
-}
-
-function resolveGradientStopFractions(stops: GradientStopSpec[]): number[] {
-    return resolveGradientStopSeries(stops.length, (idx) => stops[idx]!.posFrac, 1, true);
 }
 
 function parseStyleCornerRadiusPx(
@@ -589,6 +607,9 @@ function resolveCompiledGradientAxisCenter(
 }
 
 interface CompiledRadialGradient {
+    readonly circle: boolean;
+    readonly radiusX: CompiledGradientAxisPos | null;
+    readonly radiusY: CompiledGradientAxisPos | null;
     readonly isRepeating: boolean;
     readonly atX: CompiledGradientAxisPos | null;
     readonly atY: CompiledGradientAxisPos | null;
@@ -626,7 +647,6 @@ function preResolveUnitFractions(
             return tok.kind === "frac" ? tok.value : null;
         },
         1,
-        true,
     );
 }
 
@@ -662,20 +682,19 @@ function applyCompiledGradientStops(
     preResolvedFractions: readonly number[] | null,
     lineLen: number,
     isRepeating: boolean,
+    extent = lineLen,
 ): boolean {
-    if (preResolvedFractions) {
-        for (let idx = 0; idx < tokens.length; idx++) {
-            const pos = preResolvedFractions[idx]!;
-            try {
-                gradient.addColorStop(Math.min(1, Math.max(0, pos)), tokens[idx]!.color);
-            } catch {
-                return false;
-            }
+    try {
+        if (preResolvedFractions) {
+            addClippedGradientStops(gradient, tokens, preResolvedFractions, extent / lineLen);
+            return true;
         }
-        return true;
+        const stops = buildGradientStopSpecs(tokens, lineLen);
+        return addResolvedGradientStops(gradient, stops, lineLen, isRepeating, extent);
+    } catch {
+        // Canvas rejects colors it cannot parse. Leave this layer unpainted.
+        return false;
     }
-    const stops = buildGradientStopSpecs(tokens, lineLen);
-    return addResolvedGradientStops(gradient, stops, lineLen, isRepeating);
 }
 
 function getCompiledLinearGradient(backgroundImage: string): CompiledLinearGradient | null {
@@ -724,8 +743,13 @@ function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradi
             const firstArg = args[0]!;
             const isColorSpaceOnly = GRADIENT_ONLY_COLOR_SPACE_PATTERN.test(firstArg);
             const strippedFirstArg = firstArg.replace(GRADIENT_COLOR_SPACE_SUFFIX_PATTERN, "").trim();
+            // Both engines serialize an explicit circle radius without "circle".
+            const shape = strippedFirstArg.split(/\bat\b/i, 1)[0]!.trim();
+            const sizes = shape.replace(/\b(?:circle|ellipse)\b/i, "").trim().split(/\s+/);
+            const explicit = sizes.length <= 2 && sizes.every(size =>
+                /^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:%|px)$/i.test(size) && Number.isFinite(parseFloat(size)));
             const firstIsShape =
-                isColorSpaceOnly || /\b(circle|ellipse|at|closest|farthest)\b/i.test(strippedFirstArg);
+                isColorSpaceOnly || explicit || /\b(circle|ellipse|at|closest|farthest)\b/i.test(strippedFirstArg);
             const stopArgs = firstIsShape ? args.slice(1) : args;
             let atXToken: string | null = null;
             let atYToken: string | null = null;
@@ -753,6 +777,9 @@ function getCompiledRadialGradient(backgroundImage: string): CompiledRadialGradi
                     atX: compileGradientAxisPosition(atXToken),
                     atY: compileGradientAxisPosition(atYToken),
                     sizeKeyword,
+                    circle: explicit ? sizes.length === 1 : /\bcircle\b/i.test(shape),
+                    radiusX: explicit ? compileGradientAxisPosition(sizes[0]!) : null,
+                    radiusY: explicit && sizes.length === 2 ? compileGradientAxisPosition(sizes[1]!) : null,
                     tokens,
                     preResolvedFractions: preResolveUnitFractions(tokens, parsed.isRepeating),
                 };
@@ -814,6 +841,88 @@ function getCompiledConicGradient(backgroundImage: string): CompiledConicGradien
     return compiled;
 }
 
+interface RepeatTile {
+    length: number | null;
+    explicitLimit: number;
+    origin: number;
+    scale: number;
+    pattern: CanvasPattern;
+}
+
+// Keep one size per live token list. Neither old gradients nor removed iframe
+// documents should be kept alive just to reuse their single-row pattern.
+const repeatTiles = new WeakMap<Document, WeakMap<readonly ParsedStopToken[], RepeatTile>>();
+
+function resolveRepeatPositions(tokens: readonly ParsedStopToken[], length: number): number[] {
+    return resolveGradientStopSeries(tokens.length, index => {
+        const token = tokens[index]!;
+        return token.kind === "none" ? null : token.kind === "px" ? token.value : token.value * length;
+    }, length);
+}
+
+// A gradient with hundreds of repeats exhausts the explicit stop budget and
+// leaves the tail solid. Rasterize one period along +x and align it to the line.
+function linearRepeatPattern(
+    ctx: CanvasRenderingContext2D,
+    tokens: readonly ParsedStopToken[],
+    length: number,
+    x: number, y: number, dx: number, dy: number,
+): CanvasPattern | null {
+    const doc = ctx.canvas?.ownerDocument;
+    if (!doc || typeof ctx.createPattern !== "function") return null;
+    let tiles = repeatTiles.get(doc);
+    const cached = tiles?.get(tokens);
+    if (cached && (cached.length === null || cached.length === length)) {
+        if (length <= cached.explicitLimit) return null;
+        return alignRepeatTile(cached, x, y, dx, dy);
+    }
+    const positions = resolveRepeatPositions(tokens, length);
+    const first = positions[0]!;
+    const period = positions[positions.length - 1]! - first;
+    if (!(period > 0 && Number.isFinite(period))) return null;
+    const phase = first % period;
+    const origin = phase > 0 ? phase - period : phase;
+    const explicitLimit = origin + MAX_GRADIENT_CYCLES * period;
+    if (length <= explicitLimit) return null;
+    const tile = doc.createElement("canvas");
+    // Oversample hard stops, with a fixed upper bound even for huge CSS boxes.
+    const samples = Math.min(2048, Math.max(16, Math.ceil(period * 8)));
+    resizeCanvas(tile, samples, 1);
+    try {
+        const paint = tile.getContext("2d", { willReadFrequently: true });
+        if (!paint) return null;
+        const gradient = paint.createLinearGradient(0, 0, samples, 0);
+        for (let i = 0; i < tokens.length; ++i) {
+            gradient.addColorStop((positions[i]! - first) / period, tokens[i]!.color);
+        }
+        paint.fillStyle = gradient;
+        paint.fillRect(0, 0, samples, 1);
+        const pattern = ctx.createPattern(tile, "repeat");
+        if (!pattern?.setTransform) return null;
+        const relative = tokens[tokens.length - 1]!.kind === "none" ||
+            tokens.some(token => token.kind === "frac" && token.value !== 0);
+        const entry = { length: relative ? length : null, explicitLimit, origin, scale: period / samples, pattern };
+        if (!tiles) {
+            tiles = new WeakMap();
+            repeatTiles.set(doc, tiles);
+        }
+        tiles.set(tokens, entry);
+        return alignRepeatTile(entry, x, y, dx, dy);
+    } catch {
+        return null;
+    }
+}
+
+function alignRepeatTile(
+    { origin, scale, pattern }: RepeatTile, x: number, y: number, dx: number, dy: number,
+): CanvasPattern {
+    pattern.setTransform({
+        a: dx * scale, b: dy * scale, c: -dy, d: dx,
+        e: x + origin * dx, f: y + origin * dy,
+    });
+    return pattern;
+}
+
 function drawLinearGradientBox(
     ctx: CanvasRenderingContext2D,
     backgroundImage: string,
@@ -836,6 +945,14 @@ function drawLinearGradientBox(
     const x1 = cx + dx * halfLen;
     const y1 = cy + dy * halfLen;
 
+    if (compiled.isRepeating) {
+        const pattern = linearRepeatPattern(ctx, compiled.tokens, lineLen, x0, y0, dx, dy);
+        if (pattern) {
+            ctx.fillStyle = pattern;
+            fillRoundedOrRect(ctx, x, y, width, height, radius);
+            return true;
+        }
+    }
     const gradient = ctx.createLinearGradient(x0, y0, x1, y1);
     if (
         !applyCompiledGradientStops(
@@ -852,6 +969,20 @@ function drawLinearGradientBox(
     ctx.fillStyle = gradient;
     fillRoundedOrRect(ctx, x, y, width, height, radius);
     return true;
+}
+
+function denseCurve(
+    ctx: CanvasRenderingContext2D,
+    rule: CompiledRadialGradient | CompiledConicGradient,
+    x: number, y: number, width: number, height: number, cx: number, cy: number,
+    lineLen = 1, extent = 1, scaleY = 1,
+): CanvasPattern | null {
+    const positions = resolveRepeatPositions(rule.tokens, lineLen);
+    const period = positions[positions.length - 1]! - positions[0]!;
+    const cycles = extent / period;
+    if (cycles <= 64 || !Number.isFinite(cycles)) return null;
+    return curvedRepeatPattern(ctx, rule, positions, period, x, y, width, height, cx, cy, scaleY,
+        cycles > MAX_GRADIENT_CYCLES);
 }
 
 function drawRadialGradientBox(
@@ -873,36 +1004,61 @@ function drawRadialGradientBox(
     const dxRight = Math.abs(x + width - cx);
     const dyTop = Math.abs(cy - y);
     const dyBottom = Math.abs(y + height - cy);
-    let rad: number;
-    if (compiled.sizeKeyword === "closest-side") {
-        rad = Math.min(dxLeft, dxRight, dyTop, dyBottom);
-    } else if (compiled.sizeKeyword === "farthest-side") {
-        rad = Math.max(dxLeft, dxRight, dyTop, dyBottom);
-    } else if (compiled.sizeKeyword === "closest-corner") {
-        const minDx = dxLeft < dxRight ? dxLeft : dxRight;
-        const minDy = dyTop < dyBottom ? dyTop : dyBottom;
-        rad = Math.sqrt(minDx * minDx + minDy * minDy);
+    const farX = Math.max(dxLeft, dxRight);
+    const farY = Math.max(dyTop, dyBottom);
+    const closest = compiled.sizeKeyword.startsWith("closest");
+    const corner = compiled.sizeKeyword.endsWith("corner");
+    const sideX = closest ? Math.min(dxLeft, dxRight) : farX;
+    const sideY = closest ? Math.min(dyTop, dyBottom) : farY;
+    let rx: number, ry: number;
+    if (compiled.radiusX) {
+        rx = resolveCompiledGradientAxisCenter(compiled.radiusX, 0, width);
+        ry = compiled.radiusY ? resolveCompiledGradientAxisCenter(compiled.radiusY, 0, height) : rx;
+    } else if (compiled.circle) {
+        rx = ry = corner ? Math.hypot(sideX, sideY) :
+            closest ? Math.min(sideX, sideY) : Math.max(sideX, sideY);
     } else {
-        const maxDx = dxLeft > dxRight ? dxLeft : dxRight;
-        const maxDy = dyTop > dyBottom ? dyTop : dyBottom;
-        rad = Math.sqrt(maxDx * maxDx + maxDy * maxDy);
+        // A corner ellipse has the aspect ratio of the corresponding side
+        // ellipse. In normalized coordinates its corner is at (1, 1).
+        rx = sideX * (corner ? Math.SQRT2 : 1);
+        ry = sideY * (corner ? Math.SQRT2 : 1);
     }
-    rad = Math.max(1, rad);
+    rx = Math.max(0.001, rx);
+    ry = Math.max(0.001, ry);
+    const scaleY = ry / rx;
+    // CSS measures percentages on the horizontal ray. Canvas clamps at the
+    // last radius, so extend that ray to cover visible repeats and stops >100%.
+    const extent = Math.max(rx, Math.hypot(farX, farY / scaleY));
+    if (!Number.isFinite(extent) || !Number.isFinite(scaleY)) return false;
+    if (compiled.isRepeating) {
+        const pattern = denseCurve(ctx, compiled, x, y, width, height, cx, cy, rx, extent, scaleY);
+        if (pattern) {
+            ctx.fillStyle = pattern;
+            fillRoundedOrRect(ctx, x, y, width, height, radius);
+            return true;
+        }
+    }
+    const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, extent);
+    if (!applyCompiledGradientStops(gradient, compiled.tokens, compiled.preResolvedFractions,
+        rx, compiled.isRepeating, extent)) return false;
+    if (scaleY === 1) {
+        ctx.fillStyle = gradient;
+        fillRoundedOrRect(ctx, x, y, width, height, radius);
+        return true;
+    }
 
-    const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
-    if (
-        !applyCompiledGradientStops(
-            gradient,
-            compiled.tokens,
-            compiled.preResolvedFractions,
-            rad,
-            compiled.isRepeating,
-        )
-    ) {
-        return false;
+    // Build the rounded path before changing the axes to keep the box and
+    // its corner radii in the original coordinate system.
+    const rounded = traceRoundedOrRectPath(ctx, x, y, width, height, radius);
+    ctx.save();
+    try {
+        ctx.transform(1, 0, 0, scaleY, 0, cy * (1 - scaleY));
+        ctx.fillStyle = gradient;
+        if (rounded) ctx.fill();
+        else ctx.fillRect(x, cy + (y - cy) / scaleY, width, height / scaleY);
+    } finally {
+        ctx.restore();
     }
-    ctx.fillStyle = gradient;
-    fillRoundedOrRect(ctx, x, y, width, height, radius);
     return true;
 }
 
@@ -927,6 +1083,14 @@ function drawConicGradientBox(
     const cx = resolveCompiledGradientAxisCenter(compiled.atX, x, width);
     const cy = resolveCompiledGradientAxisCenter(compiled.atY, y, height);
 
+    if (compiled.isRepeating) {
+        const pattern = denseCurve(ctx, compiled, x, y, width, height, cx, cy);
+        if (pattern) {
+            ctx.fillStyle = pattern;
+            fillRoundedOrRect(ctx, x, y, width, height, radius);
+            return true;
+        }
+    }
     const gradient = ctx.createConicGradient(compiled.startAngleRad, cx, cy);
     if (
         !applyCompiledGradientStops(
@@ -944,14 +1108,139 @@ function drawConicGradientBox(
     return true;
 }
 
-interface BackgroundUrlCacheEntry {
+interface SceneImageEntry {
     image: HTMLImageElement | null;
     status: "loading" | "ready" | "error";
     listeners: Set<() => void>;
+    retryAt?: number;
+    cancel?: () => void;
+    untracked?: boolean;
+}
+
+// A controller owns only requests used by its latest frame. Direct callers can
+// also share the request, including callers that poll without a callback.
+interface AssetOwner {
+    frame: number;
+    pending: Map<SceneImageEntry, number>;
+    urls: Map<string, number>;
+}
+const assetOwners = new WeakMap<() => void, AssetOwner>();
+
+// Evicting a live URL between load and repaint can restart the same capture
+// forever. Only the latest frame of each controller pins entries outside the
+// bounded reuse cache. Count controllers, not occurrences within a frame.
+const activeUrls = new Map<string, { entry: SceneImageEntry; users: number }>();
+
+// Direct paints have no destroy hook. Keep just the last pass per destination,
+// weakly keyed so neither the destination nor its images are globally pinned.
+type UrlEntries = Map<string, SceneImageEntry>;
+const directUrls = new WeakMap<object, UrlEntries>();
+type ImageFrame = AssetOwner | { previous?: UrlEntries; current: UrlEntries };
+
+function beginImageFrame(target: object, listener?: () => void): ImageFrame {
+    const owner = listener && assetOwners.get(listener);
+    if (owner) return owner;
+    const previous = directUrls.get(target);
+    const current: UrlEntries = new Map();
+    directUrls.set(target, current);
+    return { previous, current };
+}
+
+function watchSceneImage(entry: SceneImageEntry, listener?: () => void): void {
+    if (!listener) {
+        entry.untracked = true;
+        return;
+    }
+    entry.listeners.add(listener);
+    const owner = assetOwners.get(listener);
+    if (owner) owner.pending.set(entry, owner.frame);
+}
+
+function releaseSceneImages(owner: AssetOwner, listener: () => void): void {
+    for (const [key, frame] of owner.urls) {
+        if (frame === owner.frame) continue;
+        owner.urls.delete(key);
+        const active = activeUrls.get(key)!;
+        if (--active.users === 0) activeUrls.delete(key);
+    }
+    for (const [entry, frame] of owner.pending) {
+        if (frame === owner.frame) continue;
+        owner.pending.delete(entry);
+        entry.listeners.delete(listener);
+        if (!entry.listeners.size && !entry.untracked) entry.cancel?.();
+    }
+}
+
+// Allow a subsequent capture to recover from a transient failure without
+// starting another request on every frame for a permanently broken URL.
+const IMAGE_RETRY_DELAY_MS = 1000;
+
+function canRetryImage(entry: SceneImageEntry): boolean {
+    return entry.status === "error" && Date.now() >= (entry.retryAt ?? 0);
+}
+
+function loadSceneImage(
+    entry: SceneImageEntry,
+    source: URL | string,
+    isCurrent?: () => boolean,
+    cacheDecoded?: (image: HTMLImageElement) => void,
+): void {
+    let img: HTMLImageElement | undefined;
+    let blobUrl: string | undefined;
+    const finish = (result: "loaded" | "immediate" | "failed" | "cancelled") => {
+        if (entry.status !== "loading") return;
+        entry.cancel = undefined;
+        if (img) {
+            img.onload = null;
+            img.onerror = null;
+        }
+        if (blobUrl !== undefined) {
+            try {
+                URL.revokeObjectURL?.(blobUrl);
+            } catch {
+            }
+        }
+        if ((result === "loaded" || result === "immediate") && img &&
+            img.naturalWidth > 0 && img.naturalHeight > 0 && (!isCurrent || isCurrent())) {
+            entry.image = img;
+            entry.status = "ready";
+            cacheDecoded?.(img);
+        } else {
+            entry.status = "error";
+            if (result === "cancelled") img?.removeAttribute?.("src");
+            else entry.retryAt = Date.now() + IMAGE_RETRY_DELAY_MS;
+        }
+        for (const listener of entry.listeners) {
+            assetOwners.get(listener)?.pending.delete(entry);
+            if (entry.status !== "ready" || result === "immediate") continue;
+            try {
+                listener();
+            } catch (error) {
+                console.error("[LiquidGlass] Scene asset listener failed", error);
+            }
+        }
+        entry.listeners.clear();
+    };
+    entry.cancel = () => finish("cancelled");
+    try {
+        img = new Image();
+        img.onload = () => finish("loaded");
+        img.onerror = () => finish("failed");
+        if (typeof source !== "string") {
+            if (source.protocol === "http:" || source.protocol === "https:") img.crossOrigin = "anonymous";
+            img.src = source.href;
+            if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) finish("immediate");
+        } else {
+            blobUrl = URL.createObjectURL(new Blob([source], { type: "image/svg+xml;charset=utf-8" }));
+            img.src = blobUrl;
+        }
+    } catch {
+        finish("failed");
+    }
 }
 
 const MAX_BG_URL_CACHE_ENTRIES = 128;
-const backgroundUrlCache = new TwoGenCache<string, BackgroundUrlCacheEntry>(MAX_BG_URL_CACHE_ENTRIES);
+const backgroundUrlCache = new TwoGenCache<string, SceneImageEntry>(MAX_BG_URL_CACHE_ENTRIES);
 
 function extractCssUrl(layer: string): string | null {
     const match = CSS_URL_PATTERN.exec(layer);
@@ -960,14 +1249,9 @@ function extractCssUrl(layer: string): string | null {
     return raw.length > 0 ? raw : null;
 }
 
-function pickCssLayerValue(raw: string | undefined, layerIndex: number, fallback: string): string {
-    if (!raw) return fallback;
-    const trimmed = raw.trim();
-    if (!trimmed) return fallback;
-    if (!trimmed.includes(",")) return trimmed;
-    const parts = splitTopLevelArgs(trimmed);
-    if (parts.length === 0) return fallback;
-    return parts[layerIndex % parts.length] || fallback;
+function layerValues(raw: string | undefined): readonly string[] {
+    if (!raw) return [""];
+    return raw.includes(",") ? splitTopLevelArgs(raw) : [raw.trim()];
 }
 
 function getDocumentOrigin(doc: Document | null): string | null {
@@ -1014,8 +1298,9 @@ function hasCorsAttribute(media: HTMLImageElement | HTMLVideoElement): boolean {
     return typeof media.hasAttribute === "function" && media.hasAttribute("crossorigin");
 }
 
-let taintProbeCanvas: HTMLCanvasElement | null = null;
-let taintProbeCtx: CanvasRenderingContext2D | null = null;
+// A single global context pins its iframe and churns when captures alternate
+// between windows. Cache only the scratch surface, never a source's verdict.
+const taintProbes = new WeakMap<Document, CanvasRenderingContext2D>();
 
 function isCanvasOriginClean(
     sourceCanvas: HTMLCanvasElement,
@@ -1025,38 +1310,24 @@ function isCanvasOriginClean(
     if (typeof targetCtx.getImageData !== "function") return true;
     const targetDoc = sourceCanvas.ownerDocument ?? doc ?? (typeof document !== "undefined" ? document : null);
     if (!targetDoc) return true;
-    let probeCanvas = taintProbeCanvas;
-    let probeCtx = taintProbeCtx;
-    if (!probeCanvas || !probeCtx || probeCanvas.ownerDocument !== targetDoc) {
-        probeCanvas = targetDoc.createElement("canvas");
+    let probeCtx = taintProbes.get(targetDoc);
+    if (!probeCtx) {
+        const probeCanvas = targetDoc.createElement("canvas");
         probeCanvas.width = 1;
         probeCanvas.height = 1;
-        probeCtx = probeCanvas.getContext?.("2d", { willReadFrequently: true }) ?? null;
-        if (probeCtx && probeCtx !== targetCtx && typeof probeCtx.getImageData === "function") {
-            taintProbeCanvas = probeCanvas;
-            taintProbeCtx = probeCtx;
-        }
+        probeCtx = probeCanvas.getContext?.("2d", { willReadFrequently: true }) ?? undefined;
+        if (!probeCtx || probeCtx === targetCtx || typeof probeCtx.drawImage !== "function" ||
+            typeof probeCtx.getImageData !== "function") return true;
+        taintProbes.set(targetDoc, probeCtx);
     }
-    if (
-        !probeCtx ||
-        probeCtx === targetCtx ||
-        typeof probeCtx.drawImage !== "function" ||
-        typeof probeCtx.getImageData !== "function"
-    ) {
-        return true;
-    }
+    if (probeCtx === targetCtx) return true;
     try {
         probeCtx.clearRect?.(0, 0, 1, 1);
         probeCtx.drawImage(sourceCanvas, 0, 0, 1, 1, 0, 0, 1, 1);
         probeCtx.getImageData(0, 0, 1, 1);
         return true;
     } catch {
-        if (taintProbeCanvas === probeCanvas) {
-            taintProbeCanvas.width = 0;
-            taintProbeCanvas.height = 0;
-            taintProbeCanvas = null;
-            taintProbeCtx = null;
-        }
+        if (taintProbes.get(targetDoc) === probeCtx) taintProbes.delete(targetDoc);
         return false;
     }
 }
@@ -1064,62 +1335,37 @@ function isCanvasOriginClean(
 function resolveCorsSafeImage(
     imageUrl: string,
     baseUrl: string,
+    frame: ImageFrame,
     onAsyncAssetReady?: () => void,
 ): HTMLImageElement | null {
     if (typeof Image === "undefined" || typeof URL !== "function") return null;
     const cacheKey = `${baseUrl}\n${imageUrl}`;
-    let entry = backgroundUrlCache.get(cacheKey);
-    if (!entry) {
-        let url: URL;
+    // A DOM read during capture may have destroyed the controller.
+    if ("urls" in frame && (!onAsyncAssetReady || !assetOwners.has(onAsyncAssetReady))) return null;
+    const active = activeUrls.get(cacheKey);
+    const local = "current" in frame ? frame.current.get(cacheKey) ?? frame.previous?.get(cacheKey) : undefined;
+    let entry = active?.entry ?? (local && !canRetryImage(local) ? local : backgroundUrlCache.get(cacheKey));
+    let url: URL | undefined;
+    if (!entry || canRetryImage(entry)) {
         try {
             url = new URL(imageUrl, baseUrl);
         } catch {
             return null;
         }
-        const createdEntry: BackgroundUrlCacheEntry = {
-            image: null,
-            status: "loading",
-            listeners: new Set(),
-        };
-        entry = createdEntry;
-        if (onAsyncAssetReady) createdEntry.listeners.add(onAsyncAssetReady);
-        backgroundUrlCache.set(cacheKey, createdEntry);
-
-        const img = new Image();
-        if (url.protocol === "http:" || url.protocol === "https:") img.crossOrigin = "anonymous";
-        const finalize = (success: boolean) => {
-            img.onload = null;
-            img.onerror = null;
-            if (backgroundUrlCache.peek(cacheKey) !== createdEntry) {
-                createdEntry.listeners.clear();
-                return;
-            }
-            if (success && img.naturalWidth > 0 && img.naturalHeight > 0) {
-                createdEntry.image = img;
-                createdEntry.status = "ready";
-            } else {
-                createdEntry.status = "error";
-            }
-            const callbacks = Array.from(createdEntry.listeners);
-            createdEntry.listeners.clear();
-            if (createdEntry.status === "ready") {
-                for (let idx = 0; idx < callbacks.length; idx++) {
-                    callbacks[idx]!();
-                }
-            }
-        };
-        img.onload = () => finalize(true);
-        img.onerror = () => finalize(false);
-        img.src = url.href;
-        if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            img.onload = null;
-            img.onerror = null;
-            createdEntry.image = img;
-            createdEntry.status = "ready";
-            createdEntry.listeners.clear();
-        }
-    } else if (entry.status === "loading" && onAsyncAssetReady) {
-        entry.listeners.add(onAsyncAssetReady);
+        entry = { image: null, status: "loading", listeners: new Set() };
+        backgroundUrlCache.set(cacheKey, entry);
+        if (active) active.entry = entry;
+    }
+    if ("urls" in frame) {
+        if (!active) activeUrls.set(cacheKey, { entry, users: 1 });
+        else if (!frame.urls.has(cacheKey)) active.users++;
+        frame.urls.set(cacheKey, frame.frame);
+    } else {
+        frame.current.set(cacheKey, entry);
+    }
+    if (entry.status === "loading") {
+        watchSceneImage(entry, onAsyncAssetReady);
+        if (url) loadSceneImage(entry, url);
     }
 
     if (entry.status !== "ready" || !entry.image) {
@@ -1131,27 +1377,28 @@ function resolveCorsSafeImage(
 function drawBackgroundUrlLayer(
     ctx: CanvasRenderingContext2D,
     layer: string,
-    style: CSSStyleDeclaration | null,
+    size: string,
+    position: string,
     x: number,
     y: number,
     width: number,
     height: number,
     radius: CornerRadii,
+    frame: ImageFrame,
     onAsyncAssetReady?: () => void,
-    layerIndex = 0,
 ): boolean {
     if (typeof Image === "undefined" || typeof ctx.drawImage !== "function") return false;
     const imageUrl = extractCssUrl(layer);
     if (!imageUrl) return false;
     const baseUrl = (ctx.canvas?.ownerDocument ?? document).baseURI;
-    const img = resolveCorsSafeImage(imageUrl, baseUrl, onAsyncAssetReady);
+    const img = resolveCorsSafeImage(imageUrl, baseUrl, frame, onAsyncAssetReady);
     if (!img) return false;
     const natW = img.naturalWidth;
     const natH = img.naturalHeight;
     if (natW <= 0 || natH <= 0 || width <= 0 || height <= 0) return false;
 
-    const bgSizeRaw = pickCssLayerValue(style?.backgroundSize, layerIndex, "auto").toLowerCase();
-    const bgPosParts = pickCssLayerValue(style?.backgroundPosition, layerIndex, "0% 0%").split(/\s+/);
+    const bgSizeRaw = size.toLowerCase();
+    const bgPosParts = position.split(/\s+/);
     const natAspect = natW / natH;
     const boxAspect = width / height;
 
@@ -1221,7 +1468,7 @@ function drawBackgroundUrlLayer(
     return true;
 }
 
-function drawBackgroundImageLayers(
+export function drawBackgroundImageLayers(
     ctx: CanvasRenderingContext2D,
     backgroundImage: string,
     x: number,
@@ -1231,8 +1478,11 @@ function drawBackgroundImageLayers(
     radius: CornerRadii,
     style: CSSStyleDeclaration | null = null,
     onAsyncAssetReady?: () => void,
+    frame = beginImageFrame(ctx, onAsyncAssetReady),
 ): void {
     const layers = getCachedBackgroundLayers(backgroundImage);
+    let sizes: readonly string[] | undefined;
+    let positions: readonly string[] | undefined;
     for (let index = layers.length - 1; index >= 0; index--) {
         const layer = layers[index]!.trim();
         if (!layer || layer === "none") continue;
@@ -1243,25 +1493,181 @@ function drawBackgroundImageLayers(
         } else if (layer.includes("conic-gradient(")) {
             drawConicGradientBox(ctx, layer, x, y, width, height, radius);
         } else if (layer.includes("url(")) {
-            drawBackgroundUrlLayer(ctx, layer, style, x, y, width, height, radius, onAsyncAssetReady, index);
+            // CSS repeats each list independently, including non-URL layer indices.
+            sizes ??= layerValues(style?.backgroundSize);
+            positions ??= layerValues(style?.backgroundPosition);
+            const size = sizes[index % sizes.length] || "auto";
+            const position = positions[index % positions.length] || "0% 0%";
+            drawBackgroundUrlLayer(ctx, layer, size, position, x, y, width, height, radius, frame, onAsyncAssetReady);
         }
     }
 }
 
 type TextBounds = Pick<DOMRect, "left" | "top" | "width" | "height">;
 
-function getTextBounds(rects: DOMRectList): TextBounds | undefined {
-    if (rects.length <= 1) return rects[0];
+// Range.getClientRects materializes a DOMRect for every fragment, including
+// clipped lines. Only use a prefix where later rows cannot re-enter the clip.
+// Text gradients need the full bounding box even when only one row is visible.
+function canBoundTextRange(element: Element, style: CSSStyleDeclaration): boolean {
+    if (element.childNodes.length !== 1 || (style.display !== "block" && style.display !== "flow-root") ||
+        (style.writingMode && style.writingMode !== "horizontal-tb") ||
+        (style.columnCount && style.columnCount !== "auto" && style.columnCount !== "1") ||
+        (style.columnWidth && style.columnWidth !== "auto") || isTextBackgroundClip(style) ||
+        element.getClientRects().length !== 1) return false;
+    const view = element.ownerDocument.defaultView;
+    if (!view) return false;
+    for (let current: Element | null = element; current; current = current.parentElement) {
+        const css = current === element ? style : view.getComputedStyle(current);
+        if ((css.transform && css.transform !== "none") || (css.rotate && css.rotate !== "none") ||
+            (css.scale && css.scale !== "none") || (css.perspective && css.perspective !== "none")) return false;
+    }
+    return element.getRootNode() === element.ownerDocument;
+}
+
+// Store a hint only. A second capture must verify the current row boundary
+// even when the node, text, font and viewport all appear unchanged.
+const lastTextOffset = new WeakMap<Node, number>();
+
+// Search for a complete row just above a deeply scrolled viewport. A native
+// range may return no box for a collapsed character. In that case retain the
+// original start and the full-layout semantics.
+function findTextStart(
+    range: Range, node: Node, text: string, start: number, end: number, before: number, preservesNewlines: boolean,
+): number {
+    let low = start;
+    let high = end;
+    // A preserved newline starts a new row even when soft wrapping is
+    // enabled. Rewind to that boundary so partially wrapped rows stay intact.
+    if (preservesNewlines) {
+        while (high - low > 2048) {
+            const mid = high === end && low === start ? end - 1024 : low + Math.floor((high - low) / 2);
+            range.setStart(node, mid);
+            range.setEnd(node, mid + 1);
+            const box = range.getClientRects()[0];
+            if (!box || !box.height) break;
+            if (box.top < before) {
+                low = mid;
+                if (box.top >= before - 2048) break;
+            } else high = mid;
+        }
+        return Math.max(start, text.lastIndexOf("\n", low - 1) + 1);
+    }
+    const hint = lastTextOffset.get(node);
+    if (hint !== undefined && hint > start && hint < end && !/[ \n\t\r]/.test(text[hint]!)) {
+        let previous = hint - 1;
+        while (previous > start && /[ \n\t\r]/.test(text[previous]!)) previous--;
+        range.setStart(node, previous);
+        range.setEnd(node, hint + 1);
+        const boundary = range.getClientRects();
+        if (boundary.length >= 2 && boundary[0]!.top < before &&
+            boundary[boundary.length - 1]!.top >= before) return hint;
+    }
+    while (low < high) {
+        const mid = low + Math.floor((high - low) / 2);
+        range.setStart(node, mid);
+        range.setEnd(node, mid + 1);
+        let box = range.getClientRects()[0];
+        // Collapsed whitespace may have no box at all. Anchor the decision
+        // on its next visible character instead of abandoning the search.
+        if ((!box || !box.height) && /[ \n\t\r]/.test(text[mid]!)) {
+            // Discard this entire run from subsequent probes. Otherwise a
+            // long run ending at the next row can be rescanned at each step.
+            let next = mid + 1;
+            while (next < high && /[ \n\t\r]/.test(text[next]!)) next++;
+            if (next === high) {
+                high = mid;
+                continue;
+            }
+            range.setStart(node, next);
+            range.setEnd(node, next + 1);
+            box = range.getClientRects()[0];
+            if (box?.height && box.top < before) {
+                low = next + 1;
+                continue;
+            }
+        }
+        if (!box || !box.height) return start;
+        if (box.top < before) low = mid + 1;
+        else high = mid;
+    }
+    while (low < end && /[ \n\t\r]/.test(text[low]!)) low++;
+    if (low === start || low >= end) return start;
+    // For wrapping within a token, ensure the previous code unit
+    // belongs to a different row, even for multi-unit graphemes.
+    if (/[ \n\t\r]/.test(text[low - 1]!)) return low;
+    range.setStart(node, low - 1);
+    range.setEnd(node, low);
+    const previous = range.getClientRects()[0];
+    return previous && previous.top < before ? low : start;
+}
+
+function textFragments(
+    range: Range, node: Node, text: string, start: number, end: number, clipTop: number, clipBottom: number,
+    element: Element, style: CSSStyleDeclaration,
+): DOMRectList | undefined {
+    range.setStart(node, start);
+    let length = end - start;
+    if (length > 8192 && range.getClientRects && canBoundTextRange(element, style)) {
+        // Bound the number of native layout queries even when scrolled deep
+        // into the block. The last probed line may be partial, so require
+        // lookahead beyond the same margin used by collectTextRows.
+        for (let span = 1024; span < length / 2 && span <= 16384; span *= 4) {
+            range.setEnd(node, start + span);
+            const rects = range.getClientRects();
+            if (rects.length < 2) break;
+            const last = rects[rects.length - 1]!;
+            if (last.top > clipBottom + Math.max(last.height, 16)) return rects;
+            if (span === 1024 && last.top < clipTop - (style.whiteSpace === "normal" ? 64 : 4096) &&
+                (style.whiteSpace === "normal" || style.whiteSpace === "pre" ||
+                    style.whiteSpace === "pre-line" || style.whiteSpace === "pre-wrap" ||
+                    style.whiteSpace === "break-spaces") &&
+                style.direction === "ltr" && style.textTransform === "none") {
+                const offset = findTextStart(range, node, text, start, end,
+                    clipTop - Math.max(64, 4 * last.height), style.whiteSpace !== "normal");
+                if (offset > start && style.whiteSpace === "normal") lastTextOffset.set(node, offset);
+                start = offset;
+                range.setStart(node, start);
+                length = end - start;
+            }
+        }
+    }
+    range.setEnd(node, end);
+    return range.getClientRects?.();
+}
+
+// Ranges report fragments, including zero-width line breaks and sometimes
+// separate runs for spaces. Merge adjacent boxes on the same baseline, keeping
+// the standalone zero-width box of a blank line. Avoid copying unfragmented rows.
+function collectTextRows(rects: DOMRectList, clipBottom: number, hardBreaks?: number[]) {
     const first = rects[0]!;
     let { left, top, right, bottom } = first;
+    let row: TextBounds = first;
+    if (first.width === 0) hardBreaks?.push(1);
+    let merged: TextBounds[] | undefined;
+    let visibleEnd = top <= clipBottom + Math.max(first.height, 16) ? 1 : 0;
     for (let index = 1; index < rects.length; index++) {
-        const line = rects[index]!;
-        left = Math.min(left, line.left);
-        top = Math.min(top, line.top);
-        right = Math.max(right, line.right);
-        bottom = Math.max(bottom, line.bottom);
+        const box = rects[index]!;
+        left = Math.min(left, box.left);
+        top = Math.min(top, box.top);
+        right = Math.max(right, box.right);
+        bottom = Math.max(bottom, box.bottom);
+        if (box.top === row.top && box.height === row.height &&
+            box.left <= row.left + row.width + 0.5 && box.right >= row.left - 0.5) {
+            merged ??= Array.prototype.slice.call(rects, 0, index) as TextBounds[];
+            const x = Math.min(row.left, box.left);
+            const end = Math.max(row.left + row.width, box.right);
+            if (x !== row.left || end !== row.left + row.width) {
+                row = { left: x, top: row.top, width: end - x, height: row.height };
+                merged[merged.length - 1] = row;
+            }
+        } else {
+            row = box;
+            merged?.push(box);
+            if (box.top <= clipBottom + Math.max(box.height, 16)) visibleEnd = merged?.length ?? index + 1;
+        }
+        if (box.width === 0) hardBreaks?.push(merged?.length ?? index + 1);
     }
-    return { left, top, width: right - left, height: bottom - top };
+    return { left, top, width: right - left, height: bottom - top, rows: merged ?? rects, visibleEnd };
 }
 
 function isTextBackgroundClip(style: CSSStyleDeclaration): boolean {
@@ -1682,7 +2088,7 @@ function resolveObjectPositionOffsetPx(token: string, axisSize: number, contentS
     return freeSpace * 0.5;
 }
 
-function drawMediaElementFitted(
+export function drawMediaElementFitted(
     ctx: CanvasRenderingContext2D,
     media: HTMLImageElement | HTMLVideoElement,
     natW: number,
@@ -1738,16 +2144,14 @@ function drawMediaElementFitted(
     ctx.drawImage(media, -drawW * 0.5 + offsetLeft, -drawH * 0.5 + offsetTop, renderedW, renderedH);
 }
 
-interface SvgRasterEntry {
+interface SvgRasterEntry extends SceneImageEntry {
     hash: string;
     rawKey: string | null;
+    hasForeignContent: boolean;
     widthPx: number;
     heightPx: number;
     color: string;
     themeEpoch: number;
-    image: HTMLImageElement | null;
-    status: "loading" | "ready" | "error";
-    listeners: Set<() => void>;
 }
 
 const svgRasterCache = new WeakMap<SVGSVGElement, SvgRasterEntry>();
@@ -1775,12 +2179,16 @@ function drawInlineSvgElement(
         return;
     }
 
-    const existing = svgRasterCache.get(svgEl);
+    const cached = svgRasterCache.get(svgEl);
+    const existing = cached && !canRetryImage(cached) ? cached : undefined;
     const colorStr = style.color || "";
     const themeEpoch = getSceneThemeEpoch();
     if (
         useObservedSvgDirty &&
         existing &&
+        // HTML descendants of foreignObject have no ownerSVGElement. Their
+        // mutations schedule a frame but cannot mark this root via the SVG chain.
+        !existing.hasForeignContent &&
         !dirtySvgs.has(svgEl) &&
         existing.widthPx === widthPx &&
         existing.heightPx === heightPx &&
@@ -1792,13 +2200,14 @@ function drawInlineSvgElement(
                 ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
             } catch {
             }
-        } else if (existing.status === "loading" && onAsyncReady) {
-            existing.listeners.add(onAsyncReady);
+        } else if (existing.status === "loading") {
+            watchSceneImage(existing, onAsyncReady);
         }
         return;
     }
 
-    const rawHtml = typeof svgEl.outerHTML === "string" ? svgEl.outerHTML : null;
+    const markup = svgEl.outerHTML;
+    const rawHtml = typeof markup === "string" ? markup : null;
     const rawKey = rawHtml !== null ? `${widthPx}x${heightPx}|${colorStr}|${rawHtml}` : null;
     if (existing && rawKey !== null && existing.rawKey === rawKey && (!useObservedSvgDirty || existing.themeEpoch === themeEpoch)) {
         dirtySvgs.delete(svgEl);
@@ -1807,8 +2216,8 @@ function drawInlineSvgElement(
                 ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
             } catch {
             }
-        } else if (existing.status === "loading" && onAsyncReady) {
-            existing.listeners.add(onAsyncReady);
+        } else if (existing.status === "loading") {
+            watchSceneImage(existing, onAsyncReady);
         }
         return;
     }
@@ -1821,6 +2230,12 @@ function drawInlineSvgElement(
         }
         clone.setAttribute("width", String(widthPx));
         clone.setAttribute("height", String(heightPx));
+        // The canvas compositor already paints the root box and applies its
+        // opacity. Preserve paint and opacity on descendants inside the image.
+        clone.style.setProperty("opacity", "1", "important");
+        clone.style.setProperty("background", "none", "important");
+        clone.style.setProperty("box-shadow", "none", "important");
+        clone.style.setProperty("border", "none", "important");
         if (colorStr && !clone.style.color) {
             clone.style.color = colorStr;
         }
@@ -1843,17 +2258,21 @@ function drawInlineSvgElement(
                 ctx.drawImage(existing.image, leftPx, topPx, widthPx, heightPx);
             } catch {
             }
-        } else if (existing.status === "loading" && onAsyncReady) {
-            existing.listeners.add(onAsyncReady);
+        } else if (existing.status === "loading") {
+            watchSceneImage(existing, onAsyncReady);
         }
         return;
     }
 
+    // A different serialization supersedes the pending raster for this node.
+    existing?.cancel?.();
+    const hasForeignContent = serialized.includes("foreignObject");
     const pooledDecoded = decodedSvgImageCache.get(hash);
     if (pooledDecoded && pooledDecoded.complete && pooledDecoded.naturalWidth > 0 && pooledDecoded.naturalHeight > 0) {
         svgRasterCache.set(svgEl, {
             hash,
             rawKey,
+            hasForeignContent,
             widthPx,
             heightPx,
             color: colorStr,
@@ -1869,53 +2288,26 @@ function drawInlineSvgElement(
         return;
     }
 
-    const listeners = new Set<() => void>();
-    if (onAsyncReady) listeners.add(onAsyncReady);
     const entry: SvgRasterEntry = {
         hash,
         rawKey,
+        hasForeignContent,
         widthPx,
         heightPx,
         color: colorStr,
         themeEpoch,
         image: null,
         status: "loading",
-        listeners,
+        listeners: new Set(),
     };
+    watchSceneImage(entry, onAsyncReady);
     svgRasterCache.set(svgEl, entry);
-
-    const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
-    const blobUrl = URL.createObjectURL(blob);
-    const img = new Image();
-    const finalize = (success: boolean) => {
-        img.onload = null;
-        img.onerror = null;
-        if (typeof URL.revokeObjectURL === "function") {
-            try {
-                URL.revokeObjectURL(blobUrl);
-            } catch {
-            }
-        }
-        if (svgRasterCache.get(svgEl) !== entry) {
-            entry.listeners.clear();
-            return;
-        }
-        const pendingListeners = Array.from(entry.listeners);
-        entry.listeners.clear();
-        if (success && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            entry.image = img;
-            entry.status = "ready";
-            decodedSvgImageCache.set(hash, img);
-            for (let idx = 0; idx < pendingListeners.length; idx++) {
-                pendingListeners[idx]!();
-            }
-        } else {
-            entry.status = "error";
-        }
-    };
-    img.onload = () => finalize(true);
-    img.onerror = () => finalize(false);
-    img.src = blobUrl;
+    loadSceneImage(
+        entry,
+        serialized,
+        () => svgRasterCache.get(svgEl) === entry,
+        image => decodedSvgImageCache.set(hash, image),
+    );
 }
 
 function intersectsClipBounds(
@@ -1959,6 +2351,18 @@ export function resolveCaptureDimensions(
     radius?: number,
     sharpness?: number,
 ): { texWidth: number; texHeight: number } {
+    return fitCaptureDimensions(sourceWidth, sourceHeight, requestedPixelRatio, radius, sharpness);
+}
+
+function fitCaptureDimensions(
+    sourceWidth: number, sourceHeight: number, requestedPixelRatio?: number,
+    radius?: number, sharpness?: number, doc?: Document, explicitFloor = 0,
+): { texWidth: number; texHeight: number } {
+    if (!Number.isFinite(sourceWidth) || !Number.isFinite(sourceHeight) ||
+        sourceWidth < 0 || sourceHeight < 0 || sourceWidth > Number.MAX_SAFE_INTEGER ||
+        sourceHeight > Number.MAX_SAFE_INTEGER) {
+        throw new RangeError("Capture dimensions must be non-negative finite CSS sizes within the safe numeric range");
+    }
     const hasExplicitPixelRatio =
         typeof requestedPixelRatio === "number" &&
         Number.isFinite(requestedPixelRatio) &&
@@ -1985,12 +2389,9 @@ export function resolveCaptureDimensions(
         };
     }
 
-    const autoDpr = automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE);
     const dprScale = hasExplicitPixelRatio
         ? Math.min(4, Math.max(0.5, requestedPixelRatio!))
-        : safeSharpness > 0
-          ? resolveSharpnessPixelRatio(safeSharpness, autoDpr)
-          : autoDpr;
+        : automaticCaptureScale(safeSharpness, doc);
     const smallMemory = useSmallMemoryBudget();
     const maxDim =
         safeSharpness > 0
@@ -2013,10 +2414,22 @@ export function resolveCaptureDimensions(
     const dimScale = maxDim / Math.max(desiredW, desiredH);
     const areaScale = Math.sqrt(maxArea / Math.max(1, desiredW * desiredH));
     const fitScale = Math.min(1, dimScale, areaScale);
-    return {
-        texWidth: Math.max(2, Math.round(desiredW * fitScale)),
-        texHeight: Math.max(2, Math.round(desiredH * fitScale)),
-    };
+    const width = desiredW * fitScale;
+    const height = desiredH * fitScale;
+    let texWidth = Math.max(2, Math.round(width));
+    let texHeight = Math.max(2, Math.round(height));
+    // Independent rounding can exceed the hard area budget by a pixel row.
+    if (texWidth * texHeight > maxArea) {
+        texWidth = Math.floor(width);
+        texHeight = Math.floor(height);
+    }
+    // An explicit lease can fit more pixels under a different area or
+    // dimension cap, even when its requested scale is lower.
+    if (explicitFloor && (!hasExplicitPixelRatio || safeSharpness)) {
+        const fixed = resolveCaptureDimensions(sourceWidth, sourceHeight, explicitFloor);
+        if (fixed.texWidth * fixed.texHeight > texWidth * texHeight) return fixed;
+    }
+    return { texWidth, texHeight };
 }
 
 function isOpaqueBackground(color: string | undefined): boolean {
@@ -2048,24 +2461,26 @@ function isDarkColorScheme(source: HTMLElement, rootStyle: CSSStyleDeclaration):
     if (ancestorTheme === "light") return false;
     if (source.classList.contains("dark")) return true;
     if (source.classList.contains("light")) return false;
-    if (typeof document !== "undefined") {
-        const docEl = document.documentElement;
-        const docScheme = (window.getComputedStyle(docEl).colorScheme || "").toLowerCase();
+    const doc = source.ownerDocument;
+    const view = doc.defaultView ?? window;
+    if (doc.documentElement) {
+        const docEl = doc.documentElement;
+        const docScheme = (view.getComputedStyle(docEl).colorScheme || "").toLowerCase();
         if (docScheme.includes("dark") && !docScheme.startsWith("light")) return true;
         if (docScheme.startsWith("light") && !docScheme.includes("dark")) return false;
         if (
             docEl.classList.contains("dark") ||
             docEl.getAttribute("data-theme") === "dark" ||
-            document.body?.classList.contains("dark") ||
-            document.body?.getAttribute("data-theme") === "dark"
+            doc.body?.classList.contains("dark") ||
+            doc.body?.getAttribute("data-theme") === "dark"
         ) {
             return true;
         }
         if (
             docEl.classList.contains("light") ||
             docEl.getAttribute("data-theme") === "light" ||
-            document.body?.classList.contains("light") ||
-            document.body?.getAttribute("data-theme") === "light"
+            doc.body?.classList.contains("light") ||
+            doc.body?.getAttribute("data-theme") === "light"
         ) {
             return false;
         }
@@ -2075,14 +2490,18 @@ function isDarkColorScheme(source: HTMLElement, rootStyle: CSSStyleDeclaration):
         if (inkLuma < 0.35) return false;
         if (inkLuma > 0.65) return true;
     }
-    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-        cachedDarkColorSchemeQuery ??= window.matchMedia("(prefers-color-scheme: dark)");
-        return Boolean(cachedDarkColorSchemeQuery?.matches);
+    if (typeof view.matchMedia === "function") {
+        let query = darkSchemeQueries.get(doc);
+        if (!query) {
+            query = view.matchMedia("(prefers-color-scheme: dark)");
+            darkSchemeQueries.set(doc, query);
+        }
+        return query.matches;
     }
     return false;
 }
 
-let cachedDarkColorSchemeQuery: MediaQueryList | null | undefined;
+const darkSchemeQueries = new WeakMap<Document, MediaQueryList>();
 
 export interface CaptureBackdropSource {
     canvas: HTMLCanvasElement;
@@ -2100,7 +2519,126 @@ export function captureDomToCanvas(
     sharpness?: number,
     useObservedSvgDirty = false,
 ): boolean {
+    return rasterizeScene(source, canvas, range, pixelRatio, radius, backdropOverride,
+        onAsyncAssetReady, sharpness, useObservedSvgDirty);
+}
+
+function needsOpacityGroup(element: Element, style: CSSStyleDeclaration, visible: boolean): boolean {
+    const first = element.firstElementChild;
+    const tag = element.tagName;
+    const media = tag === "CANVAS" || tag === "IMG" || tag === "VIDEO" || isSvgRoot(element);
+    // Replaced content can overlap its own background even without child nodes.
+    if (!media && first?.nextElementSibling) return true;
+    // A wrapper with a single child and no paint of its own can pass alpha through.
+    if (!visible) return false;
+    if (!media && element.firstChild !== element.lastChild) return true;
+    const color = style.backgroundColor;
+    const solid = color && color !== "rgba(0, 0, 0, 0)" && color !== "transparent";
+    const image = style.backgroundImage;
+    const hasImage = image && image !== "none";
+    // Even an empty leaf can paint over itself (border, shadows or stacked fills).
+    if (media || element.firstChild) {
+        if (solid || hasImage) return true;
+    } else if (hasImage && (solid || getCachedBackgroundLayers(image).length > 1)) {
+        return true;
+    }
+    return Boolean(
+        (style.boxShadow && style.boxShadow !== "none") ||
+        Number.parseFloat(style.borderTopWidth) || Number.parseFloat(style.borderRightWidth) ||
+        Number.parseFloat(style.borderBottomWidth) || Number.parseFloat(style.borderLeftWidth)
+    );
+}
+
+interface OpacityLayer {
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+    x: number;
+    y: number;
+    alpha: number;
+    inherited: number;
+    cumulative: number;
+}
+
+// Reuse one transparent surface per active depth within this paint only.
+// The clip, not the element box, bounds descendants with visible overflow.
+function prepareOpacityLayer(
+    layers: OpacityLayer[], depth: number, destination: CanvasRenderingContext2D,
+    x: number, y: number, width: number, height: number,
+): OpacityLayer | null {
+    if (depth >= 4 || !(width > 0 && height > 0)) return null;
+    let pixels = width * height;
+    for (let i = 0; i < layers.length; i++) {
+        if (i !== depth) pixels += layers[i].canvas.width * layers[i].canvas.height;
+    }
+    const budget = useSmallMemoryBudget() ? 2 * SMALL_SCENE_DIMENSION ** 2 : 2 * MAX_CAPTURE_AREA;
+    // Idle surfaces from a previous, deeper subtree must not crowd out this group.
+    while (pixels > budget && layers.length > depth + 1) {
+        const idle = layers.pop()!.canvas;
+        pixels -= idle.width * idle.height;
+        resizeCanvas(idle, 0, 0);
+    }
+    if (pixels > budget) return null;
+    let layer = layers[depth];
+    if (!layer) {
+        const canvas = destination.canvas?.ownerDocument?.createElement("canvas");
+        if (!canvas) return null;
+        let ctx: CanvasRenderingContext2D | null;
+        try {
+            ctx = canvas.getContext("2d");
+        } catch {
+            return null;
+        }
+        if (!ctx || ctx === destination || layers.some(item => item.ctx === ctx)) return null;
+        layer = { canvas, ctx, x, y, alpha: 1, inherited: 1, cumulative: 1 };
+        layers.push(layer);
+    }
+    const { canvas, ctx } = layer;
+    if (canvas.width === width && canvas.height === height) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+    } else {
+        resizeCanvas(canvas, width, height);
+    }
+    layer.x = x;
+    layer.y = y;
+    return layer;
+}
+
+interface SourceSize {
+    width: number;
+    height: number;
+}
+
+function rasterizeScene(
+    ...args: [...Parameters<typeof captureDomToCanvas>, canPaint?: () => boolean, explicitFloor?: number, size?: SourceSize]
+): boolean {
+    const layers: OpacityLayer[] = [];
+    try {
+        return paintScene(layers, ...args);
+    } finally {
+        for (const layer of layers) resizeCanvas(layer.canvas, 0, 0);
+    }
+}
+
+function paintScene(
+    layers: OpacityLayer[],
+    source: HTMLElement,
+    canvas: HTMLCanvasElement,
+    range: Range,
+    pixelRatio?: number,
+    radius?: number,
+    backdropOverride?: CaptureBackdropSource | null,
+    onAsyncAssetReady?: () => void,
+    sharpness?: number,
+    useObservedSvgDirty = false,
+    canPaint?: () => boolean,
+    explicitFloor = 0,
+    size?: SourceSize,
+): boolean {
+    const imageFrame = beginImageFrame(canvas, onAsyncAssetReady);
     const sourceRect = source.getBoundingClientRect();
+    // A synchronous layout hook can release the canvas before we resize it.
+    if (canPaint && !canPaint()) return false;
     if (sourceRect.width < 2 || sourceRect.height < 2) return false;
     const overrideElement = backdropOverride?.element;
     const overrideRect =
@@ -2111,21 +2649,23 @@ export function captureDomToCanvas(
             ? overrideElement.getBoundingClientRect()
             : null;
 
-    const { texWidth, texHeight } = resolveCaptureDimensions(
-        sourceRect.width,
-        sourceRect.height,
-        pixelRatio,
-        radius,
-        sharpness,
+    if (size) {
+        size.width = sourceRect.width;
+        size.height = sourceRect.height;
+    }
+    const { texWidth, texHeight } = fitCaptureDimensions(
+        sourceRect.width, sourceRect.height, pixelRatio, radius, sharpness, source.ownerDocument, explicitFloor,
     );
     resizeCanvas(canvas, texWidth, texHeight);
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return false;
+    const destination = canvas.getContext("2d");
+    if (!destination) return false;
+    let ctx = destination;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
 
-    const rootStyle = window.getComputedStyle(source);
+    const view = source.ownerDocument.defaultView ?? window;
+    const rootStyle = view.getComputedStyle(source);
     const backdropLayers: Array<{
         element: HTMLElement;
         bgColor: string;
@@ -2135,7 +2675,11 @@ export function captureDomToCanvas(
     let cursor: HTMLElement | null = source;
     let foundOpaque = false;
     while (cursor) {
-        const style = cursor === source ? rootStyle : window.getComputedStyle(cursor);
+        const style = cursor === source ? rootStyle : view.getComputedStyle(cursor);
+        if (style.visibility === "hidden" || style.visibility === "collapse") {
+            cursor = cursor.parentElement;
+            continue;
+        }
         const bgColor = style.backgroundColor;
         const bgImage = style.backgroundImage;
         const hasBgColor = Boolean(
@@ -2196,6 +2740,7 @@ export function captureDomToCanvas(
                 0,
                 layer.style,
                 onAsyncAssetReady,
+                imageFrame,
             );
         }
     }
@@ -2247,6 +2792,8 @@ export function captureDomToCanvas(
     let clipMaxX = sourceRect.width;
     let clipMaxY = sourceRect.height;
     let currentOpacity = 1;
+    let depth = 0;
+    let groupOpacity = 1;
     let textLayouts: SceneTextLayouts | null | undefined;
     let activeTextFont = "";
     let activeTextLetterSpacing: string | null = null;
@@ -2254,6 +2801,13 @@ export function captureDomToCanvas(
     let activeTextBaseline = "";
     let activeTextFill: string | CanvasGradient | CanvasPattern | null = null;
     let activeGlobalAlpha = -1;
+
+    const resetPaintState = () => {
+        activeGlobalAlpha = -1;
+        activeTextFont = activeTextAlign = activeTextBaseline = "";
+        activeTextLetterSpacing = activeTextFill = null;
+        textLayouts = undefined;
+    };
 
     const clipTextStateStack: Array<
         [number, string, string | null, string, string, string | CanvasGradient | CanvasPattern | null]
@@ -2271,11 +2825,29 @@ export function captureDomToCanvas(
 
     const POP_CLIP_SENTINEL = 0 as const;
     const POP_OPACITY_SENTINEL = 1 as const;
-    const stack: Array<Element | typeof POP_CLIP_SENTINEL | typeof POP_OPACITY_SENTINEL> = [source];
+    const POP_GROUP_SENTINEL = 2 as const;
+    const stack: Array<Element | typeof POP_CLIP_SENTINEL | typeof POP_OPACITY_SENTINEL | typeof POP_GROUP_SENTINEL> = [source];
     const clipRestoreBounds: number[] = [];
     const opacityRestoreStack: number[] = [];
     while (stack.length > 0) {
         const entry = stack.pop()!;
+        if (entry === POP_GROUP_SENTINEL) {
+            const group = layers[--depth];
+            const parent = layers[depth - 1];
+            ctx = parent?.ctx ?? destination;
+            ctx.save();
+            try {
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.globalAlpha = group.alpha;
+                ctx.drawImage(group.canvas, group.x - (parent?.x ?? 0), group.y - (parent?.y ?? 0));
+            } finally {
+                ctx.restore();
+            }
+            currentOpacity = group.inherited;
+            groupOpacity = group.cumulative;
+            resetPaintState();
+            continue;
+        }
         if (entry === POP_CLIP_SENTINEL) {
             ctx.restore();
             const restoredText = clipTextStateStack.pop();
@@ -2315,17 +2887,92 @@ export function captureDomToCanvas(
             }
         }
 
-        const style = element === source ? rootStyle : window.getComputedStyle(element);
+        const style = element === source ? rootStyle : view.getComputedStyle(element);
         if (style.display === "none") continue;
         const rawOwnOpacity = element === source ? 1 : Number.parseFloat(style.opacity || "1");
         const ownOpacity = Number.isFinite(rawOwnOpacity) ? Math.min(1, Math.max(0, rawOwnOpacity)) : 1;
-        const opacity = currentOpacity * ownOpacity;
-        if (element !== source && (style.visibility === "hidden" || !(opacity > 0.01))) continue;
+        let opacity = currentOpacity * ownOpacity;
+        if (!(groupOpacity * opacity > 0.01)) continue;
+        // Visibility is inherited but descendants can override it. Keep clipping
+        // and opacity on hidden containers without drawing their own box or text.
+        const visible = style.visibility !== "hidden" && style.visibility !== "collapse";
+        if (!visible && !element.firstElementChild) continue;
 
         let elementRect = element === source ? sourceRect : undefined;
+        const hasChildNodes = element.firstChild !== null;
+
+        let clipsX = false;
+        let clipsY = false;
+        let clipsOverflow = false;
+        let clippedNextMinX = clipMinX;
+        let clippedNextMinY = clipMinY;
+        let clippedNextMaxX = clipMaxX;
+        let clippedNextMaxY = clipMaxY;
+        if (element !== source && (hasChildNodes || tagName === "IMG" || tagName === "VIDEO" ||
+            tagName === "CANVAS" || tagName === "svg" || tagName === "SVG")) {
+            const overflow = style.overflow || "";
+            const overflowSeparator = overflow.indexOf(" ");
+            clipsX = isOverflowClipped(
+                style.overflowX || (overflowSeparator < 0 ? overflow : overflow.slice(0, overflowSeparator)),
+            );
+            clipsY = isOverflowClipped(
+                style.overflowY || (overflowSeparator < 0 ? overflow : overflow.slice(overflowSeparator + 1)),
+            );
+            clipsOverflow = clipsX || clipsY;
+            if (clipsOverflow) {
+                const clipRect = elementRect ??= element.getBoundingClientRect();
+                const clipLeft = clipRect.left - sourceRect.left;
+                const clipTop = clipRect.top - sourceRect.top;
+                if (clipsX) {
+                    clippedNextMinX = Math.max(clipMinX, clipLeft);
+                    clippedNextMaxX = Math.min(clipMaxX, clipLeft + clipRect.width);
+                }
+                if (clipsY) {
+                    clippedNextMinY = Math.max(clipMinY, clipTop);
+                    clippedNextMaxY = Math.min(clipMaxY, clipTop + clipRect.height);
+                }
+            }
+        }
+
+        // Transparent single-child wrappers can defer isolation to this node.
+        if (opacity < 1 && needsOpacityGroup(element, style, visible)) {
+            // Overflow clips descendants, but a shadow or filter can extend
+            // the group's own paint beyond its border. Keep the parent clip then.
+            const bounded = (clipsOverflow || !hasChildNodes) &&
+                (!style.boxShadow || style.boxShadow === "none") && (!style.filter || style.filter === "none");
+            if (bounded && !hasChildNodes) {
+                const box = elementRect ??= element.getBoundingClientRect();
+                const left = box.left - sourceRect.left;
+                const top = box.top - sourceRect.top;
+                clippedNextMinX = Math.max(clipMinX, left);
+                clippedNextMinY = Math.max(clipMinY, top);
+                clippedNextMaxX = Math.min(clipMaxX, left + box.width);
+                clippedNextMaxY = Math.min(clipMaxY, top + box.height);
+            }
+            const x = Math.floor((bounded ? clippedNextMinX : clipMinX) * scaleX);
+            const y = Math.floor((bounded ? clippedNextMinY : clipMinY) * scaleY);
+            const right = Math.ceil((bounded ? clippedNextMaxX : clipMaxX) * scaleX);
+            const bottom = Math.ceil((bounded ? clippedNextMaxY : clipMaxY) * scaleY);
+            const group = prepareOpacityLayer(layers, depth, destination, x, y,
+                Math.min(texWidth, right) - x, Math.min(texHeight, bottom) - y);
+            if (group) {
+                group.alpha = opacity;
+                group.inherited = currentOpacity;
+                group.cumulative = groupOpacity;
+                groupOpacity *= opacity;
+                currentOpacity = opacity = 1;
+                depth++;
+                stack.push(POP_GROUP_SENTINEL);
+                ctx = group.ctx;
+                ctx.setTransform(scaleX, 0, 0, scaleY, -x, -y);
+                ctx.imageSmoothingQuality = "high";
+                resetPaintState();
+            }
+        }
+
         let elementCornerRadii: CornerRadii | undefined;
 
-        if (element !== source) {
+        if (visible && element !== source) {
             const bgColor = style.backgroundColor;
             const bgImage = style.backgroundImage;
             const boxShadowRaw = style.boxShadow;
@@ -2462,6 +3109,7 @@ export function captureDomToCanvas(
                                 cornerRadii,
                                 style,
                                 onAsyncAssetReady,
+                                imageFrame,
                             );
                         }
                         if (hasInsetShadow) {
@@ -2476,21 +3124,16 @@ export function captureDomToCanvas(
             }
         }
 
-        const isInlineSvg =
-            (tagName === "svg" || tagName === "SVG") &&
-            typeof SVGSVGElement !== "undefined" &&
-            element instanceof SVGSVGElement;
-        const isCanvasEl =
-            tagName === "CANVAS" &&
-            typeof HTMLCanvasElement !== "undefined" &&
-            element instanceof HTMLCanvasElement;
-        const isVideoEl =
-            tagName === "VIDEO" &&
-            typeof HTMLVideoElement !== "undefined" &&
-            element instanceof HTMLVideoElement;
+        if (style.contentVisibility === "hidden") continue;
+
+        // Adopted nodes retain their creation realm's prototype.
+        const isInlineSvg = (tagName === "svg" || tagName === "SVG") && isSvgRoot(element);
+        const isCanvasEl = tagName === "CANVAS" && isHtmlMedia(element, "canvas");
+        const isVideoEl = tagName === "VIDEO" && isHtmlMedia(element, "video");
+        if (!visible && (isInlineSvg || isCanvasEl || isVideoEl)) continue;
         const readyImg =
-            tagName === "IMG" &&
-            element instanceof HTMLImageElement &&
+            visible && tagName === "IMG" &&
+            isHtmlMedia(element, "img") &&
             element.complete &&
             element.naturalWidth > 0
                 ? element
@@ -2504,41 +3147,8 @@ export function captureDomToCanvas(
                 ? element
                 : null;
         const readyMedia = readyImg ?? readyVideo;
-        const hasChildNodes = element.firstChild !== null;
-
-        let clipsX = false;
-        let clipsY = false;
-        let clipsOverflow = false;
-        let clippedNextMinX = clipMinX;
-        let clippedNextMinY = clipMinY;
-        let clippedNextMaxX = clipMaxX;
-        let clippedNextMaxY = clipMaxY;
-        if (element !== source && (hasChildNodes || readyMedia || isInlineSvg || isCanvasEl)) {
-            const overflow = style.overflow || "";
-            const overflowSeparator = overflow.indexOf(" ");
-            clipsX = isOverflowClipped(
-                style.overflowX || (overflowSeparator < 0 ? overflow : overflow.slice(0, overflowSeparator)),
-            );
-            clipsY = isOverflowClipped(
-                style.overflowY || (overflowSeparator < 0 ? overflow : overflow.slice(overflowSeparator + 1)),
-            );
-            clipsOverflow = clipsX || clipsY;
-            if (clipsOverflow) {
-                const clipRect = elementRect ??= element.getBoundingClientRect();
-                const clipLeft = clipRect.left - sourceRect.left;
-                const clipTop = clipRect.top - sourceRect.top;
-                if (clipsX) {
-                    clippedNextMinX = Math.max(clipMinX, clipLeft);
-                    clippedNextMaxX = Math.min(clipMaxX, clipLeft + clipRect.width);
-                }
-                if (clipsY) {
-                    clippedNextMinY = Math.max(clipMinY, clipTop);
-                    clippedNextMaxY = Math.min(clipMaxY, clipTop + clipRect.height);
-                }
-                if (clippedNextMaxX <= clippedNextMinX || clippedNextMaxY <= clippedNextMinY) {
-                    continue;
-                }
-            }
+        if (clipsOverflow && (clippedNextMaxX <= clippedNextMinX || clippedNextMaxY <= clippedNextMinY)) {
+            continue;
         }
 
         if (readyMedia) {
@@ -2547,7 +3157,7 @@ export function captureDomToCanvas(
                 const mediaUrl = readyImg.currentSrc || readyImg.src || "";
                 if (!hasCorsAttribute(readyImg) && isCrossOriginMediaUrl(mediaUrl, source.ownerDocument)) {
                     const baseUrl = (canvas.ownerDocument ?? source.ownerDocument ?? document).baseURI;
-                    drawMediaTarget = resolveCorsSafeImage(mediaUrl, baseUrl, onAsyncAssetReady);
+                    drawMediaTarget = resolveCorsSafeImage(mediaUrl, baseUrl, imageFrame, onAsyncAssetReady);
                 }
             } else if (readyVideo) {
                 const mediaUrl = readyVideo.currentSrc || readyVideo.src || "";
@@ -2636,6 +3246,7 @@ export function captureDomToCanvas(
             }
         } else if (isInlineSvg) {
             const svgRect = elementRect ??= element.getBoundingClientRect();
+            if (canPaint && !canPaint()) return false;
             const svgLeft = svgRect.left - sourceRect.left;
             const svgTop = svgRect.top - sourceRect.top;
             if (
@@ -2766,7 +3377,7 @@ export function captureDomToCanvas(
             let elementLetterSpacing: string | undefined;
             let elementTextTransform: string | undefined;
             let elementWhiteSpace: string | undefined;
-            for (let node = element.firstChild; node; node = node.nextSibling) {
+            for (let node = visible ? element.firstChild : null; node; node = node.nextSibling) {
                 if (node.nodeType !== Node.TEXT_NODE || !node.textContent) continue;
                 const rawText = node.textContent;
                 let start = 0;
@@ -2775,10 +3386,30 @@ export function captureDomToCanvas(
                 if (start === end) continue;
                 while (end > start && rawText.charCodeAt(end - 1) <= 32) end--;
 
-                range.setStart(node, start);
-                range.setEnd(node, end);
-                const rects = range.getClientRects?.();
-                const textRect = rects ? getTextBounds(rects) : range.getBoundingClientRect?.();
+                const clipBottom = sourceRect.top + clipMaxY;
+                const initialStart = start;
+                const fragments = textFragments(range, node, rawText, start, end,
+                    sourceRect.top + clipMinY, clipBottom, element, style);
+                if (range.startContainer === node) start = range.startOffset;
+                // A preserved line break has a zero-width fragment. Accept these
+                // markers only when they match every newline in the measured
+                // range. Some engines also emit zero-width spaces or omit breaks.
+                elementWhiteSpace ??= style.whiteSpace;
+                let hardBreaks: number[] | undefined;
+                if (fragments && fragments.length > 1 && (elementWhiteSpace === "pre-line" ||
+                    elementWhiteSpace === "pre-wrap" || elementWhiteSpace === "break-spaces")) {
+                    hardBreaks = [];
+                }
+                const block = fragments && fragments.length > 1
+                    ? collectTextRows(fragments, clipBottom, hardBreaks) : undefined;
+                if (hardBreaks) {
+                    const measured = rawText.slice(start, range.endContainer === node ? range.endOffset : end);
+                    let count = 0;
+                    for (let i = measured.indexOf("\n"); i !== -1; i = measured.indexOf("\n", i + 1)) count++;
+                    if (!count || count !== hardBreaks.length) hardBreaks = undefined;
+                }
+                const rects = block?.rows ?? fragments;
+                const textRect = block ?? (fragments ? fragments[0] : range.getBoundingClientRect?.());
                 if (!textRect) continue;
                 const textLeft = textRect.left - sourceRect.left;
                 const textTop = textRect.top - sourceRect.top;
@@ -2826,32 +3457,19 @@ export function captureDomToCanvas(
                     activeTextAlign = "left";
                 }
                 if (!rects || rects.length === 1) {
-                    elementWhiteSpace ??= style.whiteSpace;
                     const singleLineContent =
                         elementWhiteSpace === "pre" ||
                         elementWhiteSpace === "pre-wrap" ||
                         elementWhiteSpace === "break-spaces"
                             ? content
-                            : content.replace(/\s+/g, " ");
+                            : content.replace(/[ \t\r\n]+/g, " ");
                     ctx.fillText(singleLineContent, textLeft, textTop + textRect.height * 0.5);
                 } else {
-                    if (textLayouts === undefined) textLayouts = prepareSceneTextLayouts(canvas, ctx);
-                    elementWhiteSpace ??= style.whiteSpace;
+                    if (textLayouts === undefined) textLayouts = prepareSceneTextLayouts(depth ? ctx.canvas : canvas, ctx);
                     const allLinesVisible = textLeft >= clipMinX && textTop >= clipMinY &&
                         textLeft + textRect.width <= clipMaxX && textTop + textRect.height <= clipMaxY;
-                    let maxVisibleLines = rects.length;
-                    if (!allLinesVisible && textTop + textRect.height > clipMaxY) {
-                        let lastVisibleIndex = rects.length - 1;
-                        while (lastVisibleIndex >= 0) {
-                            const lineRect = rects[lastVisibleIndex]!;
-                            const lineTop = lineRect.top - sourceRect.top;
-                            const margin = Math.max(lineRect.height, 16);
-                            if (lineTop <= clipMaxY + margin) break;
-                            lastVisibleIndex--;
-                        }
-                        maxVisibleLines = lastVisibleIndex + 1;
-                    }
-                    const lines = resolveWrappedTextLines(
+                    const maxVisibleLines = block?.visibleEnd ?? rects.length;
+                    let lines = resolveWrappedTextLines(
                         textLayouts,
                         ctx,
                         node,
@@ -2861,7 +3479,14 @@ export function captureDomToCanvas(
                         activeTextFont,
                         activeTextLetterSpacing,
                         maxVisibleLines,
+                        hardBreaks,
                     );
+                    if (elementWhiteSpace === "normal" && elementTextTransform === "none" &&
+                        style.direction === "ltr" && range.endContainer === node &&
+                        (start > initialStart || range.endOffset < end)) {
+                        lines = reconcileClippedTextLines(ctx, rawText.slice(start, range.endOffset),
+                            rects, lines, maxVisibleLines);
+                    }
                     const drawLimit = Math.min(lines.length, maxVisibleLines);
                     for (let index = 0; index < drawLimit; index++) {
                         const text = lines[index];
@@ -2909,32 +3534,84 @@ export function captureDomToCanvas(
     return true;
 }
 
+function isHtmlMedia<K extends "canvas" | "video" | "img">(element: Element, name: K): element is HTMLElementTagNameMap[K] {
+    return element.namespaceURI === "http://www.w3.org/1999/xhtml" && element.localName === name;
+}
+
+function isSvgRoot(element: Element): element is SVGSVGElement {
+    return element.namespaceURI === "http://www.w3.org/2000/svg" && element.localName === "svg";
+}
+
 function isSvgFilterContainer(node: Node): boolean {
     if (node.nodeType !== 1) return false;
     const element = node as Element;
-    return element.id === "svg-defs" ||
+    return element.hasAttribute("data-lg-defs") || element.id === "svg-defs" ||
         (element.localName === "svg" && element.childElementCount === 1 && element.firstElementChild?.id === "svg-defs");
 }
 
-type SceneCaptureListener = (canvas: HTMLCanvasElement, source: HTMLElement) => void;
+export type SceneCaptureListener = (canvas: HTMLCanvasElement, source: HTMLElement) => void;
 const sceneCanvasListeners = new WeakMap<HTMLCanvasElement, Set<SceneCaptureListener>>();
 
+/** Observe future publications of a borrowed capture canvas without acquiring a lease.
+ * Returns null for unmanaged or released canvases. No initial frame is replayed.
+ */
 export function subscribeSceneCanvas(
     canvas: HTMLCanvasElement,
     listener: SceneCaptureListener,
 ): (() => void) | null {
     const listeners = sceneCanvasListeners.get(canvas);
     if (!listeners) return null;
-    listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    const subscription: SceneCaptureListener = (frame, source) => listener(frame, source);
+    listeners.add(subscription);
+    return () => { listeners.delete(subscription); };
+}
+
+// Read accessors inside the same error and reentrancy boundary as the callback.
+function readCaptureQuality(raw: number | SceneCaptureQualityOptions | undefined): SceneCaptureQualityOptions {
+    if (typeof raw === "number") return { pixelRatio: raw };
+    return { pixelRatio: raw?.pixelRatio, radius: raw?.radius, sharpness: raw?.sharpness };
 }
 
 export function createSceneCaptureController(
     sourceElement: HTMLElement,
     getQualityOptions?: () => number | SceneCaptureQualityOptions | undefined,
 ): SceneCaptureController {
+    return createCaptureScheduler(sourceElement, () => readCaptureQuality(getQualityOptions?.()));
+}
+
+function notifyCapture(listener: SceneCaptureListener, canvas: HTMLCanvasElement, source: HTMLElement): void {
+    try {
+        listener(canvas, source);
+    } catch (error) {
+        console.error("[LiquidGlass] Scene capture listener failed", error);
+    }
+}
+
+interface NegotiatedQuality extends SceneCaptureQualityOptions {
+    explicitFloor?: number;
+}
+
+type QualityCheck = "upgrade" | "resize";
+interface CaptureScheduler extends SceneCaptureController {
+    readonly pendingImages: number;
+    readonly urlCount: number;
+    scheduleQualityCheck(check: QualityCheck): void;
+}
+
+interface CapturePublication {
+    latestCanvas: HTMLCanvasElement | null;
+    revision: number;
+}
+
+function createCaptureScheduler(
+    sourceElement: HTMLElement,
+    getQualityOptions: () => NegotiatedQuality | false,
+    publication: CapturePublication = { latestCanvas: null, revision: 0 },
+    initiallyActive = true,
+): CaptureScheduler {
     const listeners = new Set<SceneCaptureListener>();
-    const doc = sourceElement.ownerDocument;
+    let doc = sourceElement.ownerDocument;
+    let view = doc.defaultView ?? window;
     let captureCanvas: HTMLCanvasElement | null = doc.createElement("canvas");
     resizeCanvas(captureCanvas, 0, 0);
     sceneCanvasListeners.set(captureCanvas, listeners);
@@ -2943,19 +3620,27 @@ export function createSceneCaptureController(
     let observerDelayMs = minObserverDelayMs;
     const now = () => typeof performance !== "undefined" ? performance.now() : Date.now();
     let hasCaptured = false;
-    let captureFrame: number | null = null;
+    const paintedSize = { width: 0, height: 0 };
+    // The raster cache outlives an individual observer. Validate markup on the
+    // first frame and when a subtree may have changed outside our observation.
+    let verifySvgMarkup = true;
+    let captureFrame: { id?: number } | null = null;
+    let qualityCheck: QualityCheck | null = null;
+    let resolvingQuality = false;
     let recaptureTimer: ReturnType<typeof setTimeout> | null = null;
     let lastCaptureAt = -Infinity;
-    let isActive = true;
+    let isActive = initiallyActive;
     let pendingWhileInactive = false;
     let disposed = false;
 
-    const range = doc.createRange();
+    let range = doc.createRange();
+    const assets: AssetOwner = { frame: 0, pending: new Map(), urls: new Map() };
 
     const clearPendingSchedule = () => {
-        if (captureFrame !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(captureFrame);
+        if (captureFrame !== null) {
+            const { id } = captureFrame;
             captureFrame = null;
+            if (id !== undefined) view.cancelAnimationFrame?.(id);
         }
         if (recaptureTimer !== null) {
             clearTimeout(recaptureTimer);
@@ -2963,38 +3648,122 @@ export function createSceneCaptureController(
         }
     };
 
+    // Element listeners and the subtree observer follow the node. Document
+    // signals, the range and pending animation frames belong to its old view.
+    function syncDocument() {
+        const next = sourceElement.ownerDocument;
+        if (next === doc) return;
+        const nextRange = next.createRange();
+        const unsubscribe = subscribeSceneCaptureSignals({
+            source: sourceElement, scheduleCapture, scheduleObserverCapture, handleVisibilityChange: syncActivity,
+        });
+        // Adoption is the last fallible setup step. Leave the previous
+        // scheduler intact and release the new signals if the move fails.
+        try {
+            next.adoptNode(captureCanvas!);
+        } catch (error) {
+            unsubscribe();
+            throw error;
+        }
+        clearPendingSchedule();
+        unsubscribeDocumentSignals?.();
+        unsubscribeDocumentSignals = unsubscribe;
+        doc = next;
+        view = doc.defaultView ?? window;
+        range = nextRange;
+        publication.latestCanvas = null;
+        verifySvgMarkup = true;
+        qualityCheck = null;
+    }
+
+    const canPaint = () => !disposed && isActive && !doc.hidden && sourceElement.isConnected &&
+        doc === sourceElement.ownerDocument;
+
     const performCapture = () => {
         captureFrame = null;
         const canvas = captureCanvas;
         if (disposed || !canvas) return;
+        if (doc !== sourceElement.ownerDocument) return scheduleCapture();
+        const frameDoc = doc;
         if (!isActive || doc.hidden) {
-            pendingWhileInactive = true;
+            if (!qualityCheck) pendingWhileInactive = true;
             return;
         }
         const startedAt = now();
-        const resolved = getQualityOptions?.();
-        const pixelRatio = typeof resolved === "number" ? resolved : resolved?.pixelRatio;
-        const radius = typeof resolved === "number" ? undefined : resolved?.radius;
-        const sharpness = typeof resolved === "number" ? undefined : resolved?.sharpness;
+        const check = qualityCheck;
+        qualityCheck = null;
+        let resolved;
+        resolvingQuality = true;
+        try {
+            resolved = getQualityOptions();
+        } catch (error) {
+            console.error("[LiquidGlass] Scene quality callback failed", error);
+        } finally {
+            resolvingQuality = false;
+        }
+        if (disposed) return;
+        if (frameDoc !== sourceElement.ownerDocument) return scheduleCapture();
+        if (!isActive || doc.hidden) {
+            // The frame has already left the queue, so pausing couldn't cancel it.
+            if (!check) pendingWhileInactive = true;
+            else if (qualityCheck !== "resize") qualityCheck = check;
+            return;
+        }
+        if (resolved === false) return;
+        // Membership alone cannot dirty content. Compare the actual fitted
+        // dimensions of the last successful frame, without another layout read.
+        // Leave any trailing observer timer intact when skipping this pass.
+        if (check && hasCaptured && publication.latestCanvas && sourceElement.isConnected) {
+            const { texWidth, texHeight } = fitCaptureDimensions(
+                paintedSize.width, paintedSize.height, resolved?.pixelRatio, resolved?.radius,
+                resolved?.sharpness, doc, resolved?.explicitFloor,
+            );
+            if (check === "upgrade"
+                ? texWidth <= canvas.width && texHeight <= canvas.height
+                : texWidth === canvas.width && texHeight === canvas.height) return;
+        }
+        if (recaptureTimer !== null) {
+            clearTimeout(recaptureTimer);
+            recaptureTimer = null;
+        }
         let captured = false;
-        if (sourceElement.isConnected) {
-            try {
-                captured = captureDomToCanvas(
+        // The borrowed canvas is overwritten in place. Don't replay partial
+        // pixels to a subscriber joining or resuming during a DOM read.
+        publication.latestCanvas = null;
+        assets.frame++;
+        try {
+            if (sourceElement.isConnected) {
+                captured = rasterizeScene(
                     sourceElement,
                     canvas,
                     range,
-                    pixelRatio,
-                    radius,
+                    resolved?.pixelRatio,
+                    resolved?.radius,
                     null,
                     scheduleObserverCapture,
-                    sharpness,
-                    true,
+                    resolved?.sharpness,
+                    mutationObserver !== null && !verifySvgMarkup,
+                    canPaint,
+                    resolved?.explicitFloor,
+                    paintedSize,
                 );
-            } finally {
-                range.collapse?.(true);
             }
+        } catch (error) {
+            console.error("[LiquidGlass] Scene capture failed", error);
+        } finally {
+            releaseSceneImages(assets, scheduleObserverCapture);
+            range.collapse?.(true);
         }
+        if (!disposed && frameDoc !== sourceElement.ownerDocument) return scheduleCapture();
+        if (disposed || !isActive || doc.hidden) {
+            resizeCanvas(canvas, 0, 0);
+            if (!disposed) pendingWhileInactive = true;
+            return;
+        }
+        captured = captured && sourceElement.isConnected;
+        publication.latestCanvas = canvas;
         if (captured) {
+            verifySvgMarkup = false;
             lastCaptureAt = now();
             observerDelayMs = Math.min(maxObserverDelayMs, Math.max(
                 minObserverDelayMs, (lastCaptureAt - startedAt) * 9, observerDelayMs * 0.5,
@@ -3004,13 +3773,52 @@ export function createSceneCaptureController(
             if (!hasCaptured) return;
         }
         hasCaptured = captured;
-        for (const listener of listeners) {
-            listener(canvas, sourceElement);
+        const revision = ++publication.revision;
+        // subscribe() immediately replays a painted frame. A live Set iterator
+        // would deliver that frame again to listeners added by another listener.
+        for (const listener of Array.from(listeners)) {
+            // A listener can migrate, release or repaint this same borrowed canvas.
+            if (publication.revision !== revision || !publication.latestCanvas || frameDoc !== sourceElement.ownerDocument) break;
+            if (listeners.has(listener)) notifyCapture(listener, canvas, sourceElement);
         }
+    };
+
+    // Use request identity even if a clock reuses ids or dispatches inline.
+    // Never overwrite a new request queued by the callback itself.
+    function enqueueCapture() {
+        const frame: { id?: number } = {};
+        captureFrame = frame;
+        try {
+            frame.id = view.requestAnimationFrame(() => {
+                if (captureFrame === frame) performCapture();
+            });
+        } catch (error) {
+            if (captureFrame === frame) captureFrame = null;
+            throw error;
+        }
+    }
+
+    // A pending paint always wins over a conditional resize. Membership changes
+    // can share the paint's quality pass, even when they arrive before it.
+    const scheduleQualityCheck = (check: QualityCheck) => {
+        if (disposed) return;
+        if (doc !== sourceElement.ownerDocument) return scheduleCapture();
+        if (typeof view.requestAnimationFrame !== "function") return;
+        // The in-flight pass reconciles reactivated leases before painting.
+        if (resolvingQuality && check === "upgrade") return;
+        if (captureFrame !== null) {
+            if (qualityCheck === "upgrade") qualityCheck = check;
+            return;
+        }
+        if (qualityCheck !== "resize") qualityCheck = check;
+        if (!isActive || doc.hidden) return;
+        enqueueCapture();
     };
 
     const scheduleCapture = () => {
         if (disposed) return;
+        syncDocument();
+        qualityCheck = null;
         if (!isActive || doc.hidden) {
             pendingWhileInactive = true;
             return;
@@ -3019,12 +3827,13 @@ export function createSceneCaptureController(
             clearTimeout(recaptureTimer);
             recaptureTimer = null;
         }
-        if (captureFrame !== null || typeof requestAnimationFrame !== "function") return;
-        captureFrame = requestAnimationFrame(performCapture);
+        if (captureFrame !== null || typeof view.requestAnimationFrame !== "function") return;
+        enqueueCapture();
     };
 
     const scheduleObserverCapture = () => {
         if (disposed) return;
+        if (doc !== sourceElement.ownerDocument) return scheduleCapture();
         if (!isActive || doc.hidden) {
             pendingWhileInactive = true;
             return;
@@ -3033,7 +3842,11 @@ export function createSceneCaptureController(
             scheduleCapture();
             return;
         }
-        if (captureFrame !== null || recaptureTimer !== null) return;
+        if (captureFrame !== null) {
+            qualityCheck = null;
+            return;
+        }
+        if (recaptureTimer !== null) return;
         const elapsed = now() - lastCaptureAt;
         if (elapsed >= observerDelayMs) {
             scheduleCapture();
@@ -3045,34 +3858,42 @@ export function createSceneCaptureController(
         }, observerDelayMs - elapsed);
     };
 
-    const handleVisibilityChange = () => {
+    const syncActivity = () => {
         if (disposed) return;
-        if (doc.hidden) {
-            if (captureFrame !== null || recaptureTimer !== null) {
-                clearPendingSchedule();
+        if (isActive && doc !== sourceElement.ownerDocument) {
+            syncDocument();
+            pendingWhileInactive = true;
+        }
+        if (!isActive || doc.hidden) {
+            if ((captureFrame !== null && !qualityCheck) || recaptureTimer !== null) {
                 pendingWhileInactive = true;
             }
+            clearPendingSchedule();
             return;
         }
-        if (isActive && (pendingWhileInactive || !hasCaptured)) {
+        if (pendingWhileInactive || (!hasCaptured && !resolvingQuality)) {
             pendingWhileInactive = false;
-            scheduleCapture();
+            try {
+                scheduleCapture();
+            } catch (error) {
+                // A retry must repaint even if the last published size still
+                // satisfies the lease's requested quality.
+                pendingWhileInactive = true;
+                throw error;
+            }
+        } else if (qualityCheck) {
+            scheduleQualityCheck(qualityCheck);
         }
     };
 
     const setActive = (active: boolean) => {
         if (disposed || isActive === active) return;
         isActive = active;
-        if (!active) {
-            if (captureFrame !== null || recaptureTimer !== null) {
-                clearPendingSchedule();
-                pendingWhileInactive = true;
-            }
-            return;
-        }
-        if (pendingWhileInactive || !hasCaptured) {
-            pendingWhileInactive = false;
-            scheduleCapture();
+        try {
+            syncActivity();
+        } catch (error) {
+            isActive = !active;
+            throw error;
         }
     };
 
@@ -3159,26 +3980,23 @@ export function createSceneCaptureController(
                     }
                 }
                 const target = record.target;
-                if (typeof SVGElement !== "undefined") {
-                    const svgNode =
-                        target instanceof SVGElement
-                            ? target
-                            : target.parentElement instanceof SVGElement
-                              ? target.parentElement
-                              : null;
-                    if (svgNode) {
-                        const ownerSvg =
-                            svgNode instanceof SVGSVGElement ? svgNode : svgNode.ownerSVGElement;
-                        if (ownerSvg) dirtySvgs.add(ownerSvg);
+                const svgNode = target.nodeType === 1 ? target as Element : target.parentElement;
+                if (svgNode?.namespaceURI === "http://www.w3.org/2000/svg") {
+                    let ownerSvg = isSvgRoot(svgNode) ? svgNode : (svgNode as SVGElement).ownerSVGElement;
+                    if (ownerSvg?.hasAttribute("data-lg-defs")) continue;
+                    while (ownerSvg) {
+                        dirtySvgs.add(ownerSvg);
+                        ownerSvg = ownerSvg.ownerSVGElement;
                     }
                 }
                 const isThemeAttribute =
                     record.type === "attributes" &&
                     (attrName === "data-theme" ||
                         attrName === "data-color-scheme");
-                if (hasSceneMutation && !isThemeAttribute) {
-                    continue;
+                if (record.type === "childList" && record.addedNodes.length > 0) {
+                    verifySvgMarkup = true;
                 }
+                if (hasSceneMutation && !isThemeAttribute) continue;
                 const element = target.nodeType === 1 && attrName !== "data-lg-surface"
                     ? target as Element
                     : target.parentElement;
@@ -3196,8 +4014,7 @@ export function createSceneCaptureController(
                 }
                 if (
                     record.type === "childList" &&
-                    record.removedNodes.length === 0 &&
-                    record.addedNodes.length > 0 &&
+                    Array.prototype.every.call(record.removedNodes, isSvgFilterContainer) &&
                     Array.prototype.every.call(record.addedNodes, isSvgFilterContainer)
                 ) {
                     continue;
@@ -3213,10 +4030,8 @@ export function createSceneCaptureController(
                     continue;
                 }
                 hasSceneMutation = true;
-                if (isThemeAttribute) {
-                    hasImmediateThemeMutation = true;
-                    break;
-                }
+                // Subsequent records in this batch can still invalidate SVGs.
+                if (isThemeAttribute) hasImmediateThemeMutation = true;
             }
             if (hasImmediateThemeMutation) {
                 scheduleCapture();
@@ -3224,16 +4039,10 @@ export function createSceneCaptureController(
                 scheduleObserverCapture();
             }
         });
-        mutationObserver.observe(sourceElement, {
-            subtree: true,
-            childList: true,
-            characterData: true,
-            attributes: true,
-        });
     }
 
-    const unobserveResize = observeSharedElementResize(sourceElement, scheduleObserverCapture);
-
+    let unobserveResize: (() => void) | undefined;
+    let unsubscribeDocumentSignals: (() => void) | undefined;
     const handleSceneContentEvent = (event: Event) => {
         const target = event.target as Element | null;
         if (target?.nodeType === 1 && target !== sourceElement) {
@@ -3242,58 +4051,81 @@ export function createSceneCaptureController(
         }
         scheduleObserverCapture();
     };
-    sourceElement.addEventListener("load", handleSceneContentEvent, true);
-    sourceElement.addEventListener("loadeddata", handleSceneContentEvent, true);
-    sourceElement.addEventListener("seeked", handleSceneContentEvent, true);
-    sourceElement.addEventListener("scroll", handleSceneContentEvent, { capture: true, passive: true });
-    const unsubscribeDocumentSignals = subscribeSceneCaptureSignals({
-        source: sourceElement,
-        scheduleCapture,
-        scheduleObserverCapture,
-        handleVisibilityChange,
-    });
 
-    scheduleCapture();
+    function destroy() {
+        if (disposed) return;
+        disposed = true;
+        publication.latestCanvas = null;
+        assets.frame++;
+        releaseSceneImages(assets, scheduleObserverCapture);
+        assetOwners.delete(scheduleObserverCapture);
+        listeners.clear();
+        mutationObserver?.disconnect();
+        unobserveResize?.();
+        unsubscribeDocumentSignals?.();
+        sourceElement.removeEventListener("load", handleSceneContentEvent, true);
+        sourceElement.removeEventListener("loadeddata", handleSceneContentEvent, true);
+        sourceElement.removeEventListener("seeked", handleSceneContentEvent, true);
+        sourceElement.removeEventListener("scroll", handleSceneContentEvent, true);
+        clearPendingSchedule();
+        range.collapse(true);
+        if (captureCanvas) {
+            sceneCanvasListeners.delete(captureCanvas);
+            captureCanvas.width = 0;
+            captureCanvas.height = 0;
+            captureCanvas = null;
+        }
+    }
+
+    try {
+        assetOwners.set(scheduleObserverCapture, assets);
+        mutationObserver?.observe(sourceElement, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            attributes: true,
+        });
+
+        unobserveResize = observeSharedElementResize(sourceElement, scheduleObserverCapture);
+        sourceElement.addEventListener("load", handleSceneContentEvent, true);
+        sourceElement.addEventListener("loadeddata", handleSceneContentEvent, true);
+        sourceElement.addEventListener("seeked", handleSceneContentEvent, true);
+        sourceElement.addEventListener("scroll", handleSceneContentEvent, { capture: true, passive: true });
+        unsubscribeDocumentSignals = subscribeSceneCaptureSignals({
+            source: sourceElement,
+            scheduleCapture,
+            scheduleObserverCapture,
+            handleVisibilityChange: syncActivity,
+        });
+
+        scheduleCapture();
+    } catch (error) {
+        destroy();
+        throw error;
+    }
 
     return {
         get canvas() {
-            return hasCaptured ? captureCanvas : null;
+            return hasCaptured && doc === sourceElement.ownerDocument ? publication.latestCanvas : null;
         },
+        get pendingImages() { return assets.pending.size; },
+        get urlCount() { return assets.urls.size; },
         get source() {
             return sourceElement;
         },
         subscribe(listener) {
             if (disposed) return () => {};
-            listeners.add(listener);
-            if (hasCaptured && captureCanvas && captureCanvas.width > 0 && sourceElement.isConnected) {
-                listener(captureCanvas, sourceElement);
+            const unsubscribe = subscribeSceneCanvas(captureCanvas!, listener)!;
+            const canvas = publication.latestCanvas;
+            if (hasCaptured && canvas && canvas.width > 0 && sourceElement.isConnected && doc === sourceElement.ownerDocument) {
+                notifyCapture(listener, canvas, sourceElement);
             }
-            return () => {
-                listeners.delete(listener);
-            };
+            return unsubscribe;
         },
+        scheduleQualityCheck,
         scheduleCapture,
         setActive,
-        destroy() {
-            if (disposed) return;
-            disposed = true;
-            listeners.clear();
-            mutationObserver?.disconnect();
-            unobserveResize();
-            unsubscribeDocumentSignals();
-            sourceElement.removeEventListener("load", handleSceneContentEvent, true);
-            sourceElement.removeEventListener("loadeddata", handleSceneContentEvent, true);
-            sourceElement.removeEventListener("seeked", handleSceneContentEvent, true);
-            sourceElement.removeEventListener("scroll", handleSceneContentEvent, true);
-            clearPendingSchedule();
-            range.collapse(true);
-            if (captureCanvas) {
-                sceneCanvasListeners.delete(captureCanvas);
-                captureCanvas.width = 0;
-                captureCanvas.height = 0;
-                captureCanvas = null;
-            }
-        },
+        destroy,
     };
 }
 
@@ -3307,24 +4139,42 @@ interface SharedCaptureLease {
     active: boolean;
 }
 
-interface SharedSceneCaptureEntry {
-    controller: SceneCaptureController;
-    leases: Set<SharedCaptureLease>;
+interface SharedSceneCaptureEntry extends CapturePublication {
+    controller: CaptureScheduler;
+    activeLeases: Set<SharedCaptureLease>;
+    leaseCount: number;
     activeSubscriptions: Set<SharedCaptureSubscription>;
-    revision: number;
-    latestCanvas: HTMLCanvasElement | null;
-    lastMaxPixelRatio: number;
-    lastHasRounded: boolean;
-    lastMaxSharpness: number;
 }
 
 const sharedSceneCaptures = new WeakMap<HTMLElement, SharedSceneCaptureEntry>();
 
+/** O(1) snapshot for one shared source. Does not start or retain a capture. */
+export function getSharedSceneCaptureStats(source: HTMLElement) {
+    const entry = sharedSceneCaptures.get(source);
+    if (!entry) return null;
+    const canvas = entry.latestCanvas;
+    return {
+        leases: entry.leaseCount,
+        activeLeases: entry.activeLeases.size,
+        activeSubscriptions: entry.activeSubscriptions.size,
+        frames: entry.revision,
+        width: canvas?.width ?? 0,
+        height: canvas?.height ?? 0,
+        urlCount: entry.controller.urlCount,
+        pendingImages: entry.controller.pendingImages,
+    };
+}
+
+export type SharedSceneCaptureStats = NonNullable<ReturnType<typeof getSharedSceneCaptureStats>>;
+
 function evaluateLeaseQuality(lease: SharedCaptureLease): { pixelRatio?: number; radius: number; sharpness: number } {
-    const raw = lease.getQuality?.();
-    const pixelRatio = typeof raw === "number" ? raw : raw?.pixelRatio;
-    const radius = typeof raw === "number" ? undefined : raw?.radius;
-    const sharpness = typeof raw === "number" ? undefined : raw?.sharpness;
+    let raw;
+    try {
+        raw = readCaptureQuality(lease.getQuality?.());
+    } catch (error) {
+        console.error("[LiquidGlass] Scene quality callback failed", error);
+    }
+    const { pixelRatio, radius, sharpness } = raw ?? {};
     return {
         pixelRatio: pixelRatio !== undefined && Number.isFinite(pixelRatio) && pixelRatio > 0
             ? Math.min(4, Math.max(0.5, pixelRatio))
@@ -3336,26 +4186,44 @@ function evaluateLeaseQuality(lease: SharedCaptureLease): { pixelRatio?: number;
     };
 }
 
-function activeCaptureQuality(leases: Set<SharedCaptureLease>): SceneCaptureQualityOptions | undefined {
+function automaticCaptureScale(sharpness: number, doc?: Document): number {
+    const dpr = automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE, readDevicePixelRatio(doc));
+    return sharpness > 0 ? resolveSharpnessPixelRatio(sharpness, dpr) : dpr;
+}
+
+function activeCaptureQuality(entry: SharedSceneCaptureEntry, doc: Document): NegotiatedQuality | false {
+    // A callback can remove/reinsert itself, cancel a peer, or add a new
+    // consumer. Bound callback work to the original membership, then reduce
+    // only the surviving requests. Never publish a partially negotiated frame.
+    const leases = Array.from(entry.activeLeases);
+    const requests = leases.map(lease => entry.activeLeases.has(lease) ? evaluateLeaseQuality(lease) : undefined);
+    if (!entry.activeLeases.size) return false;
+    let evaluated = 0;
     let radius = 0;
-    let pixelRatio: number | undefined;
+    let explicit = 0;
+    let explicitFloor = 0;
     let sharpness = 0;
-    let active = false;
-    let automaticRounded = false;
-    for (const lease of leases) {
-        if (!lease.active) continue;
-        active = true;
-        const quality = evaluateLeaseQuality(lease);
+    let autoSharpness = -1;
+    for (let i = 0; i < leases.length; i++) {
+        const quality = requests[i];
+        if (!quality || !entry.activeLeases.has(leases[i]!)) continue;
+        evaluated++;
         radius = Math.max(radius, quality.radius);
         sharpness = Math.max(sharpness, quality.sharpness);
-        if (quality.pixelRatio !== undefined) pixelRatio = Math.max(pixelRatio ?? 0, quality.pixelRatio);
-        else automaticRounded ||= quality.radius > 0;
+        if (quality.pixelRatio !== undefined) {
+            explicit = Math.max(explicit, quality.pixelRatio);
+            if (quality.sharpness === 0) explicitFloor = Math.max(explicitFloor, quality.pixelRatio);
+        } else if (quality.radius > 0 || quality.sharpness > 0) {
+            autoSharpness = Math.max(autoSharpness, quality.sharpness);
+        }
     }
-    if (automaticRounded && pixelRatio !== undefined &&
-        automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE) > pixelRatio) {
-        pixelRatio = undefined;
+    if (evaluated !== entry.activeLeases.size) {
+        entry.controller.scheduleCapture();
+        return false;
     }
-    return active ? { radius, pixelRatio, sharpness } : undefined;
+    const automatic = autoSharpness < 0 ? 0 : automaticCaptureScale(autoSharpness, doc);
+    const pixelRatio = explicit > 0 && explicit >= automatic ? explicit : undefined;
+    return { radius, pixelRatio, sharpness, explicitFloor };
 }
 
 function deliverSharedCapture(
@@ -3366,7 +4234,42 @@ function deliverSharedCapture(
 ): void {
     if (subscription.deliveredRevision >= revision) return;
     subscription.deliveredRevision = revision;
-    subscription.listener(canvas, source);
+    notifyCapture(subscription.listener, canvas, source);
+}
+
+function publishSharedCapture(
+    entry: SharedSceneCaptureEntry,
+    canvas: HTMLCanvasElement,
+    source: HTMLElement,
+    subscriptions: Set<SharedCaptureSubscription>,
+    resuming?: SharedCaptureLease,
+): void {
+    const revision = entry.revision;
+    const frameDoc = source.ownerDocument;
+    for (const subscription of subscriptions) {
+        if (entry.revision !== revision || !entry.latestCanvas || frameDoc !== source.ownerDocument) break;
+        if (resuming) {
+            if (!resuming.active) break;
+            // Only existing consumers need a replay of an invalidation.
+            if (!subscription.deliveredRevision && (!canvas.width || !source.isConnected)) continue;
+        }
+        deliverSharedCapture(subscription, revision, canvas, source);
+    }
+}
+
+// Publish membership before requesting a frame, including on synchronous
+// clocks. Migration or scheduling may throw before the caller owns the lease.
+function activateSharedLease(entry: SharedSceneCaptureEntry, lease: SharedCaptureLease): void {
+    lease.active = true;
+    entry.activeLeases.add(lease);
+    try {
+        entry.controller.scheduleQualityCheck("upgrade");
+        entry.controller.setActive?.(true);
+    } catch (error) {
+        entry.activeLeases.delete(lease);
+        lease.active = false;
+        throw error;
+    }
 }
 
 export function acquireSharedSceneCapture(
@@ -3380,91 +4283,39 @@ export function acquireSharedSceneCapture(
     };
 
     if (!entry) {
-        const leases = new Set([lease]);
         const newEntry: SharedSceneCaptureEntry = {
-            controller: null as unknown as SceneCaptureController,
-            leases,
+            controller: null as unknown as CaptureScheduler,
+            activeLeases: new Set(),
+            leaseCount: 0,
             activeSubscriptions: new Set(),
             revision: 0,
             latestCanvas: null,
-            lastMaxPixelRatio: 0,
-            lastHasRounded: false,
-            lastMaxSharpness: 0,
         };
-        newEntry.controller = createSceneCaptureController(sourceElement, () => {
-            const quality = activeCaptureQuality(leases);
-            newEntry.lastMaxPixelRatio = quality?.pixelRatio ?? 0;
-            newEntry.lastHasRounded = (quality?.radius ?? 0) > 0;
-            newEntry.lastMaxSharpness = quality?.sharpness ?? 0;
-            return quality;
-        });
+        // Register the scheduler and publication listener before the first
+        // lease can run user code, even on an inline animation clock.
+        newEntry.controller = createCaptureScheduler(
+            sourceElement, () => activeCaptureQuality(newEntry, sourceElement.ownerDocument), newEntry, false,
+        );
         newEntry.controller.subscribe((canvas, source) => {
-            newEntry.latestCanvas = canvas;
-            const revision = ++newEntry.revision;
-            for (const subscription of newEntry.activeSubscriptions) {
-                deliverSharedCapture(subscription, revision, canvas, source);
-            }
+            publishSharedCapture(newEntry, canvas, source, newEntry.activeSubscriptions);
         });
         sharedSceneCaptures.set(sourceElement, newEntry);
         entry = newEntry;
-    } else {
-        entry.leases.add(lease);
-        entry.controller.setActive?.(true);
-        const newQuality = evaluateLeaseQuality(lease);
-        const autoRoundedScale = automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE);
-        const effectivePrevScale =
-            entry.lastMaxPixelRatio > 0
-                ? entry.lastMaxPixelRatio
-                : entry.lastHasRounded
-                  ? autoRoundedScale
-                  : 0;
-        const needsUpgrade =
-            (newQuality.radius > 0 && !entry.lastHasRounded) ||
-            newQuality.sharpness > entry.lastMaxSharpness ||
-            (newQuality.pixelRatio !== undefined && newQuality.pixelRatio > effectivePrevScale) ||
-            (newQuality.pixelRatio === undefined && newQuality.radius > 0 && entry.lastMaxPixelRatio > 0 &&
-                autoRoundedScale > entry.lastMaxPixelRatio);
-        if (needsUpgrade) {
-            entry.controller.scheduleCapture();
+    }
+    entry.leaseCount++;
+    try {
+        activateSharedLease(entry, lease);
+    } catch (error) {
+        if (--entry.leaseCount === 0) {
+            sharedSceneCaptures.delete(sourceElement);
+            entry.controller.destroy();
         }
+        throw error;
     }
 
     const currentEntry = entry;
     let leaseDestroyed = false;
     const subscriptions = new Set<SharedCaptureSubscription>();
-
-    const syncSharedActiveState = (allowDowngrade: boolean) => {
-        const quality = activeCaptureQuality(currentEntry.leases);
-        currentEntry.controller.setActive?.(quality !== undefined);
-        if (!quality) return;
-        const autoRoundedScale = automaticRoundedPixelRatio(ROUNDED_MIN_CAPTURE_SCALE, ROUNDED_MAX_CAPTURE_SCALE);
-        const nextRounded = (quality.radius ?? 0) > 0;
-        const nextSharpness = quality.sharpness ?? 0;
-        const effectivePrevScale =
-            currentEntry.lastMaxPixelRatio > 0
-                ? currentEntry.lastMaxPixelRatio
-                : currentEntry.lastHasRounded
-                  ? autoRoundedScale
-                  : 0;
-        const effectiveNextScale =
-            quality.pixelRatio !== undefined
-                ? quality.pixelRatio
-                : nextRounded
-                  ? autoRoundedScale
-                  : 0;
-        const upgraded =
-            (nextRounded && !currentEntry.lastHasRounded) ||
-            nextSharpness > currentEntry.lastMaxSharpness ||
-            effectiveNextScale > effectivePrevScale;
-        const downgraded =
-            !upgraded &&
-            (nextRounded !== currentEntry.lastHasRounded ||
-                nextSharpness !== currentEntry.lastMaxSharpness ||
-                effectiveNextScale !== effectivePrevScale);
-        if (upgraded || (allowDowngrade && downgraded)) {
-            currentEntry.controller.scheduleCapture();
-        }
-    };
 
     return {
         get canvas() {
@@ -3495,23 +4346,19 @@ export function acquireSharedSceneCapture(
         },
         setActive(active: boolean) {
             if (leaseDestroyed || lease.active === active) return;
-            lease.active = active;
-            for (const subscription of subscriptions) {
-                if (active) {
-                    currentEntry.activeSubscriptions.add(subscription);
-                } else {
-                    currentEntry.activeSubscriptions.delete(subscription);
-                }
+            if (active) {
+                activateSharedLease(currentEntry, lease);
+                if (!lease.active || leaseDestroyed) return;
+                for (const subscription of subscriptions) currentEntry.activeSubscriptions.add(subscription);
+            } else {
+                if (currentEntry.activeLeases.size === 1) currentEntry.controller.setActive?.(false);
+                lease.active = false;
+                currentEntry.activeLeases.delete(lease);
+                for (const subscription of subscriptions) currentEntry.activeSubscriptions.delete(subscription);
             }
-            syncSharedActiveState(false);
             const canvas = currentEntry.latestCanvas;
             if (active && canvas) {
-                for (const subscription of subscriptions) {
-                    if (!lease.active) break;
-                    if (subscription.deliveredRevision > 0 || (canvas.width > 0 && sourceElement.isConnected)) {
-                        deliverSharedCapture(subscription, currentEntry.revision, canvas, sourceElement);
-                    }
-                }
+                publishSharedCapture(currentEntry, canvas, sourceElement, subscriptions, lease);
             }
         },
         destroy() {
@@ -3521,12 +4368,13 @@ export function acquireSharedSceneCapture(
                 currentEntry.activeSubscriptions.delete(subscription);
             }
             subscriptions.clear();
-            currentEntry.leases.delete(lease);
-            if (currentEntry.leases.size === 0) {
+            currentEntry.activeLeases.delete(lease);
+            if (--currentEntry.leaseCount === 0) {
                 sharedSceneCaptures.delete(sourceElement);
                 currentEntry.controller.destroy();
             } else {
-                syncSharedActiveState(true);
+                currentEntry.controller.setActive?.(currentEntry.activeLeases.size > 0);
+                currentEntry.controller.scheduleQualityCheck("resize");
             }
         },
     };

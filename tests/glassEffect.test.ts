@@ -854,4 +854,115 @@ describe("glassEffect helper and HTMLElement prototype method", () => {
         expect(abortA.classList.contains("lg-on")).toBe(false);
         expect(abortB.classList.contains("lg-on")).toBe(false);
     });
+
+    it("tracks membership in the observed root, even for a detached root or connected moves", async () => {
+        const root = document.createElement("section");
+        const card = root.appendChild(document.createElement("div"));
+        card.className = "scoped";
+        const group = glassEffect(".scoped", { root, observe: true, engine: "css" });
+        const original = group.instances[0];
+        const other = root.appendChild(document.createElement("div"));
+        other.appendChild(card);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(group.instances).toEqual([original]);
+        document.body.appendChild(root);
+        document.body.appendChild(card);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(group.instances).toEqual([]);
+        expect(card.hasAttribute("data-lg-surface")).toBe(false);
+        group.destroy();
+    });
+
+    it("skips transient nodes and preserves array identity and order after bulk removal", async () => {
+        const root = document.body.appendChild(document.createElement("section"));
+        const onEngineChange = vi.fn();
+        const group = glassEffect(".tracked", { root, observe: true, engine: "css", onEngineChange });
+        const instances = group.instances;
+        const cards = Array.from({ length: 50 }, () => {
+            const card = root.appendChild(document.createElement("article"));
+            card.className = "tracked";
+            return card;
+        });
+        cards[49]!.remove();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(onEngineChange).toHaveBeenCalledTimes(49);
+        for (const [i, card] of cards.entries()) if (i % 2 === 0) card.remove();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(group.instances).toBe(instances);
+        expect(instances.map(i => i.element)).toEqual(cards.filter((_, i) => i < 49 && i % 2 === 1));
+        group.destroy();
+    });
+
+    it("updates case-sensitive custom properties without enumerating unrelated declarations", () => {
+        const card = document.createElement("div");
+        card.style.setProperty("--Accent", "red");
+        const glass = glassEffect(card, { engine: "css", css: { "--Accent": "blue", "--accent": "green" } });
+        const item = vi.spyOn(card.style, "item");
+        const write = vi.spyOn(card.style, "setProperty");
+        glass.update({ css: { "--Accent": "blue", "--accent": "orange" } });
+        expect(item).not.toHaveBeenCalled();
+        expect(write).toHaveBeenCalledOnce();
+        expect(card.style.getPropertyValue("--Accent")).toBe("blue");
+        expect(card.style.getPropertyValue("--accent")).toBe("orange");
+        glass.update({ css: null });
+        expect(card.style.getPropertyValue("--Accent")).toBe("red");
+        expect(card.style.getPropertyValue("--accent")).toBe("");
+        glass.destroy();
+    });
+    it("does not query every overlapping subtree in one insertion batch", async () => {
+        const root = document.body.appendChild(document.createElement("section"));
+        const group = glassEffect(".deep", { root, observe: true, engine: "css" });
+        const scans = vi.spyOn(Element.prototype, "querySelectorAll");
+        let parent: HTMLElement = root;
+        for (let i = 0; i < 128; ++i) parent = parent.appendChild(document.createElement("div"));
+        parent.className = "deep";
+        await Promise.resolve();
+        expect(group.instances.map(entry => entry.element)).toEqual([parent]);
+        expect(scans.mock.calls.filter(([selector]) => selector === ".deep")).toHaveLength(1);
+        group.destroy();
+    });
+
+    it("keeps :scope relative to the observed root when child trees are inserted", async () => {
+        const root = document.body.appendChild(document.createElement("section"));
+        const group = glassEffect(":scope > .deep", { root, observe: true, engine: "css" });
+        const card = root.appendChild(document.createElement("div"));
+        card.className = "deep";
+        card.innerHTML = '<div class="deep"></div>';
+        await Promise.resolve();
+        expect(group.instances.map(entry => entry.element)).toEqual([card]);
+        group.destroy();
+    });
+
+    it.each(["selector", "iterable"])("rolls back a partially mounted %s without destroying a reused instance", mode => {
+        const cards = Array.from(document.querySelectorAll<HTMLElement>(".glass-item"));
+        const existing = glassEffect(cards[0]!, { engine: "css" });
+        const finalCard = document.body.appendChild(document.createElement("div"));
+        finalCard.className = "glass-item";
+        let created = 0;
+        expect(() => glassEffect(mode === "selector" ? ".glass-item" : [...cards, finalCard], {
+            engine: "css",
+            onEngineChange() { if (++created === 2) throw new Error("failed to mount"); },
+        })).toThrow("failed to mount");
+        expect(glassEffect(cards[0]!)).toBe(existing);
+        expect(cards[1]!.hasAttribute("data-lg-surface")).toBe(false);
+        expect(finalCard.hasAttribute("data-lg-surface")).toBe(false);
+        existing.destroy();
+    });
+
+    it("finishes group teardown when one controller reports an error", () => {
+        const group = glassEffect(".glass-item", { engine: "css" });
+        const [first, second] = group.instances;
+        const dispose = first!.destroy.bind(first);
+        vi.spyOn(first!, "destroy").mockImplementation(() => {
+            dispose();
+            throw new Error("release error");
+        });
+        expect(() => group.destroy()).toThrow("release error");
+        expect(second!.element.classList.contains("lg-surface")).toBe(false);
+        expect(group.instances).toHaveLength(0);
+    });
 });

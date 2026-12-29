@@ -122,7 +122,8 @@ function readCustomElementGlassOptions(
             normalized === "auto" ||
             normalized === "wasm-svg" ||
             normalized === "webgl" ||
-            normalized === "css"
+            normalized === "css" ||
+            normalized === "lite"
         ) {
             options.engine = normalized;
         }
@@ -173,6 +174,8 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         private instance: LiquidGlassInstance | null = null;
         private lastOptions: LiquidGlassOptions = {};
         private isSyncing = false;
+        private pendingConnection: boolean | null = null;
+        private pendingOptions = false;
         private appliedInlineDisplay = false;
         private initialAuthorRuntimeAttrs = new Map<string, string>();
 
@@ -185,14 +188,61 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
         }
 
         connectedCallback(): void {
-            if (!this.instance) {
-                for (let index = 0; index < AUTHOR_SNAPSHOT_RUNTIME_ATTRS.length; index++) {
-                    const attrName = AUTHOR_SNAPSHOT_RUNTIME_ATTRS[index]!;
-                    const attrValue = this.getAttribute(attrName);
-                    if (attrValue !== null) {
-                        this.initialAuthorRuntimeAttrs.set(attrName, attrValue);
+            if (!this.isConnected) return;
+            this.pendingConnection = true;
+            this.sync();
+        }
+
+        disconnectedCallback(): void {
+            this.pendingConnection = false;
+            this.sync();
+        }
+
+        attributeChangedCallback(
+            _name: string,
+            oldValue: string | null,
+            newValue: string | null,
+        ): void {
+            if (oldValue === newValue || (!this.instance && !this.isSyncing)) return;
+            this.pendingOptions = true;
+            this.sync();
+        }
+
+        private sync(): void {
+            // Controller writes can synchronously trigger DOM moves or author edits.
+            // Finish the current operation before a replacement reads restored attributes.
+            if (this.isSyncing) return;
+            this.isSyncing = true;
+            try {
+                while (this.pendingConnection !== null || this.pendingOptions) {
+                    const connect = this.pendingConnection;
+                    this.pendingConnection = null;
+                    this.pendingOptions = false;
+                    if (connect !== null) {
+                        this.unmount();
+                        if (connect && this.pendingConnection === null && this.isConnected) {
+                            this.mount();
+                        }
+                    } else if (this.instance) {
+                        const nextOptions = readCustomElementGlassOptions(
+                            this,
+                            this.initialAuthorRuntimeAttrs,
+                        );
+                        const patch = computeMergedOptionPatch(this.lastOptions, nextOptions);
+                        if (Object.keys(patch).length) this.instance.update(patch);
+                        this.lastOptions = nextOptions;
                     }
                 }
+            } finally {
+                this.isSyncing = false;
+            }
+        }
+
+        private mount(): void {
+            this.initialAuthorRuntimeAttrs.clear();
+            for (const attrName of AUTHOR_SNAPSHOT_RUNTIME_ATTRS) {
+                const attrValue = this.getAttribute(attrName);
+                if (attrValue !== null) this.initialAuthorRuntimeAttrs.set(attrName, attrValue);
             }
             const hostWindow =
                 this.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
@@ -205,25 +255,17 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
                 this.style.display = "block";
                 this.appliedInlineDisplay = true;
             }
+            if (this.pendingConnection !== null || !this.isConnected) return;
             const nextOptions = readCustomElementGlassOptions(this, this.initialAuthorRuntimeAttrs);
-            this.isSyncing = true;
-            try {
-                const previousInstance = this.instance;
-                this.instance = null;
-                this.lastOptions = {};
-                previousInstance?.destroy();
-                this.instance = createLiquidGlass(this, nextOptions);
-                this.lastOptions = nextOptions;
-            } finally {
-                this.isSyncing = false;
-            }
+            this.instance = createLiquidGlass(this, nextOptions);
+            this.lastOptions = nextOptions;
         }
 
-        disconnectedCallback(): void {
-            this.isSyncing = true;
+        private unmount(): void {
+            const previousInstance = this.instance;
+            this.instance = null;
+            this.lastOptions = {};
             try {
-                const previousInstance = this.instance;
-                this.instance = null;
                 previousInstance?.destroy();
             } finally {
                 if (this.appliedInlineDisplay) {
@@ -232,27 +274,6 @@ export function registerLiquidGlassElement(tagName = "liquid-glass"): boolean {
                     }
                     this.appliedInlineDisplay = false;
                 }
-                this.isSyncing = false;
-                this.instance = null;
-                this.lastOptions = {};
-            }
-        }
-
-        attributeChangedCallback(
-            _name: string,
-            oldValue: string | null,
-            newValue: string | null,
-        ): void {
-            if (this.isSyncing || oldValue === newValue || !this.instance) return;
-            const nextOptions = readCustomElementGlassOptions(this, this.initialAuthorRuntimeAttrs);
-            const patch = computeMergedOptionPatch(this.lastOptions, nextOptions);
-            this.lastOptions = nextOptions;
-            if (Object.keys(patch).length === 0) return;
-            this.isSyncing = true;
-            try {
-                this.instance.update(patch);
-            } finally {
-                this.isSyncing = false;
             }
         }
 

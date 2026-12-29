@@ -48,7 +48,10 @@ import {
     evaluateSpringEnergy,
     getCachedSpringPropagator,
     stepSpring,
+    stepSpringInPlace,
 } from "../src/core/spring.js";
+import { canAllocateOpticalTransfer, OpticalTransferCache, resolveTransferLayout } from "../src/core/opticalTransfer.js";
+import type { GlassFrameParams } from "../src/core/webglRenderer.js";
 import { getOpticalLutPeak, resolveRefractionBezel } from "../src/core/refractionBounds.js";
 import * as telemetry from "../src/core/telemetry.js";
 
@@ -455,6 +458,100 @@ describe("Optical physics, exact spring propagators, and CSS Color 4/5", () => {
             parseCssColorToRgbaReadonly(`rgb(10, 20, ${idx})`);
         }
         expect(parseCssColorToRgbaReadonly("rgb(12, 34, 56)")).toBe(hotRef);
+    });
+
+    it.each([buildOpticalLut, buildDuffyOpticalLut, buildWebglOpticalLut])(
+        "separates LUT sizes and surfaces even when packed numeric keys collide ($name)",
+        (build) => {
+            const small = build("lip", 1.521, 16);
+            const large = build("lip", 1.52, 16384 + 16);
+            expect(large.length).toBe(1025 * small.length);
+            expect(build("lip", 1.521, 16)).toBe(small);
+            const concave = build("concave", 1e15, 16);
+            const linear = build("linear", 1e15, 16);
+            expect(decodeSignedLutWord(concave, 0)).toBeLessThan(0);
+            expect(decodeSignedLutWord(linear, 0)).toBeGreaterThan(0);
+            expect(build("linear", 1.5, 65537).length).toBe(65537 * small.length / 16);
+        },
+    );
+
+    it("uses the WebGL LUT's rounded IOR for peak travel regardless of cache history", () => {
+        const peak = (ior: number) => resolveSvgPeakDisplacement("convex_circle", 24, 5, ior);
+        let reference = 0;
+        for (let i = 0; i < 512; i++) {
+            const x = Math.min(0.999, Math.max(0.001, (i / 511) ** 2));
+            const angle = Math.asin(1 - x);
+            const bend = angle - Math.asin(Math.sin(angle) / 1.52);
+            reference = Math.max(reference, (24 * Math.cos(angle) + 5) * Math.tan(bend) * evaluateBezelTaperMask(x));
+        }
+        for (const first of [1.5196, 1.5204, (2 ** 32 + 1520) / 1000]) {
+            resetOpticalLutCacheForTesting();
+            peak(first);
+            expect(peak(1.52)).toBeCloseTo(reference, 5);
+        }
+    });
+
+    it("preserves the slow mode when damping squared overflows and free drag when it underflows", () => {
+        const p = buildSpringPropagator(2, { stiffness: 1e200, gamma: 1e200 });
+        // The slow rate approaches -1/2 and the fast mode is negligible.
+        expect(p.c00).toBeCloseTo(Math.exp(-1), 14);
+        expect(p.c01 * 1e200).toBeCloseTo(Math.exp(-1) / 2, 14);
+        expect(p.c10).toBeCloseTo(-Math.exp(-1) / 2, 14);
+        expect(p.c11 * 1e200).toBeCloseTo(-Math.exp(-1) / 4, 14);
+        for (const gamma of [1e-200, 1e308]) {
+            const free = buildSpringPropagator(1 / gamma, { stiffness: 0, gamma });
+            expect(free.c00).toBe(1);
+            expect(free.c01 * gamma).toBeCloseTo((1 - Math.exp(-2)) / 2, 14);
+            expect(free.c11).toBeCloseTo(Math.exp(-2), 14);
+        }
+    });
+
+    it("keeps exact spring times distinct and preserves state at zero elapsed time", () => {
+        const params = { stiffness: 1e24, gamma: 0 };
+        getCachedSpringPropagator(0.016, params);
+        const dt = 0.016 + 5e-13;
+        expect(getCachedSpringPropagator(dt, params).c00).toBeCloseTo(Math.cos(1e12 * dt), 12);
+        expect(stepSpring(1, 0, 1e18, 0, params).value).toBe(1);
+        expect(stepSpring(1e-6, 0, 0, 0, params).value).toBe(1e-6);
+        const state = new Float64Array([Infinity, 0]);
+        stepSpringInPlace(state, 0, Infinity, buildSpringPropagator(0.016, params));
+        expect(state[0]).toBe(0);
+    });
+
+    it("rejects fractional transfer dimensions and unearned replacement credit", () => {
+        expect(canAllocateOpticalTransfer(64, 0.25, 4096)).toBe(false);
+        expect(canAllocateOpticalTransfer(1024, 1024, 4096, 2 ** 30, 64)).toBe(false);
+    });
+
+    it("rebuilds transfer geometry only when the optical texture or its sampling size changes", () => {
+        const drawArrays = vi.fn();
+        const gl = new Proxy({
+            drawArrays,
+            getExtension: (name: string) => name === "EXT_color_buffer_float" ? {} : null,
+            getParameter: () => 4096,
+            FRAMEBUFFER_COMPLETE: 1,
+            checkFramebufferStatus: () => 1,
+        }, { get: (target, key) => Reflect.get(target, key) ?? (() => ({})) }) as unknown as WebGLRenderingContext;
+        const cache = OpticalTransferCache.create(gl, "", "")!;
+        const frame: GlassFrameParams = {
+            width: 100, height: 80, radius: 18, bezel: 10, thickness: 12, scaleRatio: 1,
+            ior: 1.52, blur: 0, surface: "linear", tintColor: [1, 1, 1], tintOpacity: 0, highlight: 1,
+        };
+        const layout = resolveTransferLayout(frame, 100, 80, 14);
+        const render = (texture: WebGLTexture, size: number) =>
+            cache.render(frame, 10, 1, 0, 0, layout, 1, texture, size, false, 0, 0, 1, 0, null);
+        try {
+            const texture = {};
+            render(texture, 256);
+            render(texture, 256);
+            expect(drawArrays).toHaveBeenCalledTimes(3);
+            render(texture, 512);
+            expect(drawArrays).toHaveBeenCalledTimes(5);
+            render({}, 512);
+            expect(drawArrays).toHaveBeenCalledTimes(7);
+        } finally {
+            cache.dispose();
+        }
     });
 
     it("improves outer-rim optical LUT interpolation accuracy via Duffy quadratic regularization", () => {

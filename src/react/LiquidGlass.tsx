@@ -1,9 +1,7 @@
 import {
     forwardRef,
-    useCallback,
     useEffect,
     useLayoutEffect,
-    useRef,
     type ComponentPropsWithoutRef,
     type ElementType,
     type ForwardedRef,
@@ -12,6 +10,7 @@ import {
 } from "react";
 import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type { LiquidGlassOptions } from "../core/types.js";
+import { useGlassHostRef } from "./useGlassHostRef.js";
 import { useLiquidGlass } from "./useLiquidGlass.js";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -75,27 +74,7 @@ const LiquidGlassImpl = forwardRef<HTMLElement, LiquidGlassProps<ElementType>>(
         },
         ref,
     ) {
-        const elRef = useRef<HTMLElement | null>(null);
-        const setMergedRef = useCallback(
-            (node: HTMLElement | null) => {
-                elRef.current = node;
-                if (typeof ref === "function") {
-                    const cleanup: unknown = ref(node);
-                    if (node !== null && typeof cleanup === "function") {
-                        const cleanupCallback = cleanup as () => void;
-                        return () => {
-                            elRef.current = null;
-                            cleanupCallback();
-                        };
-                    }
-                    return;
-                }
-                if (ref) {
-                    ref.current = node;
-                }
-            },
-            [ref],
-        );
+        const [elRef, setMergedRef] = useGlassHostRef(ref, !!as && typeof as !== "string");
 
         useLiquidGlass(elRef, {
             preset,

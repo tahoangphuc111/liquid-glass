@@ -30,11 +30,15 @@ glass.destroy();
 ```
 
 `LiquidGlassInstance` provides:
-- `element` (`HTMLElement`) and `engine` (`"wasm-svg" | "webgl" | "css"`)
+- `element` (`HTMLElement`) and `engine` (`"wasm-svg" | "webgl" | "lite" | "css"`)
 - `update(options)`: updates options in place
 - `refresh()`: re-measures layout and redraws
 - `setSceneCanvas(canvas, sceneElement?)`: passes an external backdrop canvas for WebGL mode
 - `destroy()`: removes observers, listeners, and allocated resources
+
+Use `engine: "lite"`, `data-lg-engine="lite"` or `<liquid-glass engine="lite">` to request lightweight rendering. The active renderer reports `"lite"` through `instance.engine` and `onEngineChange`. A static fallback reports `"css"`.
+
+Optical settings apply during Lite rendering. Call `instance.update({ engine: "auto" })` to resume automatic selection. Hardware limits and sustained load can keep a surface in Lite. Chromium also uses Lite optics for free-drag Regular and Clear buttons in automatic mode. Read `instance.engine` to check the active renderer. See [Lite mode](./advanced-and-styling.md#lite-mode).
 
 ---
 
@@ -52,7 +56,6 @@ Calling it again on an already-bound element updates the active instance in plac
 ```ts
 import { glassEffect } from "@tahoangphuc111/liquid-glass";
 
-// Selector with inline CSS overrides (cleanly restored on update/destroy)
 const group = glassEffect(".toolbar-chip", {
     pill: true,
     interactive: true,
@@ -62,20 +65,16 @@ const group = glassEffect(".toolbar-chip", {
 group.update({ blur: 4 });
 group.destroy();
 
-// Live DOM observation for SPAs, modals, or Shadow DOM containers
 const live = glassEffect(".glass-card", { observe: true, root: shadowRoot });
 
-// Zero-argument declarative activation
 const declarative = glassEffect({ observe: true });
 
-// Or via HTMLElement prototype (CSS declaration string or style object)
 const button = document.querySelector<HTMLButtonElement>("#save-btn")!;
 const btnGlass = button.glassEffect({
     draggable: "elastic",
     css: "padding: 10px 20px; color: white;",
 });
 
-// Pure CSS / SSR inline style object & stylesheet helpers
 const ssrStyle = glassEffect.css({ preset: "frosted", radius: 24 });
 glassEffect.injectStyles(shadowRoot, { nonce: "csp-nonce" });
 const rawCss = glassEffect.styles;
@@ -119,8 +118,10 @@ const navSwitch = createGlassSwitch(document.querySelector("#bottom-nav")!, {
 });
 
 navSwitch.setValue("search");
-navSwitch.setActiveIndex(0, false); // skip animation
+navSwitch.setActiveIndex(0, false);
 ```
+
+Pass `false` as the second argument to `setActiveIndex` to skip the animation.
 
 Additional `LiquidGlassSwitchOptions` (extending `LiquidGlassOptions`):
 - `value`, `defaultValue`: controlled or initial active tab value (resolved from `data-switch-value`, `data-value`, trimmed `textContent`, or item index)
@@ -167,8 +168,11 @@ For selector-driven pages without per-element controllers:
 - `rebuildAllLiquidGlassFilters(configs?)`: re-scans selectors and updates active filters.
 - `registerManagedElement(element, config)` / `unregisterManagedElement(element)`: adds or removes an element manually.
 - `getLiquidGlassStats()`: returns live filter, pool, quality tier, and WASM status counts.
-- `downgradeLiquidGlassToCss()`: forces CSS `backdrop-filter` fallback globally.
+- `shouldUseLiteGlass(mode?)` checks the device policy without creating a canvas or initializing WASM. The result excludes per-control drag settings.
+- `downgradeLiquidGlassToCss()` explicitly switches to the CSS fallback for the page.
 - `destroyLiquidGlass()`: tears down all global listeners and engine state.
+
+Numeric `data-lg-*` attributes accept finite decimal numbers including exponents. Blur, radius, thickness, bezel and maximum refraction also accept a `px` suffix. Invalid strings are ignored. Static light tilt takes exactly two comma-separated numbers. With the built-in batch defaults, a positive `data-lg-abbe-number` enables dispersion. An explicit `data-lg-chromatic-aberration="false"` or `"0"` turns it off. A supplied batch configuration keeps its own dispersion setting unless the element overrides it.
 
 ---
 
@@ -177,7 +181,7 @@ For selector-driven pages without per-element controllers:
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `surface` | `"convex_squircle" \| "convex_circle" \| "linear" \| "lip" \| "concave"` | `"convex_squircle"` | Edge curvature profile |
-| `engine` | `"auto" \| "wasm-svg" \| "webgl" \| "css"` | `"auto"` | Rendering backend |
+| `engine` | `"auto" \| "wasm-svg" \| "webgl" \| "css" \| "lite"` | `"auto"` | Requested renderer |
 | `thickness` | `number` | `48` | Virtual glass thickness in px |
 | `bezel` | `number` | `14` | Requested refraction rim width in CSS px |
 | `adaptiveRefraction` | `boolean` | `false` (`true` on switches) | Fits the rim and maximum refraction travel to the measured size of each glass surface |
@@ -213,6 +217,12 @@ For selector-driven pages without per-element controllers:
 Also exported from `@tahoangphuc111/liquid-glass`: `DEFAULT_GLASS_CONFIG`, `mergeGlassOptions`, and `resolveGlassConfig`.
 
 
+### Regular and Clear
+
+Select `preset: "regular"` for Regular or `preset: "clear"` for Clear. Declarative markup accepts `data-lg-preset="clear"`. A plain `glassEffect(element)` on an ordinary surface uses Regular. Sliders, switches, and `createLiquidGlass` retain their own defaults.
+
+The presets fit the bevel to the short dimension, up to 20 CSS pixels by default. They use fixed lighting in light and dark themes, including when `lightTilt: "pointer"` is set. The general renderer handles hollow surfaces, directional refraction, squircle corners, alternate surface profiles and WebGL surfaces while they merge. See [rim overrides](advanced-and-styling.md#regular-and-clear-rims).
+
 ### Adaptive refraction
 
 WASM/SVG and WebGL reserve the middle third of the short dimension outside the refracting bezel, with a minimum bezel of one CSS pixel. They limit sample travel using the distance from the inside edge of the fitted bezel to the centerline, including the strongest color channel when chromatic aberration is active. The effect follows layout changes without requiring an explicit width or height.
@@ -234,6 +244,6 @@ const glass = createLiquidGlass(panel, {
 glass.update({ saturation: undefined, chromaticAberration: undefined });
 ```
 
-Omit these options to keep the renderer's existing look and the selected preset's dispersion. Saturation affects the backdrop before the tint is composited. A custom `coreFilter` controls its own CSS filter stack. WASM/SVG and WebGL share the same chromatic dispersion model (combining `chromaticAberration`, `abbeNumber`, and `ior` with asymmetric red/blue channel ratios), while the CSS fallback supports saturation.
+Omit these options to keep the selected preset's dispersion. Lite uses 0.25 when the preset has no dispersion. Set `chromaticAberration: false` or `0` to opt out. Saturation affects the backdrop before the tint is composited. A custom `coreFilter` controls its own CSS filter stack. WASM/SVG, WebGL and Lite combine `chromaticAberration`, `abbeNumber`, and `ior`. Regular and Clear center the red and blue samples on green, with a split that falls to zero in the interior. At the 80 px reference height and default power, Regular requests a peak split of 2.5 CSS pixels and Clear requests 3.5 CSS pixels. General materials use asymmetric channel ratios. CSS fallback supports saturation alone.
 
 Use `data-lg-saturation="1.3"`, `data-lg-chromatic-aberration="0.18"`, and `data-lg-abbe-number="28"` in HTML. The value `1` selects full strength, and `true` (or an empty boolean attribute such as `<liquid-glass chromatic-aberration>`) selects the default strength. The `<liquid-glass>` element also accepts `saturation`, `chromatic-aberration`, and `abbe-number` without the `data-lg-` prefix.

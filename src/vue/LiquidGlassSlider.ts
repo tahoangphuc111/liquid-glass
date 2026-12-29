@@ -258,8 +258,6 @@ export const LiquidGlassSlider = defineComponent({
 
         watch(
             [
-                () => props.modelValue,
-                () => props.value,
                 () => props.min,
                 () => props.max,
                 () => props.step,

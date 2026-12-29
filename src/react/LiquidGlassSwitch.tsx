@@ -1,6 +1,5 @@
 import {
     forwardRef,
-    useCallback,
     useEffect,
     useLayoutEffect,
     useRef,
@@ -12,6 +11,7 @@ import {
 } from "react";
 import { resyncGlassRuntimeClasses } from "../core/runtimeClasses.js";
 import type { LiquidGlassSwitchOptions } from "../core/types.js";
+import { useGlassHostRef } from "./useGlassHostRef.js";
 import { useGlassSwitch } from "./useGlassSwitch.js";
 
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -100,27 +100,7 @@ const LiquidGlassSwitchImpl = forwardRef<
     },
     ref,
 ) {
-    const containerRef = useRef<HTMLElement | null>(null);
-    const setMergedRef = useCallback(
-        (node: HTMLElement | null) => {
-            containerRef.current = node;
-            if (typeof ref === "function") {
-                const cleanup: unknown = ref(node);
-                if (node !== null && typeof cleanup === "function") {
-                    const cleanupCallback = cleanup as () => void;
-                    return () => {
-                        containerRef.current = null;
-                        cleanupCallback();
-                    };
-                }
-                return;
-            }
-            if (ref) {
-                ref.current = node;
-            }
-        },
-        [ref],
-    );
+    const [containerRef, setMergedRef] = useGlassHostRef(ref, !!as && typeof as !== "string");
 
     const { refresh } = useGlassSwitch(containerRef, {
         value,
@@ -203,7 +183,7 @@ const LiquidGlassSwitchImpl = forwardRef<
                       item.href ? (
                           <a
                               key={item.value}
-                              href={item.href}
+                              href={item.disabled ? undefined : item.href}
                               className="lg-switch-item"
                               data-switch-value={item.value}
                               role="tab"

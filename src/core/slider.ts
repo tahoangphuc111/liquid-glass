@@ -1,6 +1,6 @@
 import { resolveGlassConfig, resolveGlassSharpness } from "./config.js";
 import { createLiquidGlassController } from "./controller.js";
-import { getMediaQueries, observeSharedElementResize, subscribeSharedWindowScroll } from "./observer.js";
+import { getMediaQueries, observeSharedElementResize, shouldUseLiteGlass, subscribeSharedWindowScroll } from "./observer.js";
 import {
     acquireSharedSceneCapture,
     captureDomToCanvas,
@@ -98,30 +98,25 @@ export function createGlassSlider(
         ensureGlassStyles(input, { nonce: options.styleNonce });
     }
     const parent = input.parentNode;
+    const ownerDoc = input.ownerDocument;
     const originalAriaOrientation = input.getAttribute("aria-orientation");
     const hadNativeClass = input.classList.contains("lg-slider-native");
 
-    const wrapper = document.createElement("div");
+    const wrapper = ownerDoc.createElement("div");
     wrapper.className = "lg-slider";
 
-    const track = document.createElement("div");
+    const track = ownerDoc.createElement("div");
     track.className = "lg-slider-track";
 
-    const fill = document.createElement("div");
+    const fill = ownerDoc.createElement("div");
     fill.className = "lg-slider-fill";
     track.appendChild(fill);
 
-    const thumb = document.createElement("div");
+    const thumb = ownerDoc.createElement("div");
     thumb.className = "lg-slider-thumb";
 
     wrapper.appendChild(track);
     wrapper.appendChild(thumb);
-
-    if (parent) {
-        parent.insertBefore(wrapper, input);
-    }
-    input.classList.add("lg-slider-native");
-    wrapper.appendChild(input);
 
     let requestedSceneElement: HTMLElement | null = options.sceneElement ?? null;
     let requestedSceneCanvas: HTMLCanvasElement | null = options.sceneCanvas ?? null;
@@ -132,8 +127,7 @@ export function createGlassSlider(
     let onEngineChangeCallback = options.onEngineChange;
     let syncCaptureOnEngineChange: (() => void) | null = null;
     let compositeCanvas: HTMLCanvasElement | null = null;
-    const compositeRange: Range | null =
-        typeof document !== "undefined" ? document.createRange() : null;
+    let compositeRange: Range | null = null;
     let externalCapture: SceneCaptureController | null = null;
     let unsubscribeExternal: (() => void) | null = null;
     let observedSceneCanvas: HTMLCanvasElement | null = null;
@@ -157,14 +151,16 @@ export function createGlassSlider(
             restoreAriaOrientation();
         }
     };
-    syncOrientationAttr();
 
+    let glassOptions = stripSliderOwnOptions(options);
     const needsCompositeScene = (): boolean =>
-        Boolean(requestedSceneCanvas || requestedSceneElement);
+        Boolean(requestedSceneCanvas || requestedSceneElement) &&
+        glassOptions.engine !== "css" && !shouldUseLiteGlass(glassOptions.engine);
 
     const ensureCompositeCanvas = (): HTMLCanvasElement => {
         if (!compositeCanvas) {
-            compositeCanvas = document.createElement("canvas");
+            compositeRange = wrapper.ownerDocument.createRange();
+            compositeCanvas = wrapper.ownerDocument.createElement("canvas");
             compositeCanvas.width = 0;
             compositeCanvas.height = 0;
         }
@@ -172,7 +168,6 @@ export function createGlassSlider(
     };
 
     const initialComposite = needsCompositeScene();
-    let glassOptions = stripSliderOwnOptions(options);
     const resolveThumbDefaults = () => {
         const useSliderDefaults = glassOptions.preset === undefined;
         return {
@@ -195,22 +190,21 @@ export function createGlassSlider(
         ...resolveThumbDefaults(),
         interactive: false,
         sceneElement: initialComposite ? wrapper : (requestedSceneElement ?? wrapper),
-        sceneCanvas: initialComposite ? ensureCompositeCanvas() : null,
+        sceneCanvas: initialComposite ? ensureCompositeCanvas() : requestedSceneCanvas,
         onEngineChange(engine) {
             syncCaptureOnEngineChange?.();
             onEngineChangeCallback?.(engine);
         },
     };
 
-    const thumbGlass = createLiquidGlassController(thumb, thumbOptions);
+    let thumbGlass: ReturnType<typeof createLiquidGlassController>;
     let thumbRefreshRaf: number | null = null;
     let forceThumbRefresh = false;
     let motionRaf: number | null = null;
     let lastMotionTime = 0;
     const motionSpringState = new Float64Array(6);
-    motionSpringState[0] = computeRangeProgress(input);
-    let targetProgress = motionSpringState[0]!;
-    let visualProgress = targetProgress;
+    let targetProgress: number;
+    let visualProgress: number;
     let visualVelocity = 0;
     let pressAmount = 0;
     let pressVelocity = 0;
@@ -241,9 +235,12 @@ export function createGlassSlider(
     let lastBackdropSourceHeight = 0;
 
     const { reducedMotionQuery } = getMediaQueries();
-    const isMotionReduced = (): boolean => Boolean(reducedMotionQuery?.matches);
+    const isLite = (): boolean => thumb.hasAttribute("data-lg-lite");
+    const isMotionReduced = (): boolean => isLite() || Boolean(reducedMotionQuery?.matches);
     const syncDisabledState = (): void => {
-        wrapper.classList.toggle("is-disabled", Boolean(input.disabled));
+        const disabled = input.matches(":disabled");
+        wrapper.classList.toggle("is-disabled", disabled);
+        if (disabled && isPressed) onPointerUp();
     };
 
     const applyMotionVars = (): boolean => {
@@ -387,7 +384,7 @@ export function createGlassSlider(
             needsCompositeScene() &&
             Math.abs(visualProgress - lastCompositeVisualProgress) >= compositeThreshold;
         const premeasuredRects = shouldPaintComposite ? measureCompositeRects() : undefined;
-        if (applyMotionVars() && thumbGlass.engine === "webgl") thumbGlass.refreshMotion();
+        if (applyMotionVars() && (thumbGlass.engine === "webgl" || isLite())) thumbGlass.refreshMotion();
         if (shouldPaintComposite) {
             paintCompositeScene(false, premeasuredRects);
         }
@@ -555,8 +552,13 @@ export function createGlassSlider(
     const syncExternalCapture = (): void => {
         if (sliderDestroyed || !needsCompositeScene() || thumbGlass.engine !== "webgl") {
             detachExternalCapture();
+            if (compositeCanvas && thumbGlass.engine !== "webgl") {
+                compositeCanvas.width = 0;
+                compositeCanvas.height = 0;
+            }
             return;
         }
+        if (!compositeCanvas) thumbGlass.setSceneCanvas(ensureCompositeCanvas(), wrapper);
         if (requestedSceneCanvas) {
             if (observedSceneCanvas !== requestedSceneCanvas) {
                 detachExternalCapture();
@@ -598,10 +600,9 @@ export function createGlassSlider(
         }
         paintCompositeScene();
     };
-    syncCaptureOnEngineChange = syncExternalCapture;
 
     const scheduleThumbRefresh = (force = true): void => {
-        if (sliderDestroyed || typeof requestAnimationFrame !== "function") return;
+        if (sliderDestroyed || isLite() || typeof requestAnimationFrame !== "function") return;
         forceThumbRefresh ||= force;
         if (thumbRefreshRaf !== null) return;
         thumbRefreshRaf = requestAnimationFrame(() => {
@@ -616,7 +617,6 @@ export function createGlassSlider(
 
     const syncProgress = (animate = true): void => {
         syncDisabledState();
-        if (input.disabled && isPressed) onPointerUp();
         const progress = computeRangeProgress(input);
         const needsProgressWrite = !hasWrittenProgress || progress !== targetProgress;
         targetProgress = progress;
@@ -642,17 +642,19 @@ export function createGlassSlider(
             visualVelocity = 0;
             motionSpringState[0] = visualProgress;
             motionSpringState[1] = 0;
-            if (applyMotionVars() && thumbGlass.engine === "webgl") {
+            if (applyMotionVars() && (thumbGlass.engine === "webgl" || isLite())) {
                 thumbGlass.refreshMotion();
             }
         }
     };
 
-    let lastEmittedValue = readNumericInputValue(input);
+    let lastEmittedValue: number;
     let lastEventWasInput = false;
+    let inputEventCount = 0;
 
     const onInput = (event: Event): void => {
         if (sliderDestroyed) return;
+        inputEventCount++;
         syncProgress();
         const numericValue = readNumericInputValue(input);
         const isChangeEvent = event.type === "change";
@@ -692,7 +694,7 @@ export function createGlassSlider(
     };
 
     const onPointerDown = (event: PointerEvent): void => {
-        if (sliderDestroyed || input.disabled) return;
+        if (sliderDestroyed || !interactiveEnabled || input.matches(":disabled")) return;
         if ("pointerType" in event && event.pointerType === "mouse" && event.button !== 0) return;
         if (isPressed || activePointerId !== null) return;
         if ("pointerId" in event && typeof event.pointerId === "number") {
@@ -717,9 +719,7 @@ export function createGlassSlider(
                 : ("clientX" in event && typeof event.clientX === "number" ? event.clientX : null);
         pointerDownX = coord;
         wrapper.classList.add("is-active");
-        if (interactiveEnabled) {
-            ensureMotionLoop();
-        }
+        ensureMotionLoop();
         scheduleThumbRefresh();
     };
 
@@ -811,37 +811,81 @@ export function createGlassSlider(
     };
     const onFormReset = (event: Event): void => {
         if (event.target !== input.form) return;
+        const beforeReset = inputEventCount;
         queueMicrotask(() => {
-            if (!sliderDestroyed && !event.defaultPrevented) syncProgress();
+            if (sliderDestroyed || event.defaultPrevented) return;
+            // An input dispatched after reset can already be awaiting its change.
+            if (inputEventCount === beforeReset) lastEventWasInput = false;
+            syncProgress();
         });
     };
-    const unobserveWrapperResize = observeSharedElementResize(wrapper, onLayoutChange);
-    const inputObserver = typeof MutationObserver === "function" ? new MutationObserver(() => {
-        if (!sliderDestroyed) {
-            syncInputAttributes();
-            scheduleThumbRefresh();
-        }
-    }) : null;
-    inputObserver?.observe(input, { attributes: true, attributeFilter: ["min", "max", "step", "value", "disabled", "dir"] });
+    let unobserveWrapperResize: (() => void) | undefined;
+    let inputObserver: MutationObserver | null = null;
+    let resetTarget: EventTarget | undefined;
+    let unsubSharedScroll: (() => void) | undefined;
 
-    const rootNode = input.getRootNode();
-    const isShadowRoot = Boolean(
-        rootNode &&
-            typeof rootNode === "object" &&
-            (rootNode as Node).nodeType === 11 &&
-            "host" in rootNode,
-    );
-    const resetTarget: EventTarget = isShadowRoot ? rootNode : input.ownerDocument;
-    applyMotionVars();
-    syncInputAttributes();
-    syncExternalCapture();
-    input.addEventListener("input", onInput);
-    input.addEventListener("change", onInput);
-    input.addEventListener("pointerdown", onPointerDown);
-    input.addEventListener("lostpointercapture", onPointerUp);
-    reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
-    resetTarget.addEventListener("reset", onFormReset, true);
-    const unsubSharedScroll = subscribeSharedWindowScroll(onScroll);
+    const observeInputAttributes = (): void => {
+        if (!inputObserver) return;
+        inputObserver.disconnect();
+        inputObserver.observe(input, { attributes: true, attributeFilter: ["min", "max", "step", "value", "disabled", "dir"] });
+        // Fieldset disabling exempts descendants of its first legend.
+        for (let parent = wrapper.parentElement; parent; parent = parent.parentElement) {
+            if (parent.localName === "fieldset") {
+                inputObserver.observe(parent, { attributeFilter: ["disabled"], childList: true });
+            }
+        }
+    };
+
+    try {
+        if (parent) {
+            parent.insertBefore(wrapper, input);
+        }
+        input.classList.add("lg-slider-native");
+        wrapper.appendChild(input);
+
+        syncOrientationAttr();
+        thumbGlass = createLiquidGlassController(thumb, thumbOptions);
+        syncCaptureOnEngineChange = syncExternalCapture;
+        targetProgress = computeRangeProgress(input);
+        motionSpringState[0] = targetProgress;
+        visualProgress = targetProgress;
+        lastEmittedValue = readNumericInputValue(input);
+
+        unobserveWrapperResize = observeSharedElementResize(wrapper, onLayoutChange);
+        inputObserver = typeof MutationObserver === "function" ? new MutationObserver(() => {
+            if (!sliderDestroyed) {
+                syncInputAttributes();
+                scheduleThumbRefresh();
+            }
+        }) : null;
+        observeInputAttributes();
+
+        const rootNode = input.getRootNode();
+        const isShadowRoot = Boolean(
+            rootNode &&
+                typeof rootNode === "object" &&
+                (rootNode as Node).nodeType === 11 &&
+                "host" in rootNode,
+        );
+        resetTarget = isShadowRoot ? rootNode : input.ownerDocument;
+        applyMotionVars();
+        syncInputAttributes();
+        syncExternalCapture();
+        input.addEventListener("input", onInput);
+        input.addEventListener("change", onInput);
+        input.addEventListener("pointerdown", onPointerDown);
+        input.addEventListener("lostpointercapture", onPointerUp);
+        reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
+        resetTarget.addEventListener("reset", onFormReset, true);
+        unsubSharedScroll = subscribeSharedWindowScroll(onScroll);
+    } catch (error) {
+        try {
+            destroy();
+        } catch (cleanupError) {
+            console.error("[LiquidGlass] Slider rollback failed", cleanupError);
+        }
+        throw error;
+    }
 
     return {
         get element() {
@@ -859,7 +903,7 @@ export function createGlassSlider(
             input.value = String(value);
             const animateProgress = animate && !isMotionReduced();
             syncProgress(animateProgress);
-            if (!animateProgress) {
+            if (!animateProgress && !isLite()) {
                 paintCompositeScene();
                 thumbGlass.refresh();
             }
@@ -872,7 +916,7 @@ export function createGlassSlider(
         },
         update(nextOptions: Partial<LiquidGlassSliderOptions>) {
             if (sliderDestroyed || Object.keys(nextOptions).length === 0) return;
-            const hadComposite = needsCompositeScene();
+            const hadComposite = compositeCanvas !== null && needsCompositeScene();
             let orientationChanged = false;
             if ("onChange" in nextOptions) {
                 onChangeCallback = nextOptions.onChange;
@@ -916,16 +960,16 @@ export function createGlassSlider(
                     bouncePos = 0;
                     bounceVel = 0;
                     lastBounceEdge = 0;
-                    if (applyMotionVars() && thumbGlass.engine === "webgl") {
+                    if (applyMotionVars() && (thumbGlass.engine === "webgl" || isLite())) {
                         thumbGlass.refreshMotion();
                     }
                 }
             }
 
-            const useComposite = needsCompositeScene();
             const prevEffectiveSharpness = cachedSliderSharpness;
             const thumbPatch = stripSliderOwnOptions(nextOptions);
             glassOptions = { ...glassOptions, ...thumbPatch };
+            const useComposite = needsCompositeScene();
             const defaults = resolveThumbDefaults();
             const nextEffectiveSharpness = resolveSliderSharpness();
             cachedSliderSharpness = nextEffectiveSharpness;
@@ -934,9 +978,11 @@ export function createGlassSlider(
             if ("preset" in thumbPatch || "thickness" in thumbPatch) thumbPatch.thickness = defaults.thickness;
             if ("pill" in thumbPatch) thumbPatch.pill = defaults.pill;
             delete thumbPatch.interactive;
-            if (useComposite !== hadComposite) {
-                thumbPatch.sceneElement = wrapper;
-                thumbPatch.sceneCanvas = useComposite ? ensureCompositeCanvas() : null;
+            // Lite and CSS thumbs consume the source directly, without a composite canvas.
+            const directSceneUpdate = !useComposite && ("sceneCanvas" in nextOptions || "sceneElement" in nextOptions);
+            if (useComposite !== hadComposite || "engine" in thumbPatch || directSceneUpdate) {
+                thumbPatch.sceneElement = useComposite ? wrapper : (requestedSceneElement ?? wrapper);
+                thumbPatch.sceneCanvas = useComposite ? ensureCompositeCanvas() : requestedSceneCanvas;
             }
             if (Object.keys(thumbPatch).length > 0) thumbGlass.update(thumbPatch);
             syncProgress();
@@ -959,8 +1005,8 @@ export function createGlassSlider(
         },
         refresh() {
             if (sliderDestroyed) return;
-            rtlMeasured = false;
-            syncProgress();
+            observeInputAttributes();
+            syncInputAttributes();
             if (thumbGlass.engine === "webgl" && needsCompositeScene()) {
                 externalCapture?.scheduleCapture();
                 paintCompositeScene();
@@ -979,33 +1025,39 @@ export function createGlassSlider(
             }
             const useComposite = needsCompositeScene();
             thumbGlass.setSceneCanvas(
-                useComposite ? ensureCompositeCanvas() : null,
+                useComposite ? ensureCompositeCanvas() : requestedSceneCanvas,
                 useComposite ? wrapper : (requestedSceneElement ?? wrapper),
             );
             syncExternalCapture();
         },
-        destroy() {
-            if (sliderDestroyed) return;
-            sliderDestroyed = true;
-            if (thumbRefreshRaf !== null && typeof cancelAnimationFrame === "function") {
-                cancelAnimationFrame(thumbRefreshRaf);
-                thumbRefreshRaf = null;
-            }
-            stopMotionLoop();
-            detachExternalCapture();
-            unobserveWrapperResize();
-            inputObserver?.disconnect();
-            input.removeEventListener("input", onInput);
-            input.removeEventListener("change", onInput);
-            input.removeEventListener("pointerdown", onPointerDown);
-            input.removeEventListener("lostpointercapture", onPointerUp);
-            reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
-            resetTarget.removeEventListener("reset", onFormReset, true);
-            activePointerId = null;
-            detachDragWindowListeners();
-            unsubSharedScroll();
+        destroy,
+    };
 
-            thumbGlass.destroy();
+    function destroy(): void {
+        if (sliderDestroyed) return;
+        sliderDestroyed = true;
+        if (thumbRefreshRaf !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(thumbRefreshRaf);
+            thumbRefreshRaf = null;
+        }
+        stopMotionLoop();
+        detachExternalCapture();
+        unobserveWrapperResize?.();
+        inputObserver?.disconnect();
+        input.removeEventListener("input", onInput);
+        input.removeEventListener("change", onInput);
+        input.removeEventListener("pointerdown", onPointerDown);
+        input.removeEventListener("lostpointercapture", onPointerUp);
+        reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
+        resetTarget?.removeEventListener("reset", onFormReset, true);
+        activePointerId = null;
+        detachDragWindowListeners();
+        unsubSharedScroll?.();
+
+        try {
+            thumbGlass?.destroy();
+        } finally {
+            // Restore the input even if releasing WebGL triggers a throwing peer.
             compositeRange?.collapse(true);
             if (compositeCanvas) {
                 compositeCanvas.width = 0;
@@ -1019,13 +1071,17 @@ export function createGlassSlider(
             if (!hadNativeClass) input.classList.remove("lg-slider-native");
 
             if (wrapper.parentNode) {
-                if (input.parentNode === wrapper) {
-                    wrapper.parentNode.insertBefore(input, wrapper);
+                // Frameworks can replace the input or insert a sibling before
+                // teardown. Only the generated track and thumb belong to us.
+                for (const child of Array.from(wrapper.childNodes)) {
+                    if (child !== track && child !== thumb && child.parentNode === wrapper) {
+                        wrapper.before(child);
+                    }
                 }
                 wrapper.remove();
             } else if (input.parentElement === wrapper) {
                 wrapper.removeChild(input);
             }
-        },
-    };
+        }
+    }
 }

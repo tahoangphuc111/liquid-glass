@@ -34,6 +34,7 @@ export function useLiquidGlass(
 ): UseVueLiquidGlassResult {
     const context = useLiquidGlassContext();
     const engine = ref<GlassEngine>("css");
+    let disposed = false;
     let instance: LiquidGlassInstance | null = null;
     let prevMergedOptions: LiquidGlassOptions | null = null;
 
@@ -89,7 +90,12 @@ export function useLiquidGlass(
 
         if (!instance || instance.element !== element) {
             instance?.destroy();
-            instance = createLiquidGlass(element, mergedOptions);
+            instance = null;
+            if (disposed) return;
+            const created = createLiquidGlass(element, mergedOptions);
+            // The initial engine callback may synchronously unmount this owner.
+            if (disposed) return created.destroy();
+            instance = created;
             prevMergedOptions = mergedOptions;
             engine.value = instance.engine;
         } else {
@@ -97,6 +103,7 @@ export function useLiquidGlass(
             prevMergedOptions = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instance.update(patch);
+                if (!instance) return;
             }
             engine.value = instance.engine;
         }
@@ -117,6 +124,7 @@ export function useLiquidGlass(
     );
 
     onBeforeUnmount(() => {
+        disposed = true;
         instance?.destroy();
         instance = null;
         prevMergedOptions = null;

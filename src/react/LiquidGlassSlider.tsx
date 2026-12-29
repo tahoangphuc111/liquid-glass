@@ -146,7 +146,7 @@ export const LiquidGlassSlider = forwardRef<HTMLInputElement, LiquidGlassSliderP
                 return;
             }
             refresh();
-        }, [value, min, max, step, disabled, refresh]);
+        }, [min, max, step, disabled, refresh]);
 
         const hostStyle = style ? { display: "block", ...style } : { display: "contents" };
         const inputClassName = className ? `lg-slider-native ${className}` : "lg-slider-native";

@@ -158,6 +158,24 @@ describe("Next.js bindings (@tahoangphuc111/liquid-glass/next)", () => {
         expect(handleChange.mock.calls[0]?.[0]).toBe("home");
     });
 
+    it("reselects the current route after its link is re-enabled", () => {
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+        const onChange = vi.fn();
+        const tabs = (disabled: boolean) => (
+            <LiquidGlassSwitch engine="lite" pathname="/docs" onChange={onChange} items={[
+                { value: "home", href: "/", label: "Home" },
+                { value: "docs", href: "/docs", label: "Docs", disabled },
+            ]} />
+        );
+        const view = render(tabs(false));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Docs");
+        view.rerender(tabs(true));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Home");
+        view.rerender(tabs(false));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Docs");
+        expect(onChange).not.toHaveBeenCalled();
+    });
+
     it("syncs route on client-side history.pushState when pathname prop is omitted", async () => {
         window.history.replaceState(null, "", "/home");
 

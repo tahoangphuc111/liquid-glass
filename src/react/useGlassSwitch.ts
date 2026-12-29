@@ -16,6 +16,7 @@ import {
     serializeSwitchLayerOptionsKey,
     useLiquidGlassContext,
 } from "./context.js";
+import { useCommittedRef } from "./useCommittedRef.js";
 
 export interface UseGlassSwitchResult {
     engine: GlassEngine;
@@ -42,28 +43,22 @@ export function useGlassSwitch(
     const [activeIndex, setActiveIndexState] = useState<number>(0);
 
     const { sceneElement, sceneCanvas } = resolveContextSceneTargets(options, context);
-    const controlledValueRef = useRef(options.value);
-    controlledValueRef.current = options.value;
-    const onChangeRef = useRef(options.onChange);
-    onChangeRef.current = options.onChange;
-    const onEngineChangeRef = useRef(options.onEngineChange);
-    onEngineChangeRef.current = options.onEngineChange;
-    const defaultOnEngineChangeRef = useRef(context?.defaults?.onEngineChange);
-    defaultOnEngineChangeRef.current = context?.defaults?.onEngineChange;
-    const onDragChangeRef = useRef(options.onDragChange);
-    onDragChangeRef.current = options.onDragChange;
-    const defaultOnDragChangeRef = useRef(context?.defaults?.onDragChange);
-    defaultOnDragChangeRef.current = context?.defaults?.onDragChange;
+    const callbacks = useCommittedRef({
+        controlledValue: options.value,
+        onChange: options.onChange,
+        onEngineChange: options.onEngineChange ?? context?.defaults.onEngineChange,
+        onDragChange: options.onDragChange ?? context?.defaults.onDragChange,
+    });
 
     const handleChange = useCallback(
         (nextValue: string, nextIndex: number, itemElement: HTMLElement) => {
             setValueState(nextValue);
             setActiveIndexState(nextIndex);
-            onChangeRef.current?.(nextValue, nextIndex, itemElement);
-            if (controlledValueRef.current !== undefined) {
+            callbacks.current.onChange?.(nextValue, nextIndex, itemElement);
+            if (callbacks.current.controlledValue !== undefined) {
                 queueMicrotask(() => {
                     const currentInstance = instanceRef.current;
-                    const latestControlled = controlledValueRef.current;
+                    const latestControlled = callbacks.current.controlledValue;
                     if (!currentInstance || latestControlled === undefined) return;
                     if (currentInstance.value !== latestControlled) {
                         currentInstance.update({ value: latestControlled });
@@ -77,26 +72,23 @@ export function useGlassSwitch(
     );
     const handleDragChange = useCallback(
         (offsetX: number, offsetY: number, isDragging: boolean) => {
-            const dragCallback = onDragChangeRef.current ?? defaultOnDragChangeRef.current;
-            dragCallback?.(offsetX, offsetY, isDragging);
+            callbacks.current.onDragChange?.(offsetX, offsetY, isDragging);
         },
         [],
     );
     const handleEngineChange = useCallback((nextEngine: GlassEngine) => {
         setEngine(nextEngine);
-        const engineCallback = onEngineChangeRef.current ?? defaultOnEngineChangeRef.current;
-        engineCallback?.(nextEngine);
+        callbacks.current.onEngineChange?.(nextEngine);
     }, []);
 
-    const latestMergedOptionsRef = useRef<LiquidGlassSwitchOptions>({});
-    latestMergedOptionsRef.current = {
+    const latestMergedOptionsRef = useCommittedRef<LiquidGlassSwitchOptions>({
         ...mergeGlassOptions(context?.defaults, options),
         sceneCanvas,
         sceneElement,
         onChange: handleChange,
         onDragChange: handleDragChange,
         onEngineChange: handleEngineChange,
-    };
+    });
 
     const syncTargetElement = useCallback(() => {
         const element = targetRef.current;
@@ -268,6 +260,11 @@ export function useGlassSwitch(
         const instance = instanceRef.current;
         if (!instance) return;
         instance.refresh();
+        // Re-measuring the items can select a fallback while the controlled value is unchanged.
+        const controlled = callbacks.current.controlledValue;
+        if (controlled !== undefined && instance.value !== controlled) {
+            instance.update({ value: controlled });
+        }
         setValueState(instance.value);
         setActiveIndexState(instance.activeIndex);
     }, []);

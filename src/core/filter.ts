@@ -1,3 +1,6 @@
+import { ensureSvgDefs, releaseEmptyDefs } from "./svgScope.js";
+import { resolveMaterialLens } from "./material.js";
+import { addMaterialDetail, hazeScale, addMaterialMaps, finishMaterialFilter, reflectionGain, type MaterialFilter, type MaterialNodes } from "./materialSvg.js";
 import {
     BLUR_EDGE_MODE,
     GLASS_COLOR_MATRIX,
@@ -20,9 +23,11 @@ import {
     MAX_DISPLACEMENT_TEXELS,
     releaseCachedDisplacementBlobUrl,
     setOnBlobUrlEvicted,
+    setOnDisplacementEvicted,
 } from "./wasm.js";
 
 export interface FilterArchetype {
+    readonly cacheKey: string;
     targetW: number;
     targetH: number;
     effectiveScale: number;
@@ -37,13 +42,16 @@ export interface FilterArchetype {
     filterH: string;
     debugStr: string;
     decoded: boolean;
+    decodeFailed?: boolean;
     preloadPromise: Promise<void> | null;
     finishPreload?: (completed: boolean, reuseImage: boolean) => void;
     refCount: number;
     evicted: boolean;
+    bitmapEvicted?: boolean;
 }
 
 export interface PooledFilterElement extends SVGFilterElement {
+    _material?: MaterialNodes;
     _isStd?: boolean;
     _isChroma?: boolean;
     _hasMatrix?: boolean;
@@ -70,6 +78,7 @@ interface PooledFeDisplacementElement extends SVGFEDisplacementMapElement {
 
 export interface SharedFilterRecord {
     key: string;
+    scoped?: boolean;
     baseKey?: string;
     filterId: string;
     filterIdT1: string;
@@ -152,6 +161,36 @@ export function resetArchetypeHotSlots(): void {
     lastArchVal2 = null;
 }
 
+function evictArchetype(arch: FilterArchetype): void {
+    arch.evicted = true;
+    if (filterArchetypeCache.get(arch.cacheKey) === arch) {
+        filterArchetypeCache.delete(arch.cacheKey);
+    }
+    if (lastArchVal1 === arch || lastArchVal2 === arch) resetArchetypeHotSlots();
+    if (arch.refCount === 0 && arch.blobUrl) {
+        if (releaseCachedDisplacementBlobUrl(arch.blobUrl)) decrementActiveBlobUrlCount();
+        arch.blobUrl = null;
+    }
+}
+
+function releaseArchetype(arch: FilterArchetype): void {
+    if (arch.refCount > 0) arch.refCount--;
+    // Keep healthy idle maps warm, but retire evicted or failed ones with their last owner.
+    if (arch.refCount === 0 && (arch.evicted || arch.bitmapEvicted || arch.decodeFailed)) {
+        evictArchetype(arch);
+    }
+}
+
+setOnDisplacementEvicted((blob) => {
+    // Multiple archetypes can share the same f32 bitmap. Keep active ones
+    // shareable until the last record leaves, even under byte pressure.
+    for (const arch of filterArchetypeCache.values()) {
+        if (arch.blob !== blob) continue;
+        if (arch.refCount === 0) evictArchetype(arch);
+        else arch.bitmapEvicted = true;
+    }
+});
+
 const getNowMs = (): number =>
     typeof performance !== "undefined" ? performance.now() : Date.now();
 
@@ -197,6 +236,7 @@ function createDisplacementNode(
     dispMapSource: string,
     scaleValue: string,
     resultId: string,
+    xChannel: "A" | "R",
 ): PooledFeDisplacementElement {
     const feDisp = document.createElementNS(
         SVG_NS,
@@ -205,7 +245,8 @@ function createDisplacementNode(
     feDisp.setAttribute("in", dispMapIn);
     feDisp.setAttribute("in2", dispMapSource);
     feDisp.setAttribute("scale", scaleValue);
-    feDisp.setAttribute("xChannelSelector", "R");
+    feDisp._lastScale = scaleValue;
+    feDisp.setAttribute("xChannelSelector", xChannel);
     feDisp.setAttribute("yChannelSelector", "G");
     feDisp.setAttribute("result", resultId);
     return feDisp;
@@ -241,6 +282,7 @@ export function buildFilterElement(
     chromaticAberration?: boolean | number,
     abbeNumber?: number,
     ior?: number,
+    material?: MaterialFilter,
 ): { filterNode: PooledFilterElement; feImage: PooledFeImageElement } {
     const numericBlur = typeof blurAmt === "string" ? parseFloat(blurAmt) : blurAmt;
     const effectiveChroma = resolveEffectiveChromaticAberration(chromaticAberration, abbeNumber, ior);
@@ -249,11 +291,11 @@ export function buildFilterElement(
         numericScale,
         effectiveChroma,
     );
-    const useChromatic = effectiveChroma > 0 && scalePlus - scaleMinus >= MIN_CHROMATIC_SCALE_DELTA;
-    const warmScaleStr = scaleMinus.toFixed(2);
-    const coolScaleStr = formatBoundedDisplacementScale(scalePlus);
+    const useChromatic = material?.useChromatic ?? (effectiveChroma > 0 && scalePlus - scaleMinus >= MIN_CHROMATIC_SCALE_DELTA);
+    const warmScaleStr = material?.warmScale ?? scaleMinus.toFixed(2);
+    const coolScaleStr = material?.coolScale ?? formatBoundedDisplacementScale(scalePlus);
 
-    const isPoolableShape =
+    const isPoolableShape = !material &&
         !(PREBLUR_MODE === "svg" && numericBlur > 0) &&
         !isT1 &&
         dispSmooth <= 0 &&
@@ -364,7 +406,7 @@ export function buildFilterElement(
     filterNode.setAttribute("height", filterH);
     filterNode.setAttribute("color-interpolation-filters", "sRGB");
 
-    let dispMapIn = "SourceGraphic";
+    let dispMapIn = material ? addMaterialDetail(filterNode, material) : "SourceGraphic";
     if (PREBLUR_MODE === "svg" && numericBlur > 0) {
         const blurNode = document.createElementNS(SVG_NS, "feGaussianBlur");
         blurNode.setAttribute("in", "SourceGraphic");
@@ -388,6 +430,7 @@ export function buildFilterElement(
     const dispMapResult = isT1 ? "disp_map_t1" : "disp_map";
     feImage.setAttribute("result", dispMapResult);
     filterNode.appendChild(feImage);
+    if (material) addMaterialMaps(filterNode, feImage, height, material.config.highlight !== 0);
 
     let dispMapSource = dispMapResult;
     if (!isT1 && dispSmooth > 0) {
@@ -401,6 +444,7 @@ export function buildFilterElement(
         dispMapSource = smoothResult;
     }
 
+    const xChannel = material ? "A" : "R";
     const dispResult = isT1 ? "displaced_t1" : "displaced";
     let feDisp: PooledFeDisplacementElement | undefined;
     let feDispWarm: PooledFeDisplacementElement | undefined;
@@ -418,15 +462,12 @@ export function buildFilterElement(
         const redGreenMixId = `rg_mix${suffix}`;
         const rgbMixId = `rgb_mix${suffix}`;
 
-        feDispWarm = createDisplacementNode(dispMapIn, dispMapSource, warmScaleStr, warmDispId);
-        feDispBase = createDisplacementNode(dispMapIn, dispMapSource, scale, baseDispId);
-        feDispCool = createDisplacementNode(dispMapIn, dispMapSource, coolScaleStr, coolDispId);
+        feDispWarm = createDisplacementNode(dispMapIn, dispMapSource, warmScaleStr, warmDispId, xChannel);
+        feDispBase = createDisplacementNode(dispMapIn, dispMapSource, scale, baseDispId, xChannel);
+        feDispCool = createDisplacementNode(dispMapIn, dispMapSource, coolScaleStr, coolDispId, xChannel);
         filterNode.appendChild(feDispWarm);
         filterNode.appendChild(feDispBase);
         filterNode.appendChild(feDispCool);
-        // Isolate unpremultiplied R/G/B with unit alpha so arithmetic recombination preserves
-        // full channel brightness, then restore exact source alpha via operator="in" against
-        // the central green pass (eliminating alpha doubling and green-channel ghosting).
         filterNode.appendChild(
             createChannelMatrixNode(
                 warmDispId,
@@ -478,8 +519,16 @@ export function buildFilterElement(
         feRestoreAlpha.setAttribute("result", dispResult);
         filterNode.appendChild(feRestoreAlpha);
     } else {
-        feDisp = createDisplacementNode(dispMapIn, dispMapSource, scale, dispResult);
+        feDisp = createDisplacementNode(dispMapIn, dispMapSource, scale, dispResult, xChannel);
         filterNode.appendChild(feDisp);
+    }
+
+    if (material) {
+        filterNode._feDisp = feDisp;
+        filterNode._feDispWarm = feDispWarm;
+        filterNode._feDispBase = feDispBase;
+        filterNode._feDispCool = feDispCool;
+        filterNode._material = finishMaterialFilter(filterNode, material, addMaterialDetail(filterNode, material, dispResult), scale);
     }
 
     if (colorMatrix && !isT1 && !USE_CSS_SATURATION) {
@@ -502,7 +551,6 @@ export function buildFilterElement(
         feImage._lastHref = combinedUrl;
         feImage._lastW = width;
         feImage._lastH = height;
-        feDisp._lastScale = scale;
     } else if (isChromaticStandard && feDispWarm && feDispBase && feDispCool) {
         filterNode._isChroma = true;
         filterNode._hasMatrix = hasMatrix;
@@ -517,9 +565,6 @@ export function buildFilterElement(
         feImage._lastHref = combinedUrl;
         feImage._lastW = width;
         feImage._lastH = height;
-        feDispWarm._lastScale = warmScaleStr;
-        feDispBase._lastScale = scale;
-        feDispCool._lastScale = coolScaleStr;
     }
 
     return { filterNode, feImage };
@@ -567,7 +612,7 @@ export function startMapPreload(
                 freePreloadImages.push(img);
             }
             record.preloadTimerId = null;
-            if (completed) {
+            if (completed && !archetype?.decodeFailed) {
                 record.ready = true;
                 if (archetype) archetype.decoded = true;
                 markDisplacementBlobUrlDecoded(blobUrl);
@@ -580,16 +625,27 @@ export function startMapPreload(
         };
 
         const settle = () => finish(true, true);
+        const fail = () => {
+            if (archetype && (record.finishPreload === finish || archetype.finishPreload === finish)) {
+                archetype.decodeFailed = true;
+            }
+            finish(false, false);
+        };
         record.finishPreload = finish;
         if (archetype) archetype.finishPreload = finish;
         record.preloadTimerId = setTimeout(settle, MAP_PRELOAD_TIMEOUT_MS);
-        if (typeof img.decode === "function") {
-            img.src = blobUrl;
-            img.decode().then(settle, settle);
-        } else {
-            img.onload = settle;
-            img.onerror = settle;
-            img.src = blobUrl;
+        try {
+            if (typeof img.decode === "function") {
+                img.src = blobUrl;
+                img.decode().then(settle, fail);
+            } else {
+                img.onload = settle;
+                img.onerror = fail;
+                img.src = blobUrl;
+            }
+        } catch {
+            // A synchronous failure needs the same timer and owner cleanup as a rejection.
+            fail();
         }
     });
 
@@ -612,14 +668,20 @@ export function resolveSvgFilterScales(
     actualH: number,
     tier: number,
 ): ResolvedSvgFilterScales {
-    const effectiveChroma =
-        tier >= 2
-            ? 0
-            : resolveEffectiveChromaticAberration(
-                  config.chromaticAberration,
-                  config.abbeNumber,
-                  config.ior,
-              );
+    if (config.variant) {
+        const { travel, dispersion } = resolveMaterialLens(config, Math.min(actualW, actualH), archetype.clampedBezel, tier);
+        const scale = travel * 2;
+        const split = dispersion;
+        return {
+            scaleValue: scale.toFixed(3),
+            warmScale: Math.max(0, scale - split).toFixed(3),
+            coolScale: (scale + split).toFixed(3),
+            useChromatic: split >= 0.01,
+        };
+    }
+    const effectiveChroma = resolveEffectiveChromaticAberration(
+        config.chromaticAberration, config.abbeNumber, config.ior,
+    );
     const span = getRefractionSpan(
         actualW,
         actualH,
@@ -654,6 +716,34 @@ export function resolveSvgFilterScales(
     };
 }
 
+function updateScale(ray: PooledFeDisplacementElement, scale: string): void {
+    if (ray._lastScale !== scale) {
+        ray.setAttribute("scale", scale);
+        ray._lastScale = scale;
+    }
+}
+
+// Call only for a record keyed to this scope. A connected SVG can have
+// migrated independently of its consumer, including during image preload.
+export function ensureLocalFilter(record: SharedFilterRecord, scope: Document | ShadowRoot): boolean {
+    const { node, nodeT1 } = record;
+    if (!node) return false;
+    if (!node.isConnected) {
+        // An exact DOM snapshot can replace our defs while decoding. Recover
+        // the live subtree before cancelling the pending owner's only lease.
+        if (!scope.getElementById(record.filterId)) return false;
+        ensureSvgDefs(scope);
+        if (!node.isConnected) return false;
+    }
+    const move = node.getRootNode() !== scope;
+    const moveT1 = nodeT1 && nodeT1.getRootNode() !== scope;
+    if (!move && !moveT1) return true;
+    const defs = ensureSvgDefs(scope);
+    if (!defs) return false;
+    reattachFilters(defs, move ? node : null, moveT1 ? nodeT1 : null);
+    return true;
+}
+
 export function tryUpdateFilterScalesInPlace(
     oldKey: string,
     newKey: string,
@@ -662,6 +752,7 @@ export function tryUpdateFilterScalesInPlace(
     actualW: number,
     actualH: number,
     tier: number,
+    scope?: Document | ShadowRoot,
 ): SharedFilterRecord | null {
     if (oldKey === newKey || sharedFilters.has(newKey)) return null;
     const record = sharedFilters.get(oldKey);
@@ -674,36 +765,33 @@ export function tryUpdateFilterScalesInPlace(
         record.actualH !== actualH ||
         !record.archetype ||
         !record.node?.isConnected ||
-        record.nodeT1 !== null
+        record.nodeT1 !== null ||
+        (scope && !ensureLocalFilter(record, scope))
     ) {
         return null;
     }
 
     const filterNode = record.node;
     const resolved = resolveSvgFilterScales(record.archetype, config, actualW, actualH, tier);
+    const { _material: material, _feDisp, _feDispWarm, _feDispBase, _feDispCool } = filterNode;
+    if (Boolean(material) !== Boolean(config.variant)) return null;
+    const center = resolved.useChromatic ? _feDispBase : _feDisp;
+    if (!center) return null;
     if (resolved.useChromatic) {
-        if (!filterNode._isChroma || !filterNode._feDispWarm || !filterNode._feDispBase || !filterNode._feDispCool) {
-            return null;
-        }
-        if (filterNode._feDispWarm._lastScale !== resolved.warmScale) {
-            filterNode._feDispWarm.setAttribute("scale", resolved.warmScale);
-            filterNode._feDispWarm._lastScale = resolved.warmScale;
-        }
-        if (filterNode._feDispBase._lastScale !== resolved.scaleValue) {
-            filterNode._feDispBase.setAttribute("scale", resolved.scaleValue);
-            filterNode._feDispBase._lastScale = resolved.scaleValue;
-        }
-        if (filterNode._feDispCool._lastScale !== resolved.coolScale) {
-            filterNode._feDispCool.setAttribute("scale", resolved.coolScale);
-            filterNode._feDispCool._lastScale = resolved.coolScale;
-        }
-    } else {
-        if (!filterNode._isStd || !filterNode._feDisp) {
-            return null;
-        }
-        if (filterNode._feDisp._lastScale !== resolved.scaleValue) {
-            filterNode._feDisp.setAttribute("scale", resolved.scaleValue);
-            filterNode._feDisp._lastScale = resolved.scaleValue;
+        if (!_feDispWarm || !_feDispCool) return null;
+        updateScale(_feDispWarm, resolved.warmScale);
+        updateScale(_feDispCool, resolved.coolScale);
+    }
+    if (material?.haze && center._lastScale !== resolved.scaleValue) {
+        const blur = Math.min(60, config.blur) * (tier === 0 ? 1 : 0.5);
+        material.haze.setAttribute("scale", hazeScale(blur, config.variant === "clear", resolved.scaleValue));
+    }
+    updateScale(center, resolved.scaleValue);
+    if (material?.reflection) {
+        const gain = reflectionGain(config);
+        if (material.gain !== gain) {
+            material.reflection.setAttribute("k1", String(gain));
+            material.gain = gain;
         }
     }
 
@@ -719,6 +807,10 @@ export function resolveSvgMapScale(
     config: GlassConfig, w: number, h: number, radius: number,
     bezel: number, rasterScale: number, tier: number,
 ): number {
+    if (config.variant) {
+        const budget = Math.sqrt(MAX_DISPLACEMENT_TEXELS / Math.max(1, w * h));
+        return Math.min(budget, tier === 0 ? 2 : 1);
+    }
     const isAxisX = config.axis === "x";
     const base = pickMapScale(w, h, bezel, radius, config.blur, isAxisX);
     if (radius <= 0) return base;
@@ -741,13 +833,38 @@ export function resolveSvgMapScale(
     return isAxisX ? scale : Math.min(scale, maxTexelScale);
 }
 
+function reattachFilters(defs: SVGDefsElement, node: PooledFilterElement | null, t1: PooledFilterElement | null): void {
+    const parent = node?.parentNode;
+    const next = node?.nextSibling ?? null;
+    const parentT1 = t1?.parentNode;
+    let nextT1: ChildNode | null = null;
+    try {
+        if (node) defs.appendChild(node);
+        if (t1) {
+            nextT1 = t1.nextSibling;
+            defs.appendChild(t1);
+        }
+    } catch (error) {
+        // Undo moves in reverse order, including an append that inserted before throwing.
+        if (t1?.parentNode === defs) {
+            if (parentT1) parentT1.insertBefore(t1, nextT1);
+            else t1.remove();
+        }
+        if (node?.parentNode === defs) {
+            if (parent) parent.insertBefore(node, next);
+            else node.remove();
+        }
+        releaseEmptyDefs(defs);
+        throw error;
+    }
+}
+
 export function acquireSharedFilter(
     options: AcquireFilterOptions,
     tier = 0,
 ): SharedFilterRecord | null {
     const {
         sharedKey,
-        baseKey,
         config,
         w,
         h,
@@ -777,15 +894,16 @@ export function acquireSharedFilter(
             resolvedSharedKey = exactKey;
             continue;
         }
+        if (existingRecord.archetype?.decodeFailed) return null;
+        const { node, nodeT1 } = existingRecord;
+        const move = node && node.parentNode !== svgDefs;
+        const moveT1 = nodeT1 && nodeT1.parentNode !== svgDefs;
+        if (svgDefs && (move || moveT1)) {
+            reattachFilters(svgDefs, move ? node : null, moveT1 ? nodeT1 : null);
+        }
         lruUnusedFilterKeys.delete(resolvedSharedKey);
         existingRecord.refCount++;
         existingRecord.lastUsed = now;
-        if (existingRecord.node && !existingRecord.node.isConnected && existingRecord.node.parentNode !== svgDefs && svgDefs) {
-            svgDefs.appendChild(existingRecord.node);
-        }
-        if (existingRecord.nodeT1 && !existingRecord.nodeT1.isConnected && existingRecord.nodeT1.parentNode !== svgDefs && svgDefs) {
-            svgDefs.appendChild(existingRecord.nodeT1);
-        }
         return existingRecord;
     }
 
@@ -793,15 +911,21 @@ export function acquireSharedFilter(
     const ior = config.ior;
     const cornerStyle = config.cornerStyle === "squircle" ? "squircle" : "circular";
     const isAxisX = config.axis === "x";
-    const clampedBezel = resolveRefractionBezel(isAxisX ? w : Math.min(w, h), config.bezel, config.adaptiveRefraction === true);
+    const clampedBezel = config.variant
+        ? resolveMaterialLens(config, Math.min(w, h), radius, tier).depth
+        : resolveRefractionBezel(isAxisX ? w : Math.min(w, h), config.bezel, config.adaptiveRefraction === true);
     const activeScale = options.mapScale ?? resolveSvgMapScale(config, w, h, radius, clampedBezel, rasterScale, tier);
     const svgBlur = PREBLUR_MODE === "svg" ? blurAmt : 0;
     const glassThickness = config.thickness;
-    const canonicalRadius = config.pill ? 0 : radius;
+    const fullPill = config.pill && (!config.variant || radius >= Math.min(w, h) / 2);
+    const canonicalRadius = fullPill && !config.variant ? 0 : radius;
     const canonicalH = isAxisX ? 1 : h;
     const canonicalEdgeFade =
         isAxisX || config.refractionDirection === "all" ? 0 : config.refractionEdgeFade;
-    const archetypeKey = `${w}|${canonicalH}|${canonicalRadius}|${clampedBezel}|${glassThickness}|${Math.fround(ior)}|${surface}|${cornerStyle}|${config.pill ? 1 : 0}|${isAxisX ? 1 : 0}|${config.refractionDirection}|${canonicalEdgeFade}|${svgBlur}|${activeScale}`;
+    const archetypeKey = config.variant
+        ? [config.variant, w, h, canonicalRadius, clampedBezel, activeScale, isAxisX, fullPill].join("|")
+        : [w, canonicalH, canonicalRadius, clampedBezel, glassThickness, Math.fround(ior), surface, cornerStyle,
+            config.pill ? 1 : 0, isAxisX ? 1 : 0, config.refractionDirection, canonicalEdgeFade, svgBlur, activeScale].join("|");
     let archetype: FilterArchetype | null = null;
     if (lastArchVal1 && !lastArchVal1.evicted && archetypeKey === lastArchKey1) {
         archetype = lastArchVal1;
@@ -853,7 +977,7 @@ export function acquireSharedFilter(
                 effectiveScale,
                 ior,
                 surface,
-                config.pill,
+                fullPill,
                 isAxisX,
                 cornerStyle,
                 config,
@@ -876,6 +1000,7 @@ export function acquireSharedFilter(
             const filterH = padPx === 0 ? "100%" : `${(100 + ((2 * padPx) / h) * 100).toFixed(2)}%`;
 
             archetype = {
+                cacheKey: archetypeKey,
                 targetW,
                 targetH,
                 effectiveScale,
@@ -896,29 +1021,15 @@ export function acquireSharedFilter(
             };
 
             if (filterArchetypeCache.size >= MAX_FILTER_ARCHETYPES) {
-                let oldestKey: string | undefined;
-                for (const [candidateKey, candidateArch] of filterArchetypeCache) {
-                    if (candidateArch.refCount <= 0) {
-                        oldestKey = candidateKey;
+                let oldest: FilterArchetype | undefined;
+                for (const candidate of filterArchetypeCache.values()) {
+                    oldest ??= candidate;
+                    if (candidate.refCount === 0) {
+                        oldest = candidate;
                         break;
                     }
                 }
-                if (oldestKey === undefined) {
-                    oldestKey = filterArchetypeCache.keys().next().value;
-                }
-                if (oldestKey !== undefined) {
-                    const evictedArch = filterArchetypeCache.get(oldestKey);
-                    filterArchetypeCache.delete(oldestKey);
-                    if (evictedArch) {
-                        evictedArch.evicted = true;
-                        if (evictedArch.refCount <= 0 && evictedArch.blobUrl) {
-                            if (releaseCachedDisplacementBlobUrl(evictedArch.blobUrl)) {
-                                if (activeBlobUrlCount > 0) activeBlobUrlCount--;
-                            }
-                            evictedArch.blobUrl = null;
-                        }
-                    }
-                }
+                if (oldest) evictArchetype(oldest);
             }
             filterArchetypeCache.set(archetypeKey, archetype);
         }
@@ -934,12 +1045,41 @@ export function acquireSharedFilter(
         return null;
     }
 
+    if (archetype.decodeFailed) return null;
+    // Pin the bitmap through construction, but publish only after both nodes and preload succeed.
     archetype.refCount++;
+    let record: SharedFilterRecord | undefined;
+    try {
+        record = buildSharedFilterRecord(options, resolvedSharedKey, archetype, tier, now);
+        svgDefs.appendChild(record.node!);
+        if (record.nodeT1) svgDefs.appendChild(record.nodeT1);
+        if (!record.ready) startMapPreload(record, archetype);
+        sharedFilters.set(resolvedSharedKey, record);
+        return record;
+    } catch (error) {
+        record?.finishPreload?.(false, false);
+        record?.nodeT1?.remove();
+        record?.node?.remove();
+        releaseEmptyDefs(svgDefs);
+        releaseArchetype(archetype);
+        throw error;
+    }
+}
+
+function buildSharedFilterRecord(
+    options: AcquireFilterOptions,
+    resolvedSharedKey: string,
+    archetype: FilterArchetype,
+    tier: number,
+    now: number,
+): SharedFilterRecord {
+    const { baseKey, config, w, h, actualW = w, actualH = h } = options;
+    const { blur: blurAmt, ior } = config;
     const combinedUrl = archetype.blobUrl ?? "";
     const resolvedScales = resolveSvgFilterScales(archetype, config, actualW, actualH, tier);
     const scaleValue = resolvedScales.scaleValue;
-    const filterChromaticAberration = tier >= 2 ? false : config.chromaticAberration;
-    const filterAbbeNumber = tier >= 2 ? undefined : config.abbeNumber;
+    const filterChromaticAberration = config.chromaticAberration;
+    const filterAbbeNumber = config.abbeNumber;
     filterIdCounter++;
     const filterId = `lg-${filterIdCounter}`;
     const needsSeparateT1Filter = archetype.needsSeparateT1Filter;
@@ -962,8 +1102,8 @@ export function acquireSharedFilter(
         filterChromaticAberration,
         filterAbbeNumber,
         ior,
+        config.variant ? { config, tier, ...resolvedScales } : undefined,
     );
-    svgDefs.appendChild(filterNode);
 
     let filterNodeT1: PooledFilterElement | null = null;
     let feImageT1: PooledFeImageElement | null = null;
@@ -994,12 +1134,12 @@ export function acquireSharedFilter(
         );
         filterNodeT1 = t1Result.filterNode;
         feImageT1 = t1Result.feImage;
-        svgDefs.appendChild(filterNodeT1);
     }
 
     const isReady = archetype.decoded;
-    const newRecord: SharedFilterRecord = {
+    return {
         key: resolvedSharedKey,
+        scoped: options.svgDefs.ownerDocument !== document || "host" in options.svgDefs.getRootNode(),
         baseKey,
         filterId,
         filterIdT1,
@@ -1020,11 +1160,6 @@ export function acquireSharedFilter(
         lastFeH: actualH,
         archetype,
     };
-    if (!isReady) {
-        startMapPreload(newRecord, archetype);
-    }
-    sharedFilters.set(resolvedSharedKey, newRecord);
-    return newRecord;
 }
 
 export function disposeSharedFilter(key: string, immediate = false): void {
@@ -1039,12 +1174,16 @@ export function disposeSharedFilter(key: string, immediate = false): void {
     }
 
     const node = record.node;
+    const defs = node?.parentElement ?? null;
     if (node) {
+        // A document filter can be adopted while waiting for idle eviction.
+        const poolable = !immediate && !record.scoped && node.ownerDocument === document &&
+            !("host" in node.getRootNode());
         if (node.parentNode) {
             node.remove();
         }
         if (
-            !immediate &&
+            poolable &&
             node._isStd &&
             !node._hasMatrix &&
             node._feImage &&
@@ -1053,7 +1192,7 @@ export function disposeSharedFilter(key: string, immediate = false): void {
         ) {
             freeStdFilterPool.push(node);
         } else if (
-            !immediate &&
+            poolable &&
             node._isChroma &&
             !node._hasMatrix &&
             node._feImage &&
@@ -1067,21 +1206,14 @@ export function disposeSharedFilter(key: string, immediate = false): void {
     if (record.nodeT1 && record.nodeT1.parentNode) {
         record.nodeT1.remove();
     }
+    releaseEmptyDefs(defs);
     record.node = null;
     record.nodeT1 = null;
     record.feImage = null;
     record.feImageT1 = null;
     const archetype = record.archetype;
     record.archetype = null;
-    if (archetype) {
-        if (archetype.refCount > 0) archetype.refCount--;
-        if (archetype.evicted && archetype.refCount <= 0 && archetype.blobUrl) {
-            if (releaseCachedDisplacementBlobUrl(archetype.blobUrl)) {
-                decrementActiveBlobUrlCount();
-            }
-            archetype.blobUrl = null;
-        }
-    }
+    if (archetype) releaseArchetype(archetype);
 
     sharedFilters.delete(key);
     lruUnusedFilterKeys.delete(key);
@@ -1102,6 +1234,11 @@ export function releaseSharedFilter(
     record.refCount--;
     if (record.refCount <= 0) {
         record.refCount = 0;
+        // The global LRU and element pools must not retain an iframe or shadow tree.
+        if (record.scoped || (record.node && (record.node.ownerDocument !== document || "host" in record.node.getRootNode()))) {
+            disposeSharedFilter(key, true);
+            return;
+        }
         record.lastUsed = getNowMs();
         lruUnusedFilterKeys.delete(key);
         lruUnusedFilterKeys.add(key);

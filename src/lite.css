@@ -1,0 +1,98 @@
+:where(.lg-surface[data-lg-lite]) {
+    border-radius: var(--lg-radius, var(--_lg-radius, 18px));
+    --_lg-default-highlight: .5;
+    --_lg-weight: .96;
+    --_lg-ink: #07070a;
+    --_lg-base: rgba(250, 251, 255, .72);
+    --_lg-clear: rgba(255, 255, 255, .48);
+    --_lg-edge: rgb(255 255 255 / calc(var(--lg-rim-opacity, var(--_lg-rim-opacity, var(--_lg-default-highlight))) * var(--_lg-weight)));
+    --_lg-width: calc(var(--lg-rim-width, 1px) * 1.5);
+    --_lg-sheen: linear-gradient(180deg, var(--lg-rim-top-color, var(--_lg-edge)),
+        rgb(255 255 255 / calc(.09 + var(--lg-press-glow, 0))) var(--_lg-width), transparent 48%,
+        rgb(0 0 0 / .04) calc(100% - var(--_lg-width)), var(--lg-rim-bottom-color, var(--_lg-edge)));
+    --_lg-elevation: 0 1px 3px rgb(0 0 0 / .08);
+}
+
+:where(.lg-surface[data-lg-lite].lg-interactive:active, button.lg-surface[data-lg-lite]:not([data-lg-surface]):active) {
+    --lg-press-glow: .1;
+}
+
+:where(.lg-surface[data-lg-lite]:is([data-lg-theme="dark"], [data-lg-dark])) {
+    --_lg-weight: .53;
+    --_lg-ink: white;
+    --_lg-base: rgba(30, 31, 37, .74);
+    --_lg-clear: rgba(20, 21, 27, .55);
+}
+
+@media (prefers-color-scheme: dark) {
+    :where(.lg-surface[data-lg-lite][data-lg-theme="auto"]) {
+        --_lg-weight: .53;
+        --_lg-ink: white;
+        --_lg-base: rgba(30, 31, 37, .74);
+        --_lg-clear: rgba(20, 21, 27, .55);
+    }
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-variant="clear"]) {
+    --_lg-weight: .58;
+    --_lg-default-highlight: .95;
+    --_lg-base: var(--_lg-clear);
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-refracting]) {
+    --_lg-base: rgb(255 255 255 / .49);
+    --_lg-elevation: inset 0 3px 4px -3px var(--lg-rim-top-color, var(--_lg-edge)),
+        inset 0 -3px 4px -3px var(--lg-rim-bottom-color, var(--_lg-edge)), 0 2px 5px rgb(0 0 0 / .07);
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-refracting][data-lg-dark], .lg-surface[data-lg-lite][data-lg-refracting][data-lg-theme="dark"]) {
+    --_lg-base: rgb(68 68 72 / .48);
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-refracting][data-lg-variant="clear"]) {
+    --_lg-base: rgb(255 255 255 / .095);
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-refracting][data-lg-variant="clear"]:is([data-lg-dark], [data-lg-theme="dark"])) {
+    --_lg-base: rgb(20 21 27 / .16);
+}
+
+:where(.lg-surface[data-lg-lite]:not(.lg-switch)) {
+    background-color: var(--lg-tint, var(--lg-bg, var(--_lg-tint, var(--_lg-base))));
+    background-image: var(--_lg-sheen);
+    box-shadow: var(--_lg-elevation);
+    backdrop-filter: var(--lg-filter, var(--_lg-filter, none));
+    -webkit-backdrop-filter: var(--lg-filter, var(--_lg-filter, none));
+}
+
+:where(.lg-surface[data-lg-lite]:is([data-lg-pill="true"], [data-lg-capsule])) {
+    border-radius: var(--lg-radius, 9999px);
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-variant]) {
+    border: 0;
+    color: var(--lg-ink, var(--_lg-ink));
+}
+
+:where(.lg-surface[data-lg-lite][data-lg-scene], .lg-switch[data-lg-lite][data-lg-scene] > .lg-switch-track) {
+    overflow: hidden;
+    background: transparent;
+    backdrop-filter: var(--lg-filter, none);
+    -webkit-backdrop-filter: var(--lg-filter, none);
+}
+
+:where(.lg-surface[data-lg-lite]:focus-visible) {
+    outline: 2px solid var(--lg-focus-color, #007aff);
+    outline-offset: 3px;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+    :where(.lg-surface[data-lg-lite]:not(.lg-switch)) {
+        background: Canvas;
+        color: CanvasText;
+        box-shadow: none;
+        border: 1px solid CanvasText;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+}

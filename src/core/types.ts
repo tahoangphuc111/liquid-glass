@@ -1,7 +1,11 @@
 export type GlassSurface = "convex_squircle" | "convex_circle" | "linear" | "lip" | "concave";
 
+export type LegacyPreset = "apple_liquid" | "apple_clear";
+
 export type GlassPreset =
-    | "apple_liquid"
+    | LegacyPreset
+    | "regular"
+    | "clear"
     | "frosted"
     | "crystal"
     | "water"
@@ -42,11 +46,14 @@ export interface GlassLightTilt {
 
 export type GlassLightTiltMode = GlassLightTilt | "pointer" | "gyro";
 
-export type GlassEngineMode = "auto" | "wasm-svg" | "webgl" | "css";
+export type GlassEngineMode = "auto" | "wasm-svg" | "webgl" | "css" | "lite";
 
-export type GlassEngine = "wasm-svg" | "webgl" | "css";
+export type GlassEngine = Exclude<GlassEngineMode, "auto">;
 
 export interface GlassConfig {
+    variant?: "regular" | "clear";
+    dark?: boolean;
+    highlight?: number;
     id: string;
     selector?: string;
     surface: GlassSurface;
@@ -168,7 +175,7 @@ export interface LiquidGlassStats {
     filterNodeCount: number;
     activeBlobUrls: number;
     poolConsistent: boolean;
-    qualityTier: "T0" | "T1" | "T2" | "CSS fallback";
+    qualityTier: "T0" | "T1" | "T2" | "Lite" | "CSS fallback";
     downgrades: number;
     upgrades: number;
     activeElements: number;

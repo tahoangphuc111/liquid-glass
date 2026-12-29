@@ -484,4 +484,35 @@ describe("WASM displacement generator", () => {
             resetWasmModuleForTesting();
         }
     });
+
+    it("cancels only its own readiness subscription, including during dispatch", () => {
+        resetWasmModuleForTesting();
+        const shared = vi.fn();
+        const first = onWasmReady(shared);
+        onWasmReady(shared);
+        first();
+        first();
+        const skipped = vi.fn();
+        onWasmReady(() => cancel());
+        const cancel = onWasmReady(skipped);
+        initWasmSimdModule();
+        expect(shared).toHaveBeenCalledOnce();
+        expect(skipped).not.toHaveBeenCalled();
+    });
+
+    it("keeps three-plane material bitmaps separate from directional and axis maps", async () => {
+        resetWasmModuleForTesting();
+        const map = (refractionDirection: "all" | "horizontal" | "vertical", thickness = 48, axis = false) =>
+            getWasmDisplacementBmp(64, 32, 10, 8, thickness, 1, 1.52, "linear", false, axis, "circular",
+                { variant: "regular", refractionDirection })!.blob;
+        const material = map("all");
+        const horizontal = map("horizontal");
+        const vertical = map("vertical");
+        expect((await readBlobBytes(material))[28]).toBe(8);
+        expect((await readBlobBytes(horizontal))[28]).toBe(32);
+        expect(vertical).not.toBe(horizontal);
+        expect(map("all", 80)).toBe(material);
+        expect(map("horizontal", 80)).not.toBe(horizontal);
+        expect(map("all", 48, true)).not.toBe(map("all", 80, true));
+    });
 });

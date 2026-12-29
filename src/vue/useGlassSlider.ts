@@ -47,16 +47,40 @@ export function useGlassSlider(
     const context = useLiquidGlassContext();
     const engine = ref<GlassEngine>("css");
     const value = ref<number>(0);
+    let disposed = false;
     let instance: LiquidGlassSliderInstance | null = null;
     let prevMergedOptions: LiquidGlassSliderOptions | null = null;
+    let previousInput: string | undefined;
+    let wrapperTail: ChildNode | null = null;
+
+    const releaseSlider = () => {
+        const previous = instance;
+        instance = null;
+        // Vue patches a component root inside its current DOM parent. When the
+        // range was that root, its replacement (even a v-if comment) landed
+        // after the slider chrome, inside the wrapper about to be removed.
+        const wrapper = wrapperTail?.parentNode;
+        if (wrapper?.parentNode && previous && !previous.element.parentNode) {
+            while (wrapperTail?.nextSibling) {
+                wrapper.parentNode.insertBefore(wrapperTail.nextSibling, wrapper);
+            }
+        }
+        wrapperTail = null;
+        previous?.destroy();
+    };
+
+    const syncValue = () => {
+        if (instance) value.value = instance.value;
+    };
 
     const handleChange = (nextValue: number, inputElement: HTMLInputElement) => {
         value.value = nextValue;
+        const owner = instance;
         const currentOptions = toValue(options);
         currentOptions.onChange?.(nextValue, inputElement);
         if (resolveControlledSliderValue(currentOptions) !== undefined) {
             queueMicrotask(() => {
-                if (!instance) return;
+                if (!instance || instance !== owner) return;
                 const latestControlled = resolveControlledSliderValue(toValue(options));
                 if (latestControlled === undefined) return;
                 const expectedValue = String(latestControlled);
@@ -71,7 +95,7 @@ export function useGlassSlider(
                         inputElement.value = expectedValue;
                     }
                     instance.refresh();
-                    value.value = instance.value;
+                    syncValue();
                 }
             });
         }
@@ -91,15 +115,14 @@ export function useGlassSlider(
     const syncInstance = () => {
         const element = inputRef.value;
         if (!element) {
-            instance?.destroy();
-            instance = null;
+            releaseSlider();
             prevMergedOptions = null;
             return;
         }
 
         const {
-            modelValue: _ignoredModelValue,
-            value: _ignoredValue,
+            modelValue,
+            value: inputValue,
             ...currentOptions
         } = toValue(options);
         const defaultOptions = context?.defaults.value;
@@ -131,20 +154,38 @@ export function useGlassSlider(
             onEngineChange: handleEngineChange,
         });
 
+        const controlled = modelValue ?? inputValue;
+        const controlledInput = controlled === undefined ? undefined : String(controlled);
+        const valueChanged = previousInput !== controlledInput;
+        previousInput = controlledInput;
+        // Native range inputs clamp assignments. Read the resulting value from the controller.
+        if (controlledInput !== undefined && element.value !== controlledInput) {
+            element.value = controlledInput;
+        }
         if (!instance || instance.element !== element) {
-            instance?.destroy();
-            instance = createGlassSlider(element, mergedOptions);
+            releaseSlider();
+            if (disposed) return;
+            const created = createGlassSlider(element, mergedOptions);
+            if (disposed) return created.destroy();
+            instance = created;
+            wrapperTail = element.previousSibling;
             prevMergedOptions = mergedOptions;
             engine.value = instance.engine;
-            value.value = instance.value;
+            syncValue();
         } else {
             const patch = computeStructuralOptionPatch(prevMergedOptions, mergedOptions);
+            // A source-only slider patch clears the previously supplied canvas.
+            if ("sceneElement" in patch && mergedOptions.sceneCanvas) {
+                patch.sceneCanvas = mergedOptions.sceneCanvas;
+            }
             prevMergedOptions = mergedOptions;
             if (Object.keys(patch).length > 0) {
                 instance.update(patch);
             }
+            if (valueChanged) instance?.refresh();
+            if (!instance) return;
             engine.value = instance.engine;
-            value.value = instance.value;
+            syncValue();
         }
     };
 
@@ -163,21 +204,21 @@ export function useGlassSlider(
     );
 
     onBeforeUnmount(() => {
-        instance?.destroy();
-        instance = null;
+        disposed = true;
+        releaseSlider();
         prevMergedOptions = null;
     });
 
     const setValue = (nextValue: number, animate = true) => {
         if (!instance) return;
         instance.setValue(nextValue, animate);
-        value.value = instance.value;
+        syncValue();
     };
 
     const refresh = () => {
         if (!instance) return;
         instance.refresh();
-        value.value = instance.value;
+        syncValue();
     };
 
     const setLightTilt = (horizontal: number, vertical: number) => {

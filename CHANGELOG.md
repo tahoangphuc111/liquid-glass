@@ -2,6 +2,26 @@
 
 All notable changes to `@tahoangphuc111/liquid-glass` are documented in this file.
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- **Lite renderer & standalone stylesheet**: Added `"lite"` engine mode (`engine: "lite"`, `shouldUseLiteGlass`) and `@tahoangphuc111/liquid-glass/lite.css` (also bundled into `dist/styles.css` and `LIQUID_GLASS_STYLES`), reusing compact displacement maps with RGB dispersion and fixed top/bottom edge highlights.
+- **Regular & Clear presets and material kernel**: Added `"regular"` and `"clear"` presets (`variant`, `dark`, and `highlight` config fields), the 8-bit 3-plane material displacement path in `wasm/src/material.rs` and `src/core/material*.ts`, and updated `LiquidGlassStats["qualityTier"]` to include `"Lite"`.
+- **New subpath SDK exports**: Added `./svelte` (actions), `./alpine` (`liquidGlassPlugin`), `./ssr` (styles and config), `./capture` (shared leases, `subscribeSceneCanvas`, `getSharedSceneCaptureStats`, `resolveCaptureDimensions`), `./wasm` (`preloadGlassWasm`, `createDisplacementMap` for browsers/Web Workers/Node), `./diagnostics` (`getGlassDiagnostics`, `onQualityTierChange`), `./motion`, `./optics`, and `./color`, plus Vue directives (`vLiquidGlass`, `vGlassSwitch`, `vGlassSlider`) registered by `LiquidGlassPlugin` (documented in `docs/sdks.md`).
+- **Root & diagnostic helpers**: Exported `preloadGlassWasm`, `shouldUseLiteGlass`, `subscribeSceneCanvas`, `getSharedSceneCaptureStats`, `resolveCaptureDimensions`, `getGlassDiagnostics`, `onQualityTierChange`, `srgbChannelToLinear`, `linearSrgbToSrgbChannel`, `resolveGlassMedium`, `buildSeparableGaussianKernel`, `stepSpringInPlace`, `quantizeSpringDtSeconds`, and opt-in `validateUpload` on `GlassWebglRenderer.setSceneCanvas`.
+
+### Changed
+- Made `"apple_liquid"` and `"apple_clear"` non-enumerable compatibility aliases for `GLASS_PRESETS.regular` and `GLASS_PRESETS.clear` (`bezel: 20`, `blur: 12` / `0.75`, `highlight: 0.5` / `0.95`, `chromaticAberration: 0.25` / `0.35`).
+- Updated `tsup.config.ts` to build all new subpath entries, emit `dist/lite.css`, append Lite styles to `dist/styles.css`, and configure `treeshake.moduleSideEffects` for generated split chunks.
+- Tightened `data-lg-*` numeric/pixel and `lightTilt` attribute parsing in `src/core/config.ts`.
+- **Performance & memory**: Replaced linear WASM callback queue removals with set-based tracking, negotiated shared scene-capture quality once per frame, cached parsed CSS layer lists, batched inline CSS restoration snapshots, cached bounded peak displacement bases, added spatial coalescence early exit and targeted invalidation, tracked WebGL standby slots in LRU order, and optimized repeating gradient tiles/ramps, visible text-row layout, and Rust SIMD vertical/material map generation.
+
+### Fixed
+- **Scene capture & compositing**: Guarded re-entrant lease initialization, cross-document/iframe clock switching, stale frame delivery, failed animation-frame reschedules, stale SVG/image assets, clipped opacity group compositing, and repeating linear/radial/conic gradients beyond 96 cycles.
+- **SVG, WASM & WebGL lifecycle**: Reserved the larger of old and pending areas during SVG resizes, dropped late decodes after ownership changes, capped idle blob URLs, scoped SVG filters per root, isolated WASM init generations with explicit retry via `preloadGlassWasm()`, and cleaned up WebGL pool/renderer and observer state after failed init or re-entrant callbacks.
+- **Coalescence, controls & CSS**: Invalidated coalescence caches on silent moves, nested layout reads, and neighbor removals while keeping ancestor/descendant exclusion; hardened group mutation watching, CSSOM rollback ownership, and switch/slider option indexing and teardown.
+- **Frameworks & motion**: Hardened React/Next/Vue ref retargeting and concurrent/uncommitted render handling, migrated Next.js `LiquidGlassSwitch` history tracking to `useSyncExternalStore` with normalized URL origins, preserved pending directive updates across throwing callbacks, and retained spring timestep remainders.
+
 ## [0.6.1] - 2026-12-07
 
 ### Added

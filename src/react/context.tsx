@@ -14,7 +14,8 @@ import {
     resolveSceneCaptureSharpness,
     serializeLightTiltKey,
 } from "../core/config.js";
-import { canUseSvgGlass, canUseWebglRefraction, getMediaQueries, subscribeBatteryChanges } from "../core/observer.js";
+import { subscribeRenderPressure } from "../core/telemetry.js";
+import { canUseSvgGlass, canUseWebglRefraction, getMediaQueries, shouldUseLiteGlass, subscribeBatteryChanges } from "../core/observer.js";
 import { acquireSharedSceneCapture } from "../core/sceneCapture.js";
 import type {
     GlassLightTiltMode,
@@ -23,6 +24,7 @@ import type {
     SceneCaptureController,
 } from "../core/types.js";
 import { isWasmReady, onWasmReady } from "../core/wasm.js";
+import { useIsomorphicLayoutEffect } from "./useCommittedRef.js";
 
 export interface LiquidGlassContextValue {
     sceneCanvas: HTMLCanvasElement | null;
@@ -260,22 +262,22 @@ export function LiquidGlassProvider({
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const controllerRef = useRef<SceneCaptureController | null>(null);
     const captureTargetRef = useRef<HTMLElement | null>(null);
-    const stabilizedDefaultsRef = useRef<Partial<LiquidGlassOptions>>(defaults);
-    if (!shallowDefaultsEqual(stabilizedDefaultsRef.current, defaults)) {
-        stabilizedDefaultsRef.current = defaults;
-    }
-    const stableDefaults = stabilizedDefaultsRef.current;
-    const defaultsRef = useRef(stableDefaults);
-    defaultsRef.current = stableDefaults;
+    const defaultsRef = useRef(defaults);
+    const stableDefaults = shallowDefaultsEqual(defaultsRef.current, defaults)
+        ? defaultsRef.current
+        : defaults;
+    useIsomorphicLayoutEffect(() => {
+        defaultsRef.current = stableDefaults;
+    }, [stableDefaults]);
     const [sceneCanvas, setSceneCanvas] = useState<HTMLCanvasElement | null>(null);
     const [sceneElement, setSceneElement] = useState<HTMLElement | null>(null);
     const [forcedCapture, setForcedCapture] = useState(false);
 
     const shouldCaptureNow = useCallback(() => {
-        if (captureScene === "never") return false;
+        if (captureScene === "never" || shouldUseLiteGlass(stableDefaults.engine)) return false;
         if (captureScene === "always") return true;
         return canUseWebglRefraction() && (forcedCapture || !canUseSvgGlass());
-    }, [captureScene, forcedCapture]);
+    }, [captureScene, forcedCapture, stableDefaults.engine]);
 
     const syncCapture = useCallback(() => {
         const target = sceneRef?.current ?? wrapperRef.current;
@@ -327,10 +329,12 @@ export function LiquidGlassProvider({
         reducedTransparencyQuery?.addEventListener?.("change", syncCapture);
         highContrastQuery?.addEventListener?.("change", syncCapture);
         forcedColorsQuery?.addEventListener?.("change", syncCapture);
+        const unsubscribePressure = subscribeRenderPressure(syncCapture);
         const unsubWasm = isWasmReady() ? null : onWasmReady(syncCapture);
         const unsubscribeBattery = captureScene === "auto" ? subscribeBatteryChanges(syncCapture) : null;
 
         return () => {
+            unsubscribePressure();
             unsubWasm?.();
             unsubscribeBattery?.();
             reducedMotionQuery?.removeEventListener?.("change", syncCapture);
@@ -344,6 +348,18 @@ export function LiquidGlassProvider({
     useEffect(() => {
         if ((sceneRef?.current ?? wrapperRef.current) !== captureTargetRef.current) syncCapture();
     });
+
+    // A descendant can swap a keyed scene without re-rendering the provider.
+    // Watch only the scene's direct siblings, never the captured subtree.
+    useEffect(() => {
+        const parent = sceneRef?.current?.parentNode;
+        if (!parent || typeof MutationObserver === "undefined") return;
+        const observer = new MutationObserver(() => {
+            if (sceneRef?.current !== captureTargetRef.current) syncCapture();
+        });
+        observer.observe(parent, { childList: true });
+        return () => observer.disconnect();
+    }, [sceneRef, sceneElement, syncCapture]);
 
     useEffect(() => {
         controllerRef.current?.scheduleCapture();
@@ -369,8 +385,15 @@ export function LiquidGlassProvider({
         }
     }, [captureScene]);
 
+    // A consumer can reassign a ref without moving either DOM node. Keep
+    // the public callback stable and bind it to the last committed provider.
+    const refreshRef = useRef<(() => void) | null>(null);
+    useIsomorphicLayoutEffect(() => {
+        refreshRef.current = syncCapture;
+        return () => { refreshRef.current = null; };
+    }, [syncCapture]);
     const refreshCapture = useCallback(() => {
-        controllerRef.current?.scheduleCapture();
+        refreshRef.current?.();
     }, []);
 
     const contextValue = useMemo<LiquidGlassContextValue>(

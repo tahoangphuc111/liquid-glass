@@ -1,7 +1,7 @@
 {
     "name": "@tahoangphuc111/liquid-glass",
-    "version": "0.6.1",
-    "description": "liquid glass refraction for vanilla js, react, and vue 3 using wasm svg displacement on desktop chromium and webgl/css scene capture on mobile and safari",
+    "version": "0.7.0",
+    "description": "Liquid glass refraction for JavaScript, React, Next.js, Vue, Svelte and Alpine with WASM, SVG, WebGL, Lite and CSS renderers",
     "type": "module",
     "license": "MIT",
     "sideEffects": [
@@ -56,7 +56,98 @@
             }
         },
         "./styles.css": "./dist/styles.css",
-        "./package.json": "./package.json"
+        "./lite.css": "./dist/lite.css",
+        "./package.json": "./package.json",
+        "./svelte": {
+            "import": {
+                "types": "./dist/svelte/index.d.ts",
+                "default": "./dist/svelte/index.js"
+            },
+            "require": {
+                "types": "./dist/svelte/index.d.cts",
+                "default": "./dist/svelte/index.cjs"
+            }
+        },
+        "./alpine": {
+            "import": {
+                "types": "./dist/alpine/index.d.ts",
+                "default": "./dist/alpine/index.js"
+            },
+            "require": {
+                "types": "./dist/alpine/index.d.cts",
+                "default": "./dist/alpine/index.cjs"
+            }
+        },
+        "./ssr": {
+            "import": {
+                "types": "./dist/ssr/index.d.ts",
+                "default": "./dist/ssr/index.js"
+            },
+            "require": {
+                "types": "./dist/ssr/index.d.cts",
+                "default": "./dist/ssr/index.cjs"
+            }
+        },
+        "./capture": {
+            "import": {
+                "types": "./dist/capture/index.d.ts",
+                "default": "./dist/capture/index.js"
+            },
+            "require": {
+                "types": "./dist/capture/index.d.cts",
+                "default": "./dist/capture/index.cjs"
+            }
+        },
+        "./wasm": {
+            "import": {
+                "types": "./dist/wasm/index.d.ts",
+                "default": "./dist/wasm/index.js"
+            },
+            "require": {
+                "types": "./dist/wasm/index.d.cts",
+                "default": "./dist/wasm/index.cjs"
+            }
+        },
+        "./motion": {
+            "import": {
+                "types": "./dist/motion/index.d.ts",
+                "default": "./dist/motion/index.js"
+            },
+            "require": {
+                "types": "./dist/motion/index.d.cts",
+                "default": "./dist/motion/index.cjs"
+            }
+        },
+        "./optics": {
+            "import": {
+                "types": "./dist/optics/index.d.ts",
+                "default": "./dist/optics/index.js"
+            },
+            "require": {
+                "types": "./dist/optics/index.d.cts",
+                "default": "./dist/optics/index.cjs"
+            }
+        },
+        "./color": {
+            "import": {
+                "types": "./dist/color/index.d.ts",
+                "default": "./dist/color/index.js"
+            },
+            "require": {
+                "types": "./dist/color/index.d.cts",
+                "default": "./dist/color/index.cjs"
+            }
+        },
+        "./diagnostics": {
+            "import": {
+                "types": "./dist/diagnostics/index.d.ts",
+                "default": "./dist/diagnostics/index.js"
+            },
+            "require": {
+                "types": "./dist/diagnostics/index.d.cts",
+                "default": "./dist/diagnostics/index.cjs"
+            }
+        }
     },
     "files": [
         "dist",
@@ -72,7 +163,9 @@
         "svg-filter",
         "react",
         "vue",
-        "backdrop-filter"
+        "backdrop-filter",
+        "svelte",
+        "alpinejs"
     ],
     "scripts": {
         "dev": "vite playground",
@@ -80,7 +173,37 @@
         "build:wasm": "node scripts/build-wasm.mjs",
         "typecheck": "tsc --noEmit",
         "test": "vitest run",
-        "test:watch": "vitest"
+        "test:watch": "vitest",
+        "bench": "node scripts/benchmark.mjs",
+        "bench:cache": "node scripts/benchmark-cache.mjs",
+        "bench:frames": "node scripts/benchmark-frames.mjs",
+        "bench:groups": "node scripts/benchmark-groups.mjs",
+        "bench:pool": "node scripts/benchmark-pool.mjs",
+        "bench:membership": "node scripts/benchmark-membership.mjs",
+        "bench:coalescence": "node scripts/benchmark-coalescence.mjs",
+        "bench:color": "node scripts/benchmark-color.mjs",
+        "bench:inline": "node scripts/benchmark-inline.mjs",
+        "bench:selector": "node scripts/benchmark-selector.mjs",
+        "bench:quality": "node scripts/benchmark-quality.mjs",
+        "bench:gradient": "node scripts/benchmark-gradient.mjs",
+        "bench:optics": "node scripts/benchmark-optics.mjs",
+        "bench:opacity": "node scripts/benchmark-opacity.mjs",
+        "bench:layers": "node scripts/benchmark-layers.mjs",
+        "bench:paragraphs": "node scripts/benchmark-paragraphs.mjs",
+        "bench:text": "node scripts/benchmark-text.mjs",
+        "check:package": "node scripts/check-package.mjs && node scripts/check-consumer.mjs",
+        "test:browser": "node scripts/check-consumer.mjs --browser",
+        "test:webkit": "node scripts/check-consumer.mjs --browser --webkit",
+        "test:react18": "node scripts/smoke-react18.mjs",
+        "test:next": "node scripts/smoke-next.mjs",
+        "check:radial": "node scripts/check-radial.mjs",
+        "check:dimensions": "node scripts/check-dimensions.mjs",
+        "check:coalescence": "node scripts/check-coalescence.mjs",
+        "test:playground": "node scripts/smoke-playground.mjs",
+        "bench:styles": "node scripts/benchmark-styles.mjs",
+        "bench:upload": "node scripts/benchmark-upload.mjs",
+        "bench:browser": "node scripts/benchmark-browser.mjs",
+        "bench:wasm": "node scripts/benchmark-wasm.mjs"
     },
     "peerDependencies": {
         "next": ">=13.0.0",
@@ -104,13 +227,18 @@
     },
     "devDependencies": {
         "@testing-library/react": "^16.3.0",
+        "@types/alpinejs": "^3.17.0",
         "@types/node": "^22.15.0",
         "@types/react": "^19.1.0",
         "@types/react-dom": "^19.1.0",
         "@vue/test-utils": "^2.4.6",
+        "alpinejs": "^3.17.6",
+        "esbuild": "^0.27.7",
         "jsdom": "^26.1.0",
+        "playwright-core": "^1.66.1",
         "react": "^19.1.0",
         "react-dom": "^19.1.0",
+        "svelte": "^5.63.0",
         "tsup": "^8.5.0",
         "typescript": "^5.8.3",
         "vitest": "^3.1.3",

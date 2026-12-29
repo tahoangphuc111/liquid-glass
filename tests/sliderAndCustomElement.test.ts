@@ -161,6 +161,36 @@ describe("Glass slider regressions (createGlassSlider)", () => {
         iframe.remove();
     });
 
+    it("keeps native range input working without starting gestures when interactive is false", () => {
+        const input = document.createElement("input");
+        input.type = "range";
+        document.body.append(input);
+        const onChange = vi.fn();
+        const slider = createGlassSlider(input, { engine: "css", interactive: false, onChange });
+        const add = vi.spyOn(window, "addEventListener");
+        input.dispatchEvent(new MouseEvent("pointerdown"));
+        expect(input.parentElement!.classList.contains("is-active")).toBe(false);
+        expect(add.mock.calls.some(([type]) => type === "pointermove")).toBe(false);
+        input.value = "60";
+        input.dispatchEvent(new Event("input"));
+        expect(onChange).toHaveBeenCalledWith(60, input);
+        slider.destroy();
+    });
+
+    it("keeps a detached iframe range in its original document through destroy", () => {
+        const frame = document.createElement("iframe");
+        document.body.append(frame);
+        const doc = frame.contentDocument!;
+        const input = doc.createElement("input");
+        input.type = "range";
+        const slider = createGlassSlider(input, { engine: "css" });
+        expect(input.ownerDocument === doc).toBe(true);
+        slider.destroy();
+        expect(input.parentNode).toBeNull();
+        expect(input.ownerDocument === doc).toBe(true);
+        frame.remove();
+    });
+
     it("only invokes onChange from setValue() when the numeric value actually changes", () => {
         const input = document.createElement("input");
         input.type = "range";
@@ -407,6 +437,19 @@ describe("LiquidGlass custom element regressions (registerLiquidGlassElement)", 
         element.removeAttribute("corner-style");
         expect(element.getAttribute("data-lg-corner-style")).toBe("squircle");
 
+        element.remove();
+    });
+
+    it("forgets author attributes removed while disconnected", () => {
+        registerLiquidGlassElement("glass-remount-test");
+        const element = document.createElement("glass-remount-test");
+        element.setAttribute("engine", "css");
+        element.setAttribute("data-lg-pill", "true");
+        document.body.append(element);
+        element.remove();
+        element.removeAttribute("data-lg-pill");
+        document.body.append(element);
+        expect(element.hasAttribute("data-lg-pill")).toBe(false);
         element.remove();
     });
 

@@ -161,11 +161,16 @@ function clamp01(value: number): number {
 }
 
 export function linearSrgbToSrgbChannel(linear: number): number {
+    return clamp01(encodeExtendedSrgb(linear));
+}
+
+// Keep signed, out-of-gamut channels until interpolation is complete.
+function encodeExtendedSrgb(linear: number): number {
     if (!Number.isFinite(linear)) return 0;
     const sign = linear < 0 ? -1 : 1;
     const abs = Math.abs(linear);
     const encoded = abs <= 0.0031308 ? 12.92 * abs : 1.055 * Math.pow(abs, 1 / 2.4) - 0.055;
-    return clamp01(sign * encoded);
+    return sign * encoded;
 }
 
 export function srgbChannelToLinear(srgb: number): number {
@@ -181,9 +186,9 @@ function xyzD65ToSrgb(xyzX: number, xyzY: number, xyzZ: number): [number, number
     const gLin = -0.9692436362808798 * xyzX + 1.8759675015077206 * xyzY + 0.0415550574071756 * xyzZ;
     const bLin = 0.0556300796969936 * xyzX - 0.2039769588889765 * xyzY + 1.0569715142428786 * xyzZ;
     return [
-        linearSrgbToSrgbChannel(rLin),
-        linearSrgbToSrgbChannel(gLin),
-        linearSrgbToSrgbChannel(bLin),
+        encodeExtendedSrgb(rLin),
+        encodeExtendedSrgb(gLin),
+        encodeExtendedSrgb(bLin),
     ];
 }
 
@@ -198,9 +203,9 @@ function oklabToSrgb(lightness: number, labA: number, labB: number): [number, nu
     const gLin = -1.2684380046 * lCube + 2.6097574011 * mCube - 0.3413193965 * sCube;
     const bLin = -0.0041960863 * lCube - 0.7034186147 * mCube + 1.7076147010 * sCube;
     return [
-        linearSrgbToSrgbChannel(rLin),
-        linearSrgbToSrgbChannel(gLin),
-        linearSrgbToSrgbChannel(bLin),
+        encodeExtendedSrgb(rLin),
+        encodeExtendedSrgb(gLin),
+        encodeExtendedSrgb(bLin),
     ];
 }
 
@@ -209,9 +214,9 @@ function xyzD50ToD65Srgb(xD50: number, yD50: number, zD50: number): [number, num
     const gLin = -0.9787955029120893 * xD50 + 1.9162545672595241 * yD50 + 0.03344273116131948 * zD50;
     const bLin = 0.07195537988411677 * xD50 - 0.2289768264158322 * yD50 + 1.4053860583241256 * zD50;
     return [
-        linearSrgbToSrgbChannel(rLin),
-        linearSrgbToSrgbChannel(gLin),
-        linearSrgbToSrgbChannel(bLin),
+        encodeExtendedSrgb(rLin),
+        encodeExtendedSrgb(gLin),
+        encodeExtendedSrgb(bLin),
     ];
 }
 
@@ -238,9 +243,9 @@ function displayP3ToSrgb(redP3: number, greenP3: number, blueP3: number): [numbe
     const gLin = srgbChannelToLinear(greenP3);
     const bLin = srgbChannelToLinear(blueP3);
     return [
-        linearSrgbToSrgbChannel(1.2249401762805598 * rLin - 0.22494017628056007 * gLin),
-        linearSrgbToSrgbChannel(-0.04205695470968818 * rLin + 1.0420569547096885 * gLin),
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(1.2249401762805598 * rLin - 0.22494017628056007 * gLin),
+        encodeExtendedSrgb(-0.04205695470968818 * rLin + 1.0420569547096885 * gLin),
+        encodeExtendedSrgb(
             -0.019637554590334415 * rLin - 0.07863604555063179 * gLin + 1.0982736001409665 * bLin,
         ),
     ];
@@ -257,9 +262,9 @@ function a98RgbToSrgb(red: number, green: number, blue: number): [number, number
     const gLin = a98RgbToLinear(green);
     const bLin = a98RgbToLinear(blue);
     return [
-        linearSrgbToSrgbChannel(1.3983557439607779 * rLin - 0.39835574396077844 * gLin),
-        linearSrgbToSrgbChannel(gLin),
-        linearSrgbToSrgbChannel(-0.042928989294473155 * gLin + 1.0429289892944733 * bLin),
+        encodeExtendedSrgb(1.3983557439607779 * rLin - 0.39835574396077844 * gLin),
+        encodeExtendedSrgb(gLin),
+        encodeExtendedSrgb(-0.042928989294473155 * gLin + 1.0429289892944733 * bLin),
     ];
 }
 
@@ -275,13 +280,13 @@ function proPhotoToSrgb(red: number, green: number, blue: number): [number, numb
     const gLin = proPhotoToLinear(green);
     const bLin = proPhotoToLinear(blue);
     return [
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             2.034367530264265 * rLin - 0.7276346979586674 * gLin - 0.3067328417215192 * bLin,
         ),
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             -0.22882676452720851 * rLin + 1.2317535278163025 * gLin - 0.0029267161946770724 * bLin,
         ),
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             -0.008558453633062305 * rLin - 0.15326825265085825 * gLin + 1.1618266466134592 * bLin,
         ),
     ];
@@ -301,13 +306,13 @@ function rec2020ToSrgb(red: number, green: number, blue: number): [number, numbe
     const gLin = rec2020ToLinear(green);
     const bLin = rec2020ToLinear(blue);
     return [
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             1.6604910021084347 * rLin - 0.5876411387885493 * gLin - 0.07284986331988486 * bLin,
         ),
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             -0.12455047452159085 * rLin + 1.13289989712596 * gLin - 0.008349422604369508 * bLin,
         ),
-        linearSrgbToSrgbChannel(
+        encodeExtendedSrgb(
             -0.018150763354905293 * rLin - 0.10057889800800734 * gLin + 1.118729661362913 * bLin,
         ),
     ];
@@ -385,9 +390,9 @@ function labTransfer(ratio: number): number {
 
 function linearXyzD65ToDisplayP3(xD65: number, yD65: number, zD65: number): [number, number, number] {
     return [
-        linearSrgbToSrgbChannel(2.493496911941425 * xD65 - 0.9313836179191237 * yD65 - 0.4027107844507168 * zD65),
-        linearSrgbToSrgbChannel(-0.8294889695615747 * xD65 + 1.7626640603183459 * yD65 + 0.023624685841943584 * zD65),
-        linearSrgbToSrgbChannel(0.03584583024378436 * xD65 - 0.07617238926804176 * yD65 + 0.9568845240076871 * zD65),
+        encodeExtendedSrgb(2.493496911941425 * xD65 - 0.9313836179191237 * yD65 - 0.4027107844507168 * zD65),
+        encodeExtendedSrgb(-0.8294889695615747 * xD65 + 1.7626640603183459 * yD65 + 0.023624685841943584 * zD65),
+        encodeExtendedSrgb(0.03584583024378436 * xD65 - 0.07617238926804176 * yD65 + 0.9568845240076871 * zD65),
     ];
 }
 
@@ -410,12 +415,22 @@ function srgbToHwb(red: number, green: number, blue: number): [number, number, n
     return [hue, whiteness, blackness];
 }
 
+// Only memoize exact byte channels. Fractional CSS colors retain their full precision.
+const linearBytes: number[] = [];
+
+function luminanceChannel(value: number): number {
+    const channel = clamp01(value);
+    const byte = channel * 255;
+    if (!Number.isInteger(byte)) return srgbChannelToLinear(channel);
+    return linearBytes[byte] ??= srgbChannelToLinear(channel);
+}
+
 export function computeRelativeLuminance(color: string | readonly [number, number, number]): number {
-    const rgb = typeof color === "string" ? (parseCssColorToRgbaReadonly(color) ?? [1, 1, 1]) : color;
-    const rLin = srgbChannelToLinear(rgb[0]);
-    const gLin = srgbChannelToLinear(rgb[1]);
-    const bLin = srgbChannelToLinear(rgb[2]);
-    return Math.max(0, 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin);
+    const rgb = typeof color === "string" ? (parseCssColorToRgbaReadonly(color) ?? WHITE_RGBA) : color;
+    const rLin = luminanceChannel(rgb[0]);
+    const gLin = luminanceChannel(rgb[1]);
+    const bLin = luminanceChannel(rgb[2]);
+    return 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
 }
 
 export function computeWcagContrastRatio(
@@ -434,8 +449,8 @@ function interpolateHueDeg(hueA: number, hueB: number, t: number, mode: string):
     const b = ((hueB % 360) + 360) % 360;
     let delta = b - a;
     if (mode === "longer") {
-        if (delta >= 0 && delta < 180) delta -= 360;
-        else if (delta < 0 && delta > -180) delta += 360;
+        if (delta > 0 && delta < 180) delta -= 360;
+        else if (delta <= 0 && delta > -180) delta += 360;
     } else if (mode === "increasing") {
         if (delta < 0) delta += 360;
     } else if (mode === "decreasing") {
@@ -480,8 +495,8 @@ function hslToSrgb(hueDeg: number, sat: number, light: number): [number, number,
     return [clamp01(r + match), clamp01(g + match), clamp01(b + match)];
 }
 
-const STRICT_NUMBER_OR_PERCENT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/;
-const STRICT_ANGLE_OR_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?(?:deg|rad|grad|turn)?$/;
+const STRICT_NUMBER_OR_PERCENT_PATTERN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?$/;
+const STRICT_ANGLE_OR_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:deg|rad|grad|turn)?$/;
 
 function parseCssAngleDegreesStrict(token: string): number | null {
     const trimmed = token.trim().toLowerCase();
@@ -508,6 +523,12 @@ function parseNumericOrPercent(token: string, percentScale: number, unitScale = 
     return trimmed.endsWith("%") ? (numeric / 100) * percentScale : numeric * unitScale;
 }
 
+function parseRgbChannel(token: string): number | null {
+    const value = parseNumericOrPercent(token, 1);
+    // Match hex and comma RGB exactly so byte channels share the luminance table.
+    return value === null || token.endsWith("%") ? value : value / 255;
+}
+
 function parseAlphaToken(token: string | undefined): number | null {
     if (token === undefined) return 1;
     const trimmed = token.trim().toLowerCase();
@@ -519,7 +540,7 @@ function parseAlphaToken(token: string | undefined): number | null {
     return clamp01(trimmed.endsWith("%") ? numeric / 100 : numeric);
 }
 
-function splitColorFunctionArgs(inner: string): { args: string[]; alpha: number } | null {
+function splitColorFunctionArgs(fnName: string, inner: string): { args: string[]; alpha: number } | null {
     const slashIndex = inner.indexOf("/");
     if (slashIndex >= 0 && inner.indexOf("/", slashIndex + 1) >= 0) return null;
     const head = (slashIndex >= 0 ? inner.slice(0, slashIndex) : inner).trim();
@@ -527,14 +548,13 @@ function splitColorFunctionArgs(inner: string): { args: string[]; alpha: number 
     if (!head) return null;
     if (head.includes(",")) {
         if (tail !== undefined) return null;
-        const rawParts = head.split(",");
-        const parts: string[] = [];
-        for (let index = 0; index < rawParts.length; index++) {
-            const part = rawParts[index]!.trim();
-            if (!part) return null;
-            parts.push(part);
-        }
+        const rgb = fnName === "rgb" || fnName === "rgba";
+        if (!rgb && fnName !== "hsl" && fnName !== "hsla") return null;
+        const parts = head.split(",", 5).map((part) => part.trim());
         if (parts.length !== 3 && parts.length !== 4) return null;
+        if (parts.some((part) => !part || part.toLowerCase() === "none")) return null;
+        const percent = !rgb || parts[0]!.endsWith("%");
+        if (parts[1]!.endsWith("%") !== percent || parts[2]!.endsWith("%") !== percent) return null;
         const alpha = parseAlphaToken(parts[3]);
         if (alpha === null) return null;
         return {
@@ -581,6 +601,7 @@ const MAX_COLOR_MIX_DEPTH = 4;
 interface ColorMixFrame {
     space: string;
     hueMode: string;
+    weight1: number;
     weight2: number;
     alphaMultiplier: number;
     expr1: string;
@@ -627,6 +648,7 @@ function isSignedNumberEndPercent(trimmed: string): { splitAt: number; numStart:
         }
     }
     if (cursor >= 0 && trimmed.charCodeAt(cursor) === 46) {
+        if (!hasMantissaDigits) return null;
         cursor--;
         while (cursor >= 0) {
             const ch = trimmed.charCodeAt(cursor);
@@ -668,6 +690,7 @@ function isSignedNumberStartPercent(trimmed: string): { numEnd: number; exprStar
     }
     if (cursor < len && trimmed.charCodeAt(cursor) === 46) {
         cursor++;
+        hasDigits = false;
         while (cursor < len) {
             const ch = trimmed.charCodeAt(cursor);
             if (ch >= 48 && ch <= 57) {
@@ -733,10 +756,10 @@ function createColorMixFrame(inner: string): ColorMixFrame | null {
     const commaParts = splitTopLevelByComma(inner);
     if (!commaParts || commaParts.length !== 3) return null;
 
-    const methodTokens = commaParts[0]!.toLowerCase().split(/\s+/).filter(Boolean);
-    if (methodTokens[0] !== "in" || methodTokens.length < 2) return null;
-    const space = methodTokens[1]!;
-    const hueMode = methodTokens[2] ?? "shorter";
+    const method = commaParts[0]!.toLowerCase().match(COLOR_MIX_METHOD_RE);
+    if (!method) return null;
+    const space = method[1] ?? method[2]!;
+    const hueMode = method[3] ?? "shorter";
 
     const stop1 = parseColorMixStopExpr(commaParts[1]!);
     const stop2 = parseColorMixStopExpr(commaParts[2]!);
@@ -761,6 +784,7 @@ function createColorMixFrame(inner: string): ColorMixFrame | null {
     return {
         space,
         hueMode,
+        weight1: p1! / total,
         weight2: p2! / total,
         alphaMultiplier: total < 100 ? total / 100 : 1,
         expr1: stop1.expr,
@@ -773,22 +797,23 @@ function createColorMixFrame(inner: string): ColorMixFrame | null {
 function mixResolvedRgba(
     space: string,
     hueMode: string,
+    weight1: number,
     weight2: number,
     alphaMultiplier: number,
     c1: readonly [number, number, number, number],
     c2: readonly [number, number, number, number],
 ): [number, number, number, number] {
-    const mixedAlpha = clamp01(((1 - weight2) * c1[3] + weight2 * c2[3]) * alphaMultiplier);
-    const w1 = (1 - weight2) * c1[3];
+    const w1 = weight1 * c1[3];
     const w2 = weight2 * c2[3];
     const denom = w1 + w2;
-    if (denom <= 1e-6) return [0, 0, 0, 0];
+    if (denom === 0) return [0, 0, 0, 0];
+    const mixedAlpha = clamp01(denom * alphaMultiplier);
 
     if (space === "srgb-linear") {
         return [
-            linearSrgbToSrgbChannel((srgbChannelToLinear(c1[0]) * w1 + srgbChannelToLinear(c2[0]) * w2) / denom),
-            linearSrgbToSrgbChannel((srgbChannelToLinear(c1[1]) * w1 + srgbChannelToLinear(c2[1]) * w2) / denom),
-            linearSrgbToSrgbChannel((srgbChannelToLinear(c1[2]) * w1 + srgbChannelToLinear(c2[2]) * w2) / denom),
+            encodeExtendedSrgb((srgbChannelToLinear(c1[0]) * w1 + srgbChannelToLinear(c2[0]) * w2) / denom),
+            encodeExtendedSrgb((srgbChannelToLinear(c1[1]) * w1 + srgbChannelToLinear(c2[1]) * w2) / denom),
+            encodeExtendedSrgb((srgbChannelToLinear(c1[2]) * w1 + srgbChannelToLinear(c2[2]) * w2) / denom),
             mixedAlpha,
         ];
     }
@@ -804,6 +829,7 @@ function mixResolvedRgba(
         return [r, g, b, mixedAlpha];
     }
 
+    // Hue is never premultiplied. A chromatic stop still has a hue at zero alpha.
     if (space === "oklch") {
         const lab1 = srgbToOklab(c1[0], c1[1], c1[2]);
         const lab2 = srgbToOklab(c2[0], c2[1], c2[2]);
@@ -813,8 +839,8 @@ function mixResolvedRgba(
         const hue2 = (Math.atan2(lab2[2], lab2[1]) * 180) / Math.PI;
         const mixedL = (lab1[0] * w1 + lab2[0] * w2) / denom;
         const mixedC = (chr1 * w1 + chr2 * w2) / denom;
-        const powerless1 = w1 <= 1e-6 || chr1 < 1e-4;
-        const powerless2 = w2 <= 1e-6 || chr2 < 1e-4;
+        const powerless1 = chr1 < 1e-4;
+        const powerless2 = chr2 < 1e-4;
         const mixedH = powerless1
             ? hue2
             : powerless2
@@ -845,8 +871,8 @@ function mixResolvedRgba(
         const hue2 = (Math.atan2(lab2[2], lab2[1]) * 180) / Math.PI;
         const mixedL = (lab1[0] * w1 + lab2[0] * w2) / denom;
         const mixedC = (chr1 * w1 + chr2 * w2) / denom;
-        const powerless1 = w1 <= 1e-6 || chr1 < 1e-4;
-        const powerless2 = w2 <= 1e-6 || chr2 < 1e-4;
+        const powerless1 = chr1 < 1e-4;
+        const powerless2 = chr2 < 1e-4;
         const mixedH = powerless1
             ? hue2
             : powerless2
@@ -857,11 +883,17 @@ function mixResolvedRgba(
         return [r, g, b, mixedAlpha];
     }
 
+    // The HSL and HWB converters require bounded sRGB inputs.
+    if (space === "hsl" || space === "hwb") {
+        c1 = clipToSrgb(c1);
+        c2 = clipToSrgb(c2);
+    }
+
     if (space === "hsl") {
         const hsl1 = srgbToHsl(c1[0], c1[1], c1[2]);
         const hsl2 = srgbToHsl(c2[0], c2[1], c2[2]);
-        const powerless1 = w1 <= 1e-6 || hsl1[1] < 1e-4;
-        const powerless2 = w2 <= 1e-6 || hsl2[1] < 1e-4;
+        const powerless1 = hsl1[1] < 1e-4;
+        const powerless2 = hsl2[1] < 1e-4;
         const mixedH = powerless1
             ? hsl2[0]
             : powerless2
@@ -878,8 +910,8 @@ function mixResolvedRgba(
     if (space === "hwb") {
         const hwb1 = srgbToHwb(c1[0], c1[1], c1[2]);
         const hwb2 = srgbToHwb(c2[0], c2[1], c2[2]);
-        const powerless1 = w1 <= 1e-6 || hwb1[1] + hwb1[2] >= 0.9999;
-        const powerless2 = w2 <= 1e-6 || hwb2[1] + hwb2[2] >= 0.9999;
+        const powerless1 = hwb1[1] + hwb1[2] >= 0.9999;
+        const powerless2 = hwb2[1] + hwb2[2] >= 0.9999;
         const mixedH = powerless1
             ? hwb2[0]
             : powerless2
@@ -927,9 +959,9 @@ function mixResolvedRgba(
     }
 
     return [
-        clamp01((c1[0] * w1 + c2[0] * w2) / denom),
-        clamp01((c1[1] * w1 + c2[1] * w2) / denom),
-        clamp01((c1[2] * w1 + c2[2] * w2) / denom),
+        (c1[0] * w1 + c2[0] * w2) / denom,
+        (c1[1] * w1 + c2[1] * w2) / denom,
+        (c1[2] * w1 + c2[2] * w2) / denom,
         mixedAlpha,
     ];
 }
@@ -1014,14 +1046,13 @@ function parseFastCommaRgb(trimmed: string): [number, number, number, number] | 
     let a = 1;
     for (let comp = 0; comp < 4; comp++) {
         while (cursor < end && trimmed.charCodeAt(cursor) <= 32) cursor++;
-        let intPart = 0;
-        let fracPart = 0;
+        let mantissa = 0;
         let fracDiv = 1;
         let hasDigits = false;
         while (cursor < end) {
             const ch = trimmed.charCodeAt(cursor);
             if (ch >= 48 && ch <= 57) {
-                intPart = intPart * 10 + (ch - 48);
+                mantissa = mantissa * 10 + (ch - 48);
                 hasDigits = true;
                 cursor++;
             } else {
@@ -1030,10 +1061,11 @@ function parseFastCommaRgb(trimmed: string): [number, number, number, number] | 
         }
         if (cursor < end && trimmed.charCodeAt(cursor) === 46) {
             cursor++;
+            hasDigits = false;
             while (cursor < end) {
                 const ch = trimmed.charCodeAt(cursor);
                 if (ch >= 48 && ch <= 57) {
-                    fracPart = fracPart * 10 + (ch - 48);
+                    mantissa = mantissa * 10 + (ch - 48);
                     fracDiv *= 10;
                     hasDigits = true;
                     cursor++;
@@ -1043,7 +1075,9 @@ function parseFastCommaRgb(trimmed: string): [number, number, number, number] | 
             }
         }
         if (!hasDigits) return null;
-        const val = intPart + fracPart / fracDiv;
+        // Round once. Let the strict parser handle digits beyond exact integer arithmetic.
+        if (!Number.isSafeInteger(mantissa) || !Number.isSafeInteger(fracDiv)) return null;
+        const val = mantissa / fracDiv;
         while (cursor < end && trimmed.charCodeAt(cursor) <= 32) cursor++;
         if (comp === 0) r = val;
         else if (comp === 1) g = val;
@@ -1097,15 +1131,15 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
     const rawInner = trimmed.slice(openParen + 1, trimmedLen - 1);
     if (!rawInner || rawInner.includes("(") || rawInner.includes(")")) return null;
     const fnName = trimmed.slice(0, openParen).toLowerCase();
-    const parsedArgs = splitColorFunctionArgs(rawInner);
+    const parsedArgs = splitColorFunctionArgs(fnName, rawInner);
     if (!parsedArgs) return null;
     const { args, alpha } = parsedArgs;
 
     if (fnName === "rgb" || fnName === "rgba") {
         if (args.length !== 3) return null;
-        const red = parseNumericOrPercent(args[0]!, 1, 1 / 255);
-        const green = parseNumericOrPercent(args[1]!, 1, 1 / 255);
-        const blue = parseNumericOrPercent(args[2]!, 1, 1 / 255);
+        const red = parseRgbChannel(args[0]!);
+        const green = parseRgbChannel(args[1]!);
+        const blue = parseRgbChannel(args[2]!);
         if (red === null || green === null || blue === null) return null;
         return [clamp01(red), clamp01(green), clamp01(blue), alpha];
     }
@@ -1130,6 +1164,27 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
         return [red, green, blue, alpha];
     }
 
+    const extended = parseWideColor(fnName, args, alpha);
+    if (!extended) return null;
+    const clipped = clipToSrgb(extended);
+    if (clipped !== extended) extendedLeaves.set(clipped, extended);
+    return clipped;
+}
+
+type Rgba = [number, number, number, number];
+
+// Keep the extended form only for out-of-gamut leaves, for the lifetime of their cache entries.
+const extendedLeaves = new WeakMap<Readonly<Rgba>, Rgba>();
+
+function clipToSrgb(rgba: Rgba): Rgba;
+function clipToSrgb(rgba: Readonly<Rgba>): Readonly<Rgba>;
+function clipToSrgb(rgba: Readonly<Rgba>): Readonly<Rgba> {
+    const [r, g, b, a] = rgba;
+    if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) return rgba;
+    return [clamp01(r), clamp01(g), clamp01(b), a];
+}
+
+function parseWideColor(fnName: string, args: string[], alpha: number): Rgba | null {
     if (fnName === "oklab" || fnName === "oklch") {
         if (args.length !== 3) return null;
         const rawLightness = parseNumericOrPercent(args[0]!, 1, 1);
@@ -1159,7 +1214,7 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
         if (args.length !== 3) return null;
         const rawLightness = parseNumericOrPercent(args[0]!, 100, 1);
         if (rawLightness === null) return null;
-        const lightness = Math.max(0, rawLightness);
+        const lightness = Math.min(100, Math.max(0, rawLightness));
         if (fnName === "lab") {
             const labA = parseNumericOrPercent(args[1]!, 125, 1);
             const labB = parseNumericOrPercent(args[2]!, 125, 1);
@@ -1188,13 +1243,13 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
         const c3 = parseNumericOrPercent(args[3]!, 1, 1);
         if (c1 === null || c2 === null || c3 === null) return null;
         if (space === "srgb") {
-            return [clamp01(c1), clamp01(c2), clamp01(c3), alpha];
+            return [c1, c2, c3, alpha];
         }
         if (space === "srgb-linear") {
             return [
-                linearSrgbToSrgbChannel(c1),
-                linearSrgbToSrgbChannel(c2),
-                linearSrgbToSrgbChannel(c3),
+                encodeExtendedSrgb(c1),
+                encodeExtendedSrgb(c2),
+                encodeExtendedSrgb(c3),
                 alpha,
             ];
         }
@@ -1228,21 +1283,11 @@ function parseLeafCssColorToRgba(colorStr: string): [number, number, number, num
 }
 
 const COLOR_MIX_WRAPPER_RE = /^color-mix\(([\s\S]+)\)$/i;
+const COLOR_MIX_METHOD_RE = /^in\s+(?:(srgb|srgb-linear|display-p3|lab|oklab|xyz|xyz-d50|xyz-d65)|(hsl|hwb|lch|oklch)(?:\s+(shorter|longer|increasing|decreasing)\s+hue)?)$/;
 
-function resolveCachedLeafCssColor(colorStr: string): readonly [number, number, number, number] | null {
-    if (colorStr === "rgba(0, 0, 0, 0)" || colorStr === "transparent") return TRANSPARENT_RGBA;
-    if (colorStr === "rgb(255, 255, 255)" || colorStr === "#ffffff") return WHITE_RGBA;
-    if (colorStr === "rgb(0, 0, 0)" || colorStr === "#000000") return BLACK_RGBA;
-    const currentHit = cssColorCacheCurrent.get(colorStr);
-    if (currentHit !== undefined) return currentHit;
-    const previousHit = cssColorCachePrevious.get(colorStr);
-    if (previousHit !== undefined) {
-        storeCssColorCache(colorStr, previousHit);
-        return previousHit;
-    }
-    const parsed = parseLeafCssColorToRgba(colorStr);
-    storeCssColorCache(colorStr, parsed);
-    return parsed;
+function resolveCachedLeafCssColor(colorStr: string): Readonly<Rgba> | null {
+    const parsed = parseCssColorToRgbaReadonly(colorStr);
+    return parsed && (extendedLeaves.get(parsed) ?? parsed);
 }
 
 function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, number] | null {
@@ -1293,13 +1338,14 @@ function parseCssColorToRgbaUncached(trimmed: string): [number, number, number, 
         const mixed = mixResolvedRgba(
             completed.space,
             completed.hueMode,
+            completed.weight1,
             completed.weight2,
             completed.alphaMultiplier,
             completed.rgba1!,
             completed.rgba2!,
         );
         if (stack.length === 0) {
-            return mixed;
+            return clipToSrgb(mixed);
         }
         const parent = stack[stack.length - 1]!;
         if (parent.rgba1 === null) {

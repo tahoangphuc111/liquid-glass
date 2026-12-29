@@ -1,4 +1,6 @@
 import type { App, Plugin } from "vue";
+import { vGlassSlider, vGlassSwitch, vLiquidGlass } from "./directives.js";
+export { vGlassSlider, vGlassSwitch, vLiquidGlass };
 import { LiquidGlass } from "./LiquidGlass.js";
 import { LiquidGlassSwitch } from "./LiquidGlassSwitch.js";
 import { LiquidGlassSlider } from "./LiquidGlassSlider.js";
@@ -56,6 +58,9 @@ export type {
 
 export const LiquidGlassPlugin: Plugin = {
     install(app: App) {
+        app.directive("liquid-glass", vLiquidGlass);
+        app.directive("glass-slider", vGlassSlider);
+        app.directive("glass-switch", vGlassSwitch);
         app.component("LiquidGlass", LiquidGlass);
         app.component("LiquidGlassSwitch", LiquidGlassSwitch);
         app.component("LiquidGlassSlider", LiquidGlassSlider);

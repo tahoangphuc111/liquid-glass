@@ -2,6 +2,7 @@ export * from "./core/types.js";
 export * from "./core/config.js";
 export {
     initWasmSimdModule,
+    preloadGlassWasm,
     getWasmDisplacementBmp,
     isWasmReady,
     onWasmReady,
@@ -21,6 +22,7 @@ export {
     canUseSvgGlass,
     canUseWebglRefraction,
     resolveGlassEngine,
+    shouldUseLiteGlass,
 } from "./core/observer.js";
 export {
     initLiquidGlass,
@@ -33,17 +35,33 @@ export {
 } from "./core/engine.js";
 export {
     acquireSharedSceneCapture,
+    subscribeSceneCanvas,
+    type SceneCaptureListener,
+    getSharedSceneCaptureStats,
+    type SharedSceneCaptureStats,
     createSceneCaptureController,
     captureDomToCanvas,
+    resolveCaptureDimensions,
+    type CaptureBackdropSource,
+    type SceneCaptureQualityOptions,
 } from "./core/sceneCapture.js";
-export { GlassWebglRenderer, parseCssColorToRgb } from "./core/webglRenderer.js";
+export { GlassWebglRenderer, type GlassFrameParams } from "./core/webglRenderer.js";
 export {
+    parseCssColorToRgb,
     parseCssColorToRgba,
     computeRelativeLuminance,
     computeWcagContrastRatio,
+    srgbChannelToLinear,
+    linearSrgbToSrgbChannel,
 } from "./core/cssColor.js";
+export { getGlassDiagnostics, onQualityTierChange, type GlassDiagnostics, type TierChangeListener } from "./diagnostics/index.js";
 export {
     OPTICAL_LUT_SIZE,
+    resolveGlassMedium,
+    buildSeparableGaussianKernel,
+    type ChromaticDispersionSample,
+    type GlassMediumCoefficients,
+    type SeparableGaussianKernel,
     SCHOTT_BK7_SELLMEIER,
     SCHOTT_SF11_SELLMEIER,
     buildDuffyOpticalLut,
@@ -70,6 +88,8 @@ export {
 export {
     buildSpringPropagator,
     stepSpring,
+    stepSpringInPlace,
+    quantizeSpringDtSeconds,
     evaluateSpringEnergy,
     evaluateRayleighDissipationRate,
     predictMomentumOffset,

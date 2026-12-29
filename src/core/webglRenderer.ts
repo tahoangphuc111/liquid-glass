@@ -1,4 +1,6 @@
-import { automaticRoundedPixelRatio, resizeCanvas, SMALL_FRAME_PIXELS, SMALL_SCENE_DIMENSION, useSmallMemoryBudget } from "./renderBudget.js";
+import { createMaterialUniforms, MATERIAL_FRAGMENT, MATERIAL_VERTEX } from "./materialShader.js";
+import { resolveMaterialLens } from "./material.js";
+import { automaticRoundedPixelRatio, readDevicePixelRatio, resizeCanvas, SMALL_FRAME_PIXELS, SMALL_SCENE_DIMENSION, useSmallMemoryBudget } from "./renderBudget.js";
 import type { CoalescencePeer } from "./coalescence.js";
 import type { GlassCornerStyle, GlassRefractionDirection, GlassSurface } from "./types.js";
 import {
@@ -33,6 +35,8 @@ import { qualityTier } from "./telemetry.js";
 export { parseCssColorToRgb };
 
 export interface GlassFrameParams {
+    variant?: "regular" | "clear";
+    dark?: boolean;
     width: number;
     height: number;
     radius: number;
@@ -1843,7 +1847,7 @@ const UNROUNDED_WEBGL_PIXEL_RATIO = 0.125;
 
 const MAX_WEBGL_FRAMEBUFFER_PIXELS = 4_194_304;
 
-export function resolveWebglPixelRatio(requestedPixelRatio?: number, radius = 18): number {
+export function resolveWebglPixelRatio(requestedPixelRatio?: number, radius = 18, deviceDpr?: number): number {
     if (
         typeof requestedPixelRatio === "number" &&
         Number.isFinite(requestedPixelRatio) &&
@@ -1854,7 +1858,7 @@ export function resolveWebglPixelRatio(requestedPixelRatio?: number, radius = 18
     if (radius <= 0) {
         return UNROUNDED_WEBGL_PIXEL_RATIO;
     }
-    return automaticRoundedPixelRatio(ROUNDED_MIN_WEBGL_PIXEL_RATIO, ROUNDED_MAX_WEBGL_PIXEL_RATIO);
+    return automaticRoundedPixelRatio(ROUNDED_MIN_WEBGL_PIXEL_RATIO, ROUNDED_MAX_WEBGL_PIXEL_RATIO, deviceDpr);
 }
 
 export class GlassWebglRenderer {
@@ -2209,23 +2213,28 @@ export class GlassWebglRenderer {
         }
         if (!gl) return null;
 
+        // A failed mount has no renderer for the owner to dispose.
+        const abandonContext = () => {
+            gl.getExtension?.("WEBGL_lose_context")?.loseContext?.();
+            return null;
+        };
         const programSources = isWebgl2
             ? buildWebgl2Sources(VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE, ["LG_WEBGL2"], false)
             : { vertex: VERTEX_SHADER_SOURCE, fragment: FRAGMENT_SHADER_SOURCE };
         const program = createLinkedProgram(gl, programSources.vertex, programSources.fragment);
-        if (!program) return null;
+        if (!program) return abandonContext();
 
         const vertexBuffer = gl.createBuffer();
         if (!vertexBuffer) {
             gl.deleteProgram(program);
-            return null;
+            return abandonContext();
         }
 
         const opticalTexture = gl.createTexture();
         if (!opticalTexture) {
             gl.deleteBuffer(vertexBuffer);
             gl.deleteProgram(program);
-            return null;
+            return abandonContext();
         }
 
         gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
@@ -2247,7 +2256,12 @@ export class GlassWebglRenderer {
         return Boolean(this.transferCache?.isGeometryCached);
     }
 
-    setSceneCanvas(sourceCanvas: HTMLCanvasElement | null, sharpness = 0): void {
+    /** validateUpload polls the GL error queue and may stall the GPU. Enable only for diagnostics. */
+    setSceneCanvas(
+        sourceCanvas: HTMLCanvasElement | null,
+        sharpness = 0,
+        options?: { validateUpload?: boolean },
+    ): void {
         if (this.disposed) return;
         const { gl } = this;
         if (typeof gl.isContextLost === "function" && gl.isContextLost()) {
@@ -2309,11 +2323,24 @@ export class GlassWebglRenderer {
             this.releaseUploadCanvas();
         }
 
+        // Separate sticky errors from prior draws from this upload's result.
+        const validate = options?.validateUpload === true;
+        if (validate) {
+            for (let i = 0; i < 8 && gl.getError(); i++) {
+                if (gl.isContextLost?.()) {
+                    this.releaseSceneStorage();
+                    return;
+                }
+            }
+        }
         if (!this.sceneTexture) {
             this.sceneTexture = gl.createTexture();
             this.hasSceneTextureInitialized = false;
         }
-        if (!this.sceneTexture) return;
+        if (!this.sceneTexture) {
+            this.releaseUploadCanvas();
+            return;
+        }
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
@@ -2343,6 +2370,11 @@ export class GlassWebglRenderer {
             this.releaseSceneStorage();
             throw error;
         }
+        // WebGL reports failed allocations and copies via getError without throwing.
+        if (validate && gl.getError()) {
+            this.releaseSceneStorage();
+            return;
+        }
         this.sceneMipmapsDirty = this.supportsMipmapGeneration();
         this.sceneCanvasWidth = uploadSource.width;
         this.sceneCanvasHeight = uploadSource.height;
@@ -2361,14 +2393,16 @@ export class GlassWebglRenderer {
     }
 
     private prepareSceneMipmaps(needsMipmaps: boolean): void {
-        if (!needsMipmaps && !this.sceneTextureMipmapped) return;
+        // Filtering can change between shader paths without a new scene upload.
+        const rebuild = needsMipmaps && this.sceneMipmapsDirty;
+        if (!rebuild && this.sceneTextureMipmapped === needsMipmaps) return;
         const { gl } = this;
         gl.activeTexture(gl.TEXTURE0);
         if (this.boundSceneTexture !== this.sceneTexture) {
             gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
             this.boundSceneTexture = this.sceneTexture;
         }
-        if (needsMipmaps) {
+        if (rebuild) {
             gl.generateMipmap(gl.TEXTURE_2D);
             this.sceneMipmapsDirty = false;
         }
@@ -3114,15 +3148,58 @@ export class GlassWebglRenderer {
         return true;
     }
 
+    private materialProgram?: WebGLProgram | null;
+    private materialUniforms?: ReturnType<typeof createMaterialUniforms>;
+
+    private drawMaterial(frame: GlassFrameParams, tier: number): boolean {
+        const { gl } = this;
+        const rect = frame.sceneRect;
+        if (!rect || !this.sceneTexture || !this.hasSceneTextureData || !this.isWebgl2) return false;
+        if (this.materialProgram === undefined) {
+            this.materialProgram = createLinkedProgram(gl, MATERIAL_VERTEX, MATERIAL_FRAGMENT);
+            if (this.materialProgram) {
+                this.materialUniforms = createMaterialUniforms(gl, this.materialProgram);
+            }
+        }
+        if (!this.materialProgram || !this.materialUniforms) return false;
+        if (this.programState.activeProgram !== this.materialProgram) {
+            gl.useProgram(this.materialProgram);
+            this.programState.activeProgram = this.materialProgram;
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        if (this.boundSceneTexture !== this.sceneTexture) {
+            gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
+            this.boundSceneTexture = this.sceneTexture;
+        }
+        const blur = Math.min(60, frame.blur) * (tier === 0 ? 1 : tier === 1 ? 0.5 : 0);
+        const mipmaps = blur > 0 && this.supportsMipmapGeneration();
+        this.prepareSceneMipmaps(mipmaps);
+        const u = this.materialUniforms;
+        const span = Math.min(frame.width, frame.height);
+        const lens = resolveMaterialLens(frame, span, frame.radius, tier);
+        const clear = frame.variant === "clear";
+        u.rect(rect.relX, 1 - rect.relY - rect.relH, rect.relW, rect.relH);
+        u.size(frame.width, frame.height);
+        u.radius(Math.min(frame.radius, span * 0.5));
+        u.depth(lens.depth);
+        u.travel(lens.travel);
+        u.dispersion(lens.dispersion);
+        u.clearGlass(Number(clear));
+        u.dark(frame.dark ? 1 : 0);
+        u.blur(blur);
+        u.sharpness(frame.sharpness ?? 0);
+        u.light(frame.highlight / (clear ? 0.95 : 0.5));
+        u.saturation(frame.saturation ?? 1);
+        u.tint(frame.tintColor[0], frame.tintColor[1], frame.tintColor[2], frame.tintOpacity);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        return true;
+    }
+
     render(frame: GlassFrameParams): void {
         if (this.disposed) return;
         if (typeof this.gl.isContextLost === "function" && this.gl.isContextLost()) return;
         const minSpan = Math.min(frame.width, frame.height);
         if (!Number.isFinite(Math.max(frame.width, frame.height)) || minSpan < 2) return;
-        const bezel = resolveRefractionBezel(minSpan, frame.bezel, frame.adaptiveRefraction === true);
-        const direction = getRefractionDirectionId(frame.refractionDirection);
-        const edgeFade = direction === 0 ? 0 : resolveRefractionEdgeFade(frame.refractionEdgeFade);
-
         const peers = frame.coalescePeers ?? [];
         const peerCount = Math.min(4, peers.length);
         const bleedPx = peerCount > 0 ? Math.max(0, frame.bleedPx ?? 0) : 0;
@@ -3132,11 +3209,11 @@ export class GlassWebglRenderer {
         const rawSharpness = resolveGlassSharpness(frame.sharpness, frame.blur);
         const tier = qualityTier;
         const sharpness = tier >= 2 ? 0 : rawSharpness;
-        const deviceDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+        const deviceDpr = readDevicePixelRatio(this.canvas.ownerDocument);
         const requestedPixelRatio =
             frame.pixelRatio ??
             (sharpness > 0 ? resolveSharpnessPixelRatio(sharpness, deviceDpr) : undefined);
-        let desiredDpr = resolveWebglPixelRatio(requestedPixelRatio, frame.radius);
+        let desiredDpr = resolveWebglPixelRatio(requestedPixelRatio, frame.radius, deviceDpr);
         if (frame.pixelRatio === undefined && tier >= 1) {
             desiredDpr = tier >= 2 ? Math.min(desiredDpr, 1.0) : Math.min(desiredDpr, Math.max(1, Math.min(deviceDpr, 1.5)));
         }
@@ -3151,22 +3228,33 @@ export class GlassWebglRenderer {
             this.maxViewportHeight / Math.max(1, cssCanvasHeight),
         );
         const dpr = Math.min(desiredDpr, maxAreaScale, maxDimScale);
-        const targetWidth = Math.max(
+        const requestedWidth = Math.max(
             1,
             Math.min(this.maxViewportWidth, Math.floor(cssCanvasWidth * dpr)),
         );
-        const targetHeight = Math.max(
+        const requestedHeight = Math.max(
             1,
             Math.min(this.maxViewportHeight, Math.floor(cssCanvasHeight * dpr)),
         );
 
-        const dimensionsChanged = targetWidth !== this.pixelWidth || targetHeight !== this.pixelHeight;
+        // The requested canvas size can exceed the drawing buffer the browser grants.
+        const dimensionsChanged = !this.pixelWidth || !this.pixelHeight ||
+            requestedWidth !== this.canvas.width || requestedHeight !== this.canvas.height;
         if (dimensionsChanged) {
-            this.pixelWidth = targetWidth;
-            this.pixelHeight = targetHeight;
-            resizeCanvas(this.canvas, targetWidth, targetHeight);
-            this.gl.viewport(0, 0, targetWidth, targetHeight);
+            resizeCanvas(this.canvas, requestedWidth, requestedHeight);
+            this.pixelWidth = this.gl.drawingBufferWidth ?? requestedWidth;
+            this.pixelHeight = this.gl.drawingBufferHeight ?? requestedHeight;
+            if (!this.pixelWidth || !this.pixelHeight) return;
+            this.gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
         }
+        const targetWidth = this.pixelWidth;
+        const targetHeight = this.pixelHeight;
+
+        if (frame.variant && peerCount === 0 && this.drawMaterial(frame, tier)) return;
+
+        const bezel = resolveRefractionBezel(minSpan, frame.bezel, frame.adaptiveRefraction === true);
+        const direction = getRefractionDirectionId(frame.refractionDirection);
+        const edgeFade = direction === 0 ? 0 : resolveRefractionEdgeFade(frame.refractionEdgeFade);
 
         const { gl } = this;
         const cornerStyle = resolveCornerStyle(frame.cornerStyle);
@@ -3207,7 +3295,7 @@ export class GlassWebglRenderer {
         );
         const hollowBlurPx = effectiveHollow ? Math.max(0, frame.hollowBlur ?? 6) : 0;
         const saturation = resolveGlassSaturation(frame.saturation) ?? -1;
-        const chromaStrength = tier >= 2 ? 0 : resolveEffectiveChromaticAberration(
+        const chromaStrength = resolveEffectiveChromaticAberration(
             frame.chromaticAberration,
             frame.abbeNumber,
             frame.ior,
@@ -3269,7 +3357,7 @@ export class GlassWebglRenderer {
         }
 
         const usesRawSceneOnUnit0 = useSceneFlag > 0.5 && activeSceneTex === this.sceneTexture;
-        if (this.sceneMipmapsDirty && usesRawSceneOnUnit0 && frame.sceneRect) {
+        if (usesRawSceneOnUnit0 && frame.sceneRect && this.supportsMipmapGeneration()) {
             const texelsX = texelsPerCssX * cssCanvasWidth;
             const texelsY = texelsPerCssY * cssCanvasHeight;
             const needsMipmaps =
@@ -3279,9 +3367,7 @@ export class GlassWebglRenderer {
                 frame.highlight > 0 ||
                 texelsX > targetWidth ||
                 texelsY > targetHeight;
-            if (needsMipmaps || this.sceneTextureMipmapped) {
-                this.prepareSceneMipmaps(needsMipmaps);
-            }
+            this.prepareSceneMipmaps(needsMipmaps);
         }
         if (useSceneFlag > 0.5 && activeSceneTex && activeSceneTex !== this.boundSceneTexture) {
             gl.activeTexture(gl.TEXTURE0);
@@ -3794,6 +3880,14 @@ export class GlassWebglRenderer {
         if (this.disposed) return;
         this.disposed = true;
         this.opticalLut = null;
+        // A deleted current program stays live until it is unbound. Query only
+        // on teardown of a retained context, which another owner may now use.
+        if (!releaseContext && this.programState.activeProgram && typeof this.gl.CURRENT_PROGRAM === "number") {
+            if (this.gl.getParameter(this.gl.CURRENT_PROGRAM) === this.programState.activeProgram) {
+                this.gl.useProgram(null);
+            }
+            this.programState.activeProgram = null;
+        }
         this.releaseSceneStorage();
         if (this.blurDownsampleProgram) {
             this.gl.deleteProgram(this.blurDownsampleProgram);
@@ -3807,6 +3901,7 @@ export class GlassWebglRenderer {
         this.transferCache = null;
         this.gl.deleteTexture(this.opticalTexture);
         this.gl.deleteBuffer(this.vertexBuffer);
+        if (this.materialProgram) this.gl.deleteProgram(this.materialProgram);
         this.gl.deleteProgram(this.program);
         if (releaseContext) this.gl.getExtension?.("WEBGL_lose_context")?.loseContext?.();
     }

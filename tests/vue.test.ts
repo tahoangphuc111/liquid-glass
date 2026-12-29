@@ -37,6 +37,27 @@ describe("Vue 3 bindings", () => {
         vi.restoreAllMocks();
     });
 
+    it("skips and releases provider captures when switching to Lite", async () => {
+        const destroy = vi.fn();
+        const capture = vi.spyOn(sceneCapture, "acquireSharedSceneCapture").mockImplementation(source => ({
+            source, canvas: null, subscribe: () => () => {}, scheduleCapture: vi.fn(), destroy,
+        }));
+        const provider = mount(LiquidGlassProvider, {
+            props: { captureScene: "always", defaults: { engine: "lite" } },
+            slots: { default: () => h("span", "Scene") },
+        });
+        try {
+            expect(capture).not.toHaveBeenCalled();
+            await provider.setProps({ defaults: { engine: "webgl" } });
+            expect(capture).toHaveBeenCalledTimes(1);
+            await provider.setProps({ defaults: { engine: "lite" } });
+            expect(destroy).toHaveBeenCalledTimes(1);
+        } finally {
+            provider.unmount();
+        }
+        expect(destroy).toHaveBeenCalledTimes(1);
+    });
+
     it("captures the Vue provider wrapper when switching away from an external scene", async () => {
         const external = document.body.appendChild(document.createElement("section"));
         const acquireCapture = vi.spyOn(sceneCapture, "acquireSharedSceneCapture").mockImplementation((source) => ({
@@ -429,6 +450,65 @@ describe("Vue 3 bindings", () => {
         expect(inputEl.value).toBe("78");
         expect(inputEl.classList.contains("lg-slider-native")).toBe(true);
         expect(inputEl.classList.contains("slider-b")).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("removes the destination from disabled switch links until re-enabled", async () => {
+        const items = (disabled: boolean) => [
+            { value: "a", label: "A" }, { value: "b", label: "B", href: "/b", disabled },
+        ];
+        const wrapper = mount(LiquidGlassSwitch, { props: { engine: "css", items: items(true) } });
+        try {
+            expect(wrapper.get("a").attributes("href")).toBeUndefined();
+            expect(wrapper.get("a").attributes("aria-disabled")).toBe("true");
+            await wrapper.setProps({ items: items(false) });
+            expect(wrapper.get("a").attributes("href")).toBe("/b");
+        } finally {
+            wrapper.unmount();
+        }
+    });
+
+    it("restores the v-model selection when a disabled item becomes available again", async () => {
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+        const items = (disabled: boolean) => [
+            { value: "a", label: "A" }, { value: "b", label: "B", disabled },
+        ];
+        const wrapper = mount(LiquidGlassSwitch, {
+            props: { engine: "lite", modelValue: "b", items: items(false) },
+        });
+        const selected = () => wrapper.get('[aria-selected="true"]').text();
+        expect(selected()).toBe("B");
+        await wrapper.setProps({ items: items(true) });
+        expect(selected()).toBe("A");
+        await wrapper.setProps({ items: items(false) });
+        expect(selected()).toBe("B");
+        expect(wrapper.emitted("update:modelValue")).toBeUndefined();
+        wrapper.unmount();
+    });
+
+    it("syncs useGlassSlider with its modelValue option without a separate input binding", async () => {
+        const amount = ref(20);
+        const onChange = vi.fn();
+        const wrapper = mount(defineComponent({
+            setup() {
+                const input = ref<HTMLInputElement | null>(null);
+                const slider = useGlassSlider(input, () => ({
+                    engine: "css", modelValue: amount.value, onChange,
+                }));
+                return () => h("div", [
+                    h("input", { ref: input, type: "range" }),
+                    h("output", slider.value.value),
+                ]);
+            },
+        }));
+        await nextTick();
+        expect(wrapper.get("output").text()).toBe("20");
+        amount.value = 75;
+        await nextTick();
+        expect(wrapper.get("output").text()).toBe("75");
+        const track = wrapper.get(".lg-slider").element as HTMLElement;
+        expect(track.style.getPropertyValue("--lg-slider-progress")).toBe("0.7500");
+        expect(onChange).not.toHaveBeenCalled();
         wrapper.unmount();
     });
 

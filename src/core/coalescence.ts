@@ -46,15 +46,49 @@ export const EMPTY_COALESCENCE_SNAPSHOT: CoalescenceSnapshot = Object.freeze({
     requiredBleedPx: 0,
 });
 
-function isDomAncestorPair(firstElement: HTMLElement, secondElement: HTMLElement): boolean {
+function containsSurface(ancestor: HTMLElement, element: HTMLElement): boolean {
+    if (ancestor.childElementCount !== 0 && ancestor.contains(element)) return true;
+    // Node.contains stops at shadow boundaries, including for closed roots.
+    let root = element.getRootNode();
+    while (root.nodeType === 11 && "host" in root) {
+        const host = (root as ShadowRoot).host;
+        if (ancestor === host || ancestor.contains(host)) return true;
+        root = host.getRootNode();
+    }
+    return false;
+}
+
+function cannotCoalesce(firstElement: HTMLElement, secondElement: HTMLElement): boolean {
     const firstParent = firstElement.parentNode;
     if (firstParent !== null && firstParent !== undefined && firstParent === secondElement.parentNode) {
         return false;
     }
-    if (firstElement.childElementCount !== 0 && firstElement.contains(secondElement)) {
-        return true;
+    if (firstElement.ownerDocument !== secondElement.ownerDocument) return true;
+    return containsSurface(firstElement, secondElement) || containsSurface(secondElement, firstElement);
+}
+
+// Wrappers and shadow hosts can move without changing the direct parent or
+// rectangle. Remember the path even if a glass ancestor registers later.
+function syncAncestry(node: InternalNodeState): boolean {
+    const element = node.participant.element;
+    const ancestors = node.ancestors;
+    let changed = node.ownerDocument !== element.ownerDocument;
+    node.ownerDocument = element.ownerDocument;
+    let count = 0;
+    let parent = element.parentNode;
+    while (parent) {
+        if (ancestors[count] !== parent) {
+            ancestors[count] = parent;
+            changed = true;
+        }
+        count++;
+        parent = parent.nodeType === 11 && "host" in parent ? (parent as ShadowRoot).host : parent.parentNode;
     }
-    return secondElement.childElementCount !== 0 && secondElement.contains(firstElement);
+    if (ancestors.length !== count) {
+        ancestors.length = count;
+        changed = true;
+    }
+    return changed;
 }
 
 function exceedsAxialRange(
@@ -77,18 +111,34 @@ function exceedsAxialRange(
 }
 
 function markNodeBoundsProbed(node: InternalNodeState): void {
-    if (!node.boundsProbed) {
-        node.boundsProbed = true;
-        if (unprobedNodeCount > 0) unprobedNodeCount -= 1;
-    }
+    if (node.boundsState === "probed") return;
+    if (node.boundsState === "unread") unprobedNodeCount--;
+    node.boundsState = "probed";
 }
 
 function ensureNodeBounds(node: InternalNodeState): boolean {
     if (node.width >= 2 && node.height >= 2) return true;
-    if (node.boundsProbed) return false;
-    markNodeBoundsProbed(node);
-    const bounds = node.participant.readBounds();
+    if (node.boundsState !== "unread") return false;
+    node.boundsState = "reading";
+    unprobedNodeCount--;
+    let bounds;
+    try {
+        bounds = node.participant.readBounds();
+    } catch (error) {
+        // Keep the failed probe retryable without resurrecting a retired participant.
+        if (node.boundsState === "reading" && participantNodes.get(node.participant.element) === node) {
+            node.boundsState = "unread";
+            unprobedNodeCount++;
+            spatialGrid?.update(node);
+        }
+        throw error;
+    }
+    if (participantNodes.get(node.participant.element) !== node) return false;
+    // A synchronous sync or clear supersedes this read, even for collapsed bounds.
+    if (node.boundsState !== "reading") return node.width >= 2 && node.height >= 2;
+    node.boundsState = "probed";
     if (!bounds) return false;
+    syncAncestry(node);
     node.left = bounds.left;
     node.top = bounds.top;
     node.width = bounds.width;
@@ -101,7 +151,7 @@ function ensureNodeBounds(node: InternalNodeState): boolean {
     node.notifiedHeight = bounds.height;
     node.notifiedRadius = bounds.radius;
     if (node.width < 2 || node.height < 2) return false;
-    currentGeometryEpoch += 1;
+    invalidateSilentChange(node, 0, 0, 0, 0);
     spatialGrid?.update(node);
     return true;
 }
@@ -110,6 +160,64 @@ let nextParticipantOrder = 1;
 let currentNotifyEpoch = 0;
 let currentQueryEpoch = 0;
 let currentGeometryEpoch = 1;
+let globalInvalidationEpoch = 1;
+
+// Silent updates cannot walk all neighbors (quadratic for dense frame batches).
+// Stamp the old and new coarse cells instead. Hash collisions only cause extra
+// cache misses. Large/unsafe spans fall back to a global invalidation.
+const cellEpochs = new Float64Array(4096);
+
+function geometryCellEpoch(
+    left: number, top: number, right: number, bottom: number, writeEpoch = 0,
+): number {
+    const x0 = Math.floor(left * INV_COARSE_GRID_CELL_SIZE);
+    const y0 = Math.floor(top * INV_COARSE_GRID_CELL_SIZE);
+    const x1 = Math.floor(right * INV_COARSE_GRID_CELL_SIZE);
+    const y1 = Math.floor(bottom * INV_COARSE_GRID_CELL_SIZE);
+    if (x1 < x0 || y1 < y0 || !fitsGridCoords(x0, y0, x1, y1, MAX_GRID_CELLS)) {
+        if (writeEpoch) globalInvalidationEpoch = writeEpoch;
+        return currentGeometryEpoch;
+    }
+    let newest = 0;
+    for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+            const index = (x ^ Math.imul(y, 0x9e3779b1)) & (cellEpochs.length - 1);
+            if (writeEpoch) cellEpochs[index] = writeEpoch;
+            else newest = Math.max(newest, cellEpochs[index]!);
+        }
+    }
+    return newest;
+}
+
+function invalidateSilentChange(
+    node: InternalNodeState, oldLeft: number, oldTop: number, oldWidth: number, oldHeight: number,
+): void {
+    const epoch = ++currentGeometryEpoch;
+    if (!spatialGrid) {
+        globalInvalidationEpoch = epoch;
+        return;
+    }
+    if (oldWidth >= 2 && oldHeight >= 2) {
+        geometryCellEpoch(oldLeft, oldTop, oldLeft + oldWidth, oldTop + oldHeight, epoch);
+    }
+    if (node.width >= 2 && node.height >= 2) {
+        geometryCellEpoch(node.left, node.top, node.left + node.width, node.top + node.height, epoch);
+    }
+}
+
+function geometryIsCurrent(node: InternalNodeState): boolean {
+    if (node.lastSnapshotEpoch === currentGeometryEpoch) return true;
+    if (node.lastSnapshotEpoch < globalInvalidationEpoch) return false;
+    const range = DEFAULT_INTERACTION_RANGE_PX;
+    const newest = geometryCellEpoch(
+        node.left - range, node.top - range,
+        node.left + node.width + range, node.top + node.height + range,
+    );
+    if (newest > node.lastSnapshotEpoch) return false;
+    node.lastSnapshotEpoch = currentGeometryEpoch;
+    return true;
+}
+
 let unprobedNodeCount = 0;
 
 interface MutableCoalescencePeer {
@@ -132,6 +240,8 @@ interface MutableCoalescenceSnapshot {
 interface InternalNodeState {
     readonly order: number;
     readonly participant: CoalescenceParticipant;
+    ownerDocument: Document;
+    readonly ancestors: Node[];
     left: number;
     top: number;
     width: number;
@@ -143,7 +253,8 @@ interface InternalNodeState {
     notifiedWidth: number;
     notifiedHeight: number;
     notifiedRadius: number;
-    boundsProbed: boolean;
+    notificationPending: boolean;
+    boundsState: "unread" | "reading" | "probed";
     gridLevel: 0 | 1 | 2;
     gridFirstX: number;
     gridFirstY: number;
@@ -181,6 +292,81 @@ function fitsGridCoords(
         Number.isSafeInteger(lastY) &&
         (lastX - firstX + 1) * (lastY - firstY + 1) <= limit
     );
+}
+
+// A number certifies that Set iteration follows registration order and bounds
+// the last order from above. A re-entry can break that order. For unordered
+// cells cache only the earliest registrations, leaving notification order alone.
+const DENSE_CELL_SIZE = 16;
+const PREFIX_LENGTH = MAX_PEERS_PER_ELEMENT + 1; // The query itself may be in the prefix.
+const cellPrefixes = new WeakMap<Set<InternalNodeState>, number | InternalNodeState[]>();
+
+function updateCellPrefix(cell: Set<InternalNodeState>, node: InternalNodeState, adding: boolean): void {
+    const prefix = cellPrefixes.get(cell);
+    if (typeof prefix === "number") {
+        // Removal preserves order, including when the last node leaves.
+        if (!adding) return;
+        if (node.order > prefix) cellPrefixes.set(cell, node.order);
+        else cellPrefixes.delete(cell);
+    } else if (prefix && node.order <= prefix[PREFIX_LENGTH - 1]!.order) {
+        cellPrefixes.delete(cell);
+    }
+}
+
+function earliestRegistrations(cell: Set<InternalNodeState>): InternalNodeState[] {
+    const prefix: InternalNodeState[] = [];
+    for (const node of cell) {
+        if (prefix.length === PREFIX_LENGTH && node.order > prefix[PREFIX_LENGTH - 1]!.order) continue;
+        let i = prefix.length;
+        while (i > 0 && node.order < prefix[i - 1]!.order) i--;
+        prefix.splice(i, 0, node);
+        if (prefix.length > PREFIX_LENGTH) prefix.pop();
+    }
+    return prefix;
+}
+
+function buildCellPrefix(cell: Set<InternalNodeState>): number | InternalNodeState[] {
+    let lastOrder = 0;
+    for (const node of cell) {
+        if (node.order < lastOrder) return earliestRegistrations(cell);
+        lastOrder = node.order;
+    }
+    return lastOrder;
+}
+
+function visitSearchCell(
+    cell: Set<InternalNodeState>,
+    queryEpoch: number,
+    visit: (node: InternalNodeState) => void,
+): void {
+    lastAstarExpandedCells += 1;
+    if (cell.size >= DENSE_CELL_SIZE) {
+        let prefix = cellPrefixes.get(cell);
+        if (prefix === undefined) {
+            prefix = buildCellPrefix(cell);
+            cellPrefixes.set(cell, prefix);
+        }
+        const last = MAX_PEERS_PER_ELEMENT - 1;
+        const candidates = typeof prefix === "number" ? cell : prefix;
+        for (const node of candidates) {
+            if (node.lastQueryEpoch !== queryEpoch) {
+                node.lastQueryEpoch = queryEpoch;
+                lastAstarEvaluatedNodes += 1;
+                visit(node);
+            }
+            // Four overlaps can come from another cell. Keep looking until
+            // all earlier registrations in this cell have had a chance.
+            const fourth = scratchSelectedPeers[last];
+            if (fourth && scratchSelectedGaps[last] === 0 && fourth.order <= node.order) return;
+        }
+        if (candidates === cell) return;
+    }
+    for (const node of cell) {
+        if (node.lastQueryEpoch === queryEpoch) continue;
+        node.lastQueryEpoch = queryEpoch;
+        lastAstarEvaluatedNodes += 1;
+        visit(node);
+    }
 }
 
 class SpatialHashLevel {
@@ -226,6 +412,7 @@ class SpatialHashLevel {
                     cell = new Set();
                     row.set(x, cell);
                 }
+                if (cell.size >= DENSE_CELL_SIZE) updateCellPrefix(cell, node, true);
                 cell.add(node);
             }
         }
@@ -241,6 +428,8 @@ class SpatialHashLevel {
             for (let x = gridFirstX; x <= gridLastX; x += 1) {
                 const cell = row.get(x);
                 if (!cell) continue;
+                if (cell.size === DENSE_CELL_SIZE) cellPrefixes.delete(cell);
+                else if (cell.size > DENSE_CELL_SIZE) updateCellPrefix(cell, node, false);
                 cell.delete(node);
                 if (cell.size === 0) row.delete(x);
             }
@@ -284,13 +473,7 @@ class SpatialHashLevel {
             const distSq = dx * dx + dySq;
             if (distSq > initialMaxCoreDistSq) return;
             if (distSq === 0) {
-                lastAstarExpandedCells += 1;
-                for (const node of cell) {
-                    if (node.lastQueryEpoch === queryEpoch) continue;
-                    node.lastQueryEpoch = queryEpoch;
-                    lastAstarEvaluatedNodes += 1;
-                    visit(node);
-                }
+                visitSearchCell(cell, queryEpoch, visit);
                 return;
             }
             const liveBoundSq = Math.min(initialMaxCoreDistSq, getCutoffCoreDistSq());
@@ -607,31 +790,26 @@ function clearAstarHeap(): void {
     astarHeapSize = 0;
 }
 
-const scratchUnreadNodes: InternalNodeState[] = [];
-
-function drainUnreadGridNodes(unread: Set<InternalNodeState>): void {
-    if (unread.size === 0) return;
-    scratchUnreadNodes.length = 0;
-    for (const node of unread) {
-        scratchUnreadNodes.push(node);
-    }
-    unread.clear();
-    for (let idx = 0; idx < scratchUnreadNodes.length; idx += 1) {
-        ensureNodeBounds(scratchUnreadNodes[idx]!);
-    }
-    scratchUnreadNodes.length = 0;
-}
-
 class CoalescenceGrid {
     private readonly fine = new SpatialHashLevel(1, GRID_CELL_SIZE, MAX_GRID_CELLS);
     private readonly coarse = new SpatialHashLevel(2, COARSE_GRID_CELL_SIZE, MAX_GRID_CELLS);
     private readonly oversized = new Set<InternalNodeState>();
     private readonly unread = new Set<InternalNodeState>();
 
+    drainUnread(): void {
+        // A layout read may retire this grid or throw. Leave unfinished
+        // probes available for the next query against the live participants.
+        for (const node of this.unread) {
+            if (this !== spatialGrid) return;
+            ensureNodeBounds(node);
+            this.unread.delete(node);
+        }
+    }
+
     update(node: InternalNodeState): void {
         if (node.width < 2 || node.height < 2) {
             this.remove(node);
-            if (!node.boundsProbed) {
+            if (node.boundsState === "unread") {
                 this.unread.add(node);
             }
             return;
@@ -692,7 +870,6 @@ class CoalescenceGrid {
         coreMaxY = Infinity,
         maxCoreDistSq = Infinity,
     ): void {
-        drainUnreadGridNodes(this.unread);
         const queryEpoch = ++currentQueryEpoch;
 
         if (this.oversized.size > 0) {
@@ -754,8 +931,6 @@ class CoalescenceGrid {
         getCutoffCoreDistSq: () => number,
         visit: (node: InternalNodeState) => void,
     ): void {
-        drainUnreadGridNodes(this.unread);
-
         const queryEpoch = ++currentQueryEpoch;
         lastAstarExpandedCells = 0;
         lastAstarPrunedCells = 0;
@@ -815,14 +990,7 @@ class CoalescenceGrid {
                     lastAstarPrunedCells += astarHeapSize;
                     break;
                 }
-                const cell = popAstarCell();
-                lastAstarExpandedCells += 1;
-                for (const node of cell) {
-                    if (node.lastQueryEpoch === queryEpoch) continue;
-                    node.lastQueryEpoch = queryEpoch;
-                    lastAstarEvaluatedNodes += 1;
-                    visit(node);
-                }
+                visitSearchCell(popAstarCell(), queryEpoch, visit);
             }
         } finally {
             clearAstarHeap();
@@ -894,31 +1062,43 @@ function updateSelectedPeers(node: InternalNodeState, peers: InternalNodeState[]
     node.selectedPeers = peers;
 }
 
+function forgetSelectedPeer(dependent: InternalNodeState, peer: InternalNodeState): void {
+    const selected = dependent.selectedPeers;
+    if (!selected) return;
+    const index = selected.indexOf(peer);
+    if (index < 0) return;
+    if (selected.length === 1) dependent.selectedPeers = null;
+    else selected.splice(index, 1);
+    dependent.snapshotDirty = true;
+}
+
 function releaseCoalescencePeers(node: InternalNodeState): void {
     updateSelectedPeers(node, null);
     const dependents = node.dependents;
     node.dependents = null;
     if (!dependents) return;
-    for (const dependent of dependents) {
-        if (dependent.selectedPeers) {
-            const remaining = dependent.selectedPeers.filter((peer) => peer !== node);
-            dependent.selectedPeers = remaining.length > 0 ? remaining : null;
-        }
-        dependent.participant.notifyPeerUpdate();
-    }
+    // Removing a candidate only changes snapshots which selected it.
+    // Invalidate the entire set before reentrant reads from any callback.
+    for (const dependent of dependents) forgetSelectedPeer(dependent, node);
+    for (const dependent of dependents) notifyLivePeer(dependent);
+}
+
+function notifyLivePeer(node: InternalNodeState): void {
+    if (participantNodes.get(node.participant.element) === node) node.participant.notifyPeerUpdate();
 }
 
 export function clearCoalescenceGeometry(element: HTMLElement): void {
     const node = participantNodes.get(element);
     if (!node) return;
-    const hadBounds = node.width > 0 || node.height > 0 || !node.boundsProbed;
     markNodeBoundsProbed(node);
+    node.ancestors.length = 0;
+    node.ownerDocument = element.ownerDocument;
     node.width = 0;
     node.height = 0;
     node.notifiedWidth = 0;
     node.notifiedHeight = 0;
+    node.notificationPending = false;
     node.lastSnapshot = null;
-    if (hadBounds) currentGeometryEpoch += 1;
     spatialGrid?.remove(node);
     releaseCoalescencePeers(node);
 }
@@ -938,14 +1118,6 @@ function advanceClusterWavePhase(
         (origin.wavePhase + elapsedSec * (3.2 + motionImpulse * 0.08)) % (Math.PI * 2);
     origin.wavePhase = nextPhase;
     origin.waveEpoch += 1;
-    if (origin.selectedPeers) {
-        for (let idx = 0; idx < origin.selectedPeers.length; idx += 1) {
-            const peer = origin.selectedPeers[idx]!;
-            peer.wavePhase = nextPhase;
-            peer.lastWaveClockMs = now;
-            peer.waveEpoch += 1;
-        }
-    }
     if (toNotify) {
         for (let idx = 0; idx < toNotify.length; idx += 1) {
             const peer = toNotify[idx]!;
@@ -997,6 +1169,8 @@ export function registerCoalescenceParticipant(participant: CoalescenceParticipa
     const node: InternalNodeState = {
         order: nextParticipantOrder++,
         participant,
+        ownerDocument: participant.element.ownerDocument,
+        ancestors: [],
         left: 0,
         top: 0,
         width: 0,
@@ -1008,7 +1182,8 @@ export function registerCoalescenceParticipant(participant: CoalescenceParticipa
         notifiedWidth: 0,
         notifiedHeight: 0,
         notifiedRadius: 18,
-        boundsProbed: false,
+        notificationPending: false,
+        boundsState: "unread",
         gridLevel: 0,
         gridFirstX: 0,
         gridFirstY: 0,
@@ -1031,17 +1206,18 @@ export function registerCoalescenceParticipant(participant: CoalescenceParticipa
     };
     if (!participantNodes.has(participant.element)) {
         participantNodes.set(participant.element, node);
+        // A pending measurement already prevents cache hits. Once known,
+        // its bounds invalidate only the neighbourhood it can influence.
         unprobedNodeCount += 1;
-        currentGeometryEpoch += 1;
         spatialGrid?.update(node);
     }
 
     return () => {
         if (participantNodes.get(participant.element) !== node) return;
         participantNodes.delete(participant.element);
-        if (!node.boundsProbed && unprobedNodeCount > 0) unprobedNodeCount -= 1;
+        if (node.boundsState === "unread") unprobedNodeCount--;
         node.lastSnapshot = null;
-        currentGeometryEpoch += 1;
+        node.ancestors.length = 0;
         spatialGrid?.remove(node);
         if (participantNodes.size < GRID_MIN_PARTICIPANTS && spatialGrid !== null) {
             for (const remaining of participantNodes.values()) {
@@ -1072,6 +1248,7 @@ export function syncCoalescenceGeometry(
     const prevWidth = node.width;
     const prevHeight = node.height;
     const prevRadius = node.radius;
+    const ancestryChanged = syncAncestry(node);
     const opticalChanged = radius !== prevRadius || bezel !== node.bezel;
     const boundsChanged = left !== prevLeft || top !== prevTop || width !== prevWidth || height !== prevHeight;
     node.left = left;
@@ -1081,10 +1258,12 @@ export function syncCoalescenceGeometry(
     node.radius = radius;
     node.bezel = bezel;
     markNodeBoundsProbed(node);
-    if (boundsChanged || opticalChanged) {
+    if (ancestryChanged) updateSelectedPeers(node, null);
+    if (boundsChanged || opticalChanged || ancestryChanged) {
         node.snapshotDirty = true;
         if (!notifyPeers || participantNodes.size < 2) {
-            currentGeometryEpoch += 1;
+            node.notificationPending = false;
+            invalidateSilentChange(node, prevLeft, prevTop, prevWidth, prevHeight);
             node.notifiedLeft = left;
             node.notifiedTop = top;
             node.notifiedWidth = width;
@@ -1106,8 +1285,26 @@ export function syncCoalescenceGeometry(
         Math.abs(top - notifiedTop) > 0.25 ||
         Math.abs(width - notifiedWidth) > 0.5 ||
         Math.abs(height - notifiedHeight) > 0.5;
-    if (!moved && !opticalChanged && motionImpulse <= 0) return;
+    if (!moved && !opticalChanged && !ancestryChanged && motionImpulse <= 0 && !node.notificationPending) {
+        // Throttle callbacks, but an explicit read must still see a new top four.
+        if (boundsChanged) invalidateSilentChange(node, prevLeft, prevTop, prevWidth, prevHeight);
+        return;
+    }
 
+    if (unprobedNodeCount > 0) {
+        // Layout callbacks can read cached neighbors, replace the grid, or
+        // supersede this sync. Publish geometry before probing and build the
+        // notification list only afterwards, against the live registrations.
+        if (boundsChanged || opticalChanged || ancestryChanged) {
+            invalidateSilentChange(node, prevLeft, prevTop, prevWidth, prevHeight);
+        }
+        // A failed probe leaves the notification retryable, even for an
+        // optical-only change. A nested sync or clear consumes it instead.
+        node.notificationPending = true;
+        probePendingBounds();
+        if (!node.notificationPending || participantNodes.get(element) !== node) return;
+    }
+    node.notificationPending = false;
     node.notifiedLeft = left;
     node.notifiedTop = top;
     node.notifiedWidth = width;
@@ -1129,12 +1326,16 @@ export function syncCoalescenceGeometry(
         for (const dependent of node.dependents) {
             dependent.lastNotifyEpoch = epoch;
             toNotify.push(dependent);
+            // Send one departure update even if the next render is deferred.
+            if (exceedsAxialRange(
+                left, top, width, height,
+                dependent.left, dependent.top, dependent.width, dependent.height, notifyRange,
+            ) || cannotCoalesce(element, dependent.participant.element)) {
+                node.dependents.delete(dependent);
+                forgetSelectedPeer(dependent, node);
+            }
         }
-    }
-    if (node.selectedPeers) {
-        for (let idx = 0; idx < node.selectedPeers.length; idx += 1) {
-            node.selectedPeers[idx]!.snapshotDirty = true;
-        }
+        if (node.dependents.size === 0) node.dependents = null;
     }
 
     const unionWidth = unionRight - unionLeft;
@@ -1158,7 +1359,7 @@ export function syncCoalescenceGeometry(
                 notifyRange,
             ))
         ) {
-            if (!isDomAncestorPair(element, candidate.participant.element)) {
+            if (!cannotCoalesce(element, candidate.participant.element)) {
                 (toNotify ??= []).push(candidate);
             }
         }
@@ -1215,21 +1416,28 @@ export function syncCoalescenceGeometry(
         );
     }
 
-    if ((toNotify !== null && toNotify.length > 0) || (node.selectedPeers !== null && node.selectedPeers.length > 0)) {
-        advanceClusterWavePhase(node, toNotify, motionImpulse);
-    }
-
+    // The endpoint query already covers live selections. A previous selection
+    // may still point at a distant cluster until the mover renders again.
     if (toNotify !== null) {
-        for (let idx = 0; idx < toNotify.length; idx += 1) {
-            const target = toNotify[idx]!;
-            target.snapshotDirty = true;
-            target.participant.notifyPeerUpdate();
-        }
+        advanceClusterWavePhase(node, toNotify, motionImpulse);
+        // An observer can synchronously query any other participant.
+        for (const target of toNotify) target.snapshotDirty = true;
+        for (const target of toNotify) notifyLivePeer(target);
     }
 }
 
 const scratchSelectedPeers: Array<InternalNodeState | null> = [null, null, null, null];
 const scratchSelectedGaps = new Float64Array(MAX_PEERS_PER_ELEMENT);
+
+function probePendingBounds(): void {
+    if (participantNodes.size >= GRID_MIN_PARTICIPANTS) ensureSpatialGrid().drainUnread();
+    // Small groups and any probes left over if a callback retired the grid.
+    if (unprobedNodeCount === 0) return;
+    for (const node of participantNodes.values()) {
+        if (node.boundsState === "unread") ensureNodeBounds(node);
+        if (unprobedNodeCount === 0) break;
+    }
+}
 
 export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSnapshot {
     const selfNode = participantNodes.get(element);
@@ -1238,12 +1446,22 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
         return EMPTY_COALESCENCE_SNAPSHOT;
     }
 
+    // readBounds can collect another snapshot or change membership and geometry.
+    // Finish those callbacks before capturing the query or using shared scratch.
+    if (unprobedNodeCount > 0) {
+        probePendingBounds();
+        if (participantNodes.get(element) !== selfNode) return EMPTY_COALESCENCE_SNAPSHOT;
+        if (participantNodes.size < 2 || selfNode.width < 2 || selfNode.height < 2) {
+            updateSelectedPeers(selfNode, null);
+            return EMPTY_COALESCENCE_SNAPSHOT;
+        }
+    }
+
     if (
         !selfNode.snapshotDirty &&
         selfNode.lastSnapshot !== null &&
-        selfNode.lastSnapshotEpoch === currentGeometryEpoch &&
-        (selfNode.selectedPeers === null || selfNode.lastSnapshotWaveEpoch === selfNode.waveEpoch) &&
-        unprobedNodeCount === 0
+        geometryIsCurrent(selfNode) &&
+        (selfNode.selectedPeers === null || selfNode.lastSnapshotWaveEpoch === selfNode.waveEpoch)
     ) {
         return selfNode.lastSnapshot;
     }
@@ -1263,7 +1481,7 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
 
     let selectedCount = 0;
     const inspectPeerCandidate = (other: InternalNodeState): void => {
-        if (other === selfNode || !ensureNodeBounds(other)) return;
+        if (other === selfNode || !(other.width >= 2 && other.height >= 2)) return;
         if (exceedsAxialRange(
             selfLeft, selfTop, selfWidth, selfHeight,
             other.left, other.top, other.width, other.height, range,
@@ -1301,7 +1519,7 @@ export function collectCoalescenceSnapshot(element: HTMLElement): CoalescenceSna
             insertAt = previous;
         }
         if (insertAt === MAX_PEERS_PER_ELEMENT) return;
-        if (isDomAncestorPair(element, other.participant.element)) return;
+        if (cannotCoalesce(element, other.participant.element)) return;
 
         const limit = Math.min(selectedCount, MAX_PEERS_PER_ELEMENT - 1);
         for (let index = limit; index > insertAt; index -= 1) {
@@ -1498,12 +1716,13 @@ export function resetCoalescenceForTesting(): void {
     participantNodes.clear();
     spatialGrid = null;
     scratchSelectedPeers.fill(null);
-    scratchUnreadNodes.length = 0;
     clearAstarHeap();
     nextParticipantOrder = 1;
     currentNotifyEpoch = 0;
     currentQueryEpoch = 0;
     currentGeometryEpoch = 1;
+    globalInvalidationEpoch = 1;
+    cellEpochs.fill(0);
     unprobedNodeCount = 0;
     lastAstarExpandedCells = 0;
     lastAstarPrunedCells = 0;

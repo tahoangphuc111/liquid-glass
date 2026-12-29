@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineConfig } from "tsup";
 import {
@@ -54,12 +54,25 @@ export default defineConfig({
         "react/index": "src/react/index.ts",
         "next/index": "src/next/index.ts",
         "vue/index": "src/vue/index.ts",
+        "svelte/index": "src/svelte/index.ts",
+        "alpine/index": "src/alpine/index.ts",
+        "ssr/index": "src/ssr/index.ts",
+        "capture/index": "src/capture/index.ts",
+        "wasm/index": "src/wasm/index.ts",
+        "motion/index": "src/motion/index.ts",
+        "optics/index": "src/optics/index.ts",
+        "color/index": "src/color/index.ts",
+        "diagnostics/index": "src/diagnostics/index.ts",
     },
     format: ["esm", "cjs"],
     dts: true,
     sourcemap: true,
     clean: true,
-    treeshake: true,
+    treeshake: {
+        // tsup feeds each split file to Rollup separately. Match package.json
+        // for generated chunks while keeping root setup and external imports.
+        moduleSideEffects: (id, external) => !external || !/^(?:\.\.?\/)+chunk-[\w-]+\.js$/.test(id),
+    },
     splitting: true,
     target: "es2022",
     external: ["next", "react", "react-dom", "react/jsx-runtime", "vue"],
@@ -70,7 +83,9 @@ export default defineConfig({
     async onSuccess() {
         const distDir = path.resolve("dist");
         mkdirSync(distDir, { recursive: true });
-        copyFileSync(path.resolve("src/styles.css"), path.join(distDir, "styles.css"));
+        const liteCss = readFileSync("src/lite.css", "utf8");
+        writeFileSync(path.join(distDir, "lite.css"), compactCssSafely(liteCss));
+        writeFileSync(path.join(distDir, "styles.css"), readFileSync("src/styles.css", "utf8") + liteCss);
         for (const clientFilePath of findClientBundleFiles(distDir)) {
             ensureUseClientDirective(clientFilePath);
         }

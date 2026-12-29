@@ -36,6 +36,9 @@ import {
     subscribeBatteryChanges,
 } from "../src/core/observer.js";
 import { resyncGlassRuntimeClasses } from "../src/core/runtimeClasses.js";
+import * as renderBudget from "../src/core/renderBudget.js";
+import { getWebglPoolStats, resetWebglPoolForTesting, setMaxActiveWebglContextsForTesting } from "../src/core/webglPool.js";
+import { GlassWebglRenderer } from "../src/core/webglRenderer.js";
 import {
     createInteractiveSpring,
     quantizeSpringDtSeconds,
@@ -116,6 +119,81 @@ describe("LiquidGlass controller and engine selection", () => {
         expect(targetEl.hasAttribute("data-lg-surface")).toBe(false);
         expect(targetEl.hasAttribute("data-lg-engine")).toBe(false);
         expect(targetEl.hasAttribute("data-lg-pill")).toBe(false);
+    });
+
+    it("rolls back a failed initial engine callback and releases the element for batch SVG", () => {
+        setForcedChromium(true);
+        const element = document.body.appendChild(document.createElement("button"));
+        element.className = "batch";
+        element.dataset.lgTheme = "dark";
+        element.style.setProperty("--lg-filter", "blur(3px)");
+        const failure = new Error("initial engine callback");
+        const dispose = vi.fn();
+        vi.spyOn(GlassWebglRenderer, "create").mockReturnValue({ dispose } as unknown as GlassWebglRenderer);
+        try {
+            expect(() => createLiquidGlass(element, {
+                engine: "webgl", theme: "light", pill: true,
+                onEngineChange() { throw failure; },
+            })).toThrow(failure);
+            expect(dispose).toHaveBeenCalledWith(true);
+            expect(getWebglPoolStats().activeCount).toBe(0);
+            expect(element.querySelector("canvas")).toBeNull();
+            resyncGlassRuntimeClasses(element);
+            expect(element.className).toBe("batch");
+            expect(element.dataset.lgTheme).toBe("dark");
+            expect(element.hasAttribute("data-lg-engine")).toBe(false);
+            expect(element.style.getPropertyValue("--lg-filter")).toBe("blur(3px)");
+            rebuildAllLiquidGlassFilters([{ ...resolveGlassConfig({}), selector: ".batch" }]);
+            expect(elementStateMap.has(element)).toBe(true);
+        } finally {
+            resetWebglPoolForTesting();
+        }
+    });
+
+    it("returns a WebGL slot when the evicted peer destroys the incoming controller", () => {
+        vi.spyOn(renderBudget, "useSmallMemoryBudget").mockReturnValue(false);
+        setMaxActiveWebglContextsForTesting(1);
+        const create = vi.spyOn(GlassWebglRenderer, "create").mockImplementation(
+            () => ({ dispose: vi.fn() }) as unknown as GlassWebglRenderer,
+        );
+        const target = document.body.appendChild(document.createElement("div"));
+        const incoming = createLiquidGlass(target, { engine: "css" });
+        const peer = createLiquidGlass(document.body.appendChild(document.createElement("div")), {
+            engine: "webgl",
+            onEngineChange(engine) {
+                if (engine === "css") incoming.destroy();
+            },
+        });
+        try {
+            incoming.update({ engine: "webgl" });
+            expect(target.querySelector("canvas")).toBeNull();
+            expect(target.hasAttribute("data-lg-engine")).toBe(false);
+            expect(peer.engine).toBe("webgl");
+            expect(create).toHaveBeenCalledTimes(2);
+            expect(getWebglPoolStats()).toMatchObject({ activeCount: 1, standbyCount: 0 });
+        } finally {
+            incoming.destroy();
+            peer.destroy();
+            resetWebglPoolForTesting();
+        }
+    });
+
+    it("finishes disabling a drag even when the final drag callback throws", () => {
+        const button = document.body.appendChild(document.createElement("button"));
+        const glass = createLiquidGlass(button, {
+            engine: "css", pill: true, draggable: "free",
+            onDragChange(_x, _y, dragging) {
+                if (!dragging) throw new Error("drag ended");
+            },
+        });
+        try {
+            button.dispatchEvent(new MouseEvent("pointerdown"));
+            expect(() => glass.update({ interactive: false })).toThrow("drag ended");
+            expect(button.hasAttribute("data-lg-draggable")).toBe(false);
+            expect(button.classList.contains("lg-interactive")).toBe(false);
+        } finally {
+            glass.destroy();
+        }
     });
 
     it("cleans up SVG registration when onEngineChange destroys the controller", () => {
@@ -1737,6 +1815,7 @@ describe("LiquidGlass controller and engine selection", () => {
             draggable: "elastic",
         });
 
+        expect(btn.hasAttribute("data-lg-corner-style")).toBe(false);
         btn.className = "author-reconciled-class";
         resyncGlassRuntimeClasses(btn);
         expect(btn.classList.contains("lg-surface")).toBe(true);

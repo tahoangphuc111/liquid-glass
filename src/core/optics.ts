@@ -60,8 +60,16 @@ function surfaceToIndex(surface: GlassSurface): number {
     return 4;
 }
 
-const opticalLutCache = new Map<number, Uint8Array>();
-const webglOpticalLutCache = new Map<number, Uint8Array>();
+// Larger custom tables are supported but should not pin their buffers in module caches.
+const MAX_CACHED_LUT_SIZE = 65_536;
+function validateLutSize(size: number): void {
+    if (!Number.isInteger(size) || size < 2) {
+        throw new RangeError("Optical LUT size must be an integer of at least 2");
+    }
+}
+
+const opticalLutCache = new Map<string, Uint8Array>();
+const webglOpticalLutCache = new Map<string, Uint8Array>();
 const surfaceBasisCache = new Map<number, SurfaceGeometryBasis>();
 let lastLutSurface: GlassSurface | "" = "";
 let lastLutIorRounded = -1;
@@ -569,6 +577,7 @@ function getSurfaceGeometryBasis(
         normalHi,
         normalLo,
     };
+    if (size > MAX_CACHED_LUT_SIZE) return basis;
     if (surfaceBasisCache.size >= 24) {
         surfaceBasisCache.delete(surfaceBasisCache.keys().next().value!);
     }
@@ -630,9 +639,7 @@ function buildOpticalLutInternal(
     size: number,
     duffy: boolean,
 ): Uint8Array {
-    if (!Number.isInteger(size) || size < 2) {
-        throw new RangeError("Optical LUT size must be an integer of at least 2");
-    }
+    validateLutSize(size);
     const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
     const roundedIor = Math.round(safeIor * 1000);
     if (duffy) {
@@ -653,8 +660,7 @@ function buildOpticalLutInternal(
     ) {
         return lastLutData;
     }
-    const surfaceIndex = surfaceToIndex(surface);
-    const key = (((roundedIor * 16384 + size) * 2) + (duffy ? 1 : 0)) * 8 + surfaceIndex;
+    const key = `${roundedIor}:${size}:${duffy}:${surface}`;
     const cached = opticalLutCache.get(key);
     if (cached) {
         if (duffy) {
@@ -708,6 +714,7 @@ function buildOpticalLutInternal(
             data[baseIdx + 3] = offset & 255;
         }
     }
+    if (size > MAX_CACHED_LUT_SIZE) return data;
     if (opticalLutCache.size >= 32) {
         opticalLutCache.delete(opticalLutCache.keys().next().value!);
     }
@@ -739,9 +746,7 @@ export function buildWebglOpticalLut(
     ior: number,
     size = OPTICAL_LUT_SIZE,
 ): Uint8Array {
-    if (!Number.isInteger(size) || size < 2) {
-        throw new RangeError("Optical LUT size must be an integer of at least 2");
-    }
+    validateLutSize(size);
     const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
     const roundedIor = Math.round(safeIor * 1000);
     if (
@@ -753,8 +758,7 @@ export function buildWebglOpticalLut(
         return lastWebglLutData;
     }
 
-    const surfaceIndex = surfaceToIndex(surface);
-    const cacheKey = (roundedIor * 16384 + size) * 8 + surfaceIndex;
+    const cacheKey = `${roundedIor}:${size}:${surface}`;
     const cached = webglOpticalLutCache.get(cacheKey);
     if (cached) {
         lastWebglLutSurface = surface;
@@ -846,6 +850,7 @@ export function buildWebglOpticalLut(
         }
     }
 
+    if (size > MAX_CACHED_LUT_SIZE) return data;
     if (webglOpticalLutCache.size >= 32) {
         webglOpticalLutCache.delete(webglOpticalLutCache.keys().next().value!);
     }
@@ -862,65 +867,70 @@ const DUFFY_BASIS_STEPS = 512;
 interface SvgDisplacementBasis {
     readonly heightTan: Float32Array;
     readonly unitTan: Float32Array;
-    readonly hullHeightTan: Float32Array;
-    readonly hullUnitTan: Float32Array;
+    readonly hull: Uint16Array;
 }
 
-function extractPositiveQuadrantHull(
-    xs: Float32Array,
-    ys: Float32Array,
-    sign: 1 | -1,
-): number[] {
-    const count = xs.length;
-    const indices = new Array<number>(count);
-    for (let index = 0; index < count; index += 1) {
-        indices[index] = index;
+// The height is nonnegative. Both coordinates have the same sign, so their
+// magnitudes suffice even when the ray changes direction. Positive weights
+// only need the upper chain between maximum height*tan and maximum tan.
+function displacementHull(x: Float32Array, y: Float32Array): Uint16Array {
+    let top = 0, right = 0;
+    for (let i = 1; i < x.length; i++) {
+        if (x[i]! > x[right]! || (x[i] === x[right] && y[i]! > y[right]!)) right = i;
+        if (y[i]! > y[top]! || (y[i] === y[top] && x[i]! > x[top]!)) top = i;
     }
-    indices.sort((leftIdx, rightIdx) => {
-        const dx = sign * (xs[leftIdx]! - xs[rightIdx]!);
-        if (dx !== 0) return dx;
-        return sign * (ys[leftIdx]! - ys[rightIdx]!);
-    });
+    if (top === right) return new Uint16Array([top]);
 
-    const upper: number[] = [];
-    for (let cursor = 0; cursor < count; cursor += 1) {
-        const pointIdx = indices[cursor]!;
-        const px = sign * xs[pointIdx]!;
-        const py = sign * ys[pointIdx]!;
-        while (upper.length >= 2) {
-            const prevIdx = upper[upper.length - 1]!;
-            const prev2Idx = upper[upper.length - 2]!;
-            const ax = sign * xs[prev2Idx]!;
-            const ay = sign * ys[prev2Idx]!;
-            const bx = sign * xs[prevIdx]!;
-            const by = sign * ys[prevIdx]!;
-            if ((bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0) {
-                upper.pop();
-            } else {
-                break;
-            }
-        }
-        upper.push(pointIdx);
+    // Discard samples dominated by either endpoint before sorting. The
+    // remaining optical samples are usually already in forward or reverse order.
+    const indices: number[] = [];
+    for (let i = 0; i < x.length; i++) {
+        if (x[i]! > x[top]! && y[i]! > y[right]!) indices.push(i);
     }
-
-    let maxY = -Infinity;
-    const pareto: number[] = [];
-    for (let cursor = upper.length - 1; cursor >= 0; cursor -= 1) {
-        const pointIdx = upper[cursor]!;
-        const py = sign * ys[pointIdx]!;
-        if (py > maxY) {
-            maxY = py;
-            pareto.push(pointIdx);
+    indices.sort((a, b) => x[a]! - x[b]! || y[a]! - y[b]!);
+    indices.push(right);
+    const chain = [top];
+    for (const p of indices) {
+        while (chain.length > 1) {
+            const a = chain[chain.length - 2]!;
+            const b = chain[chain.length - 1]!;
+            if ((x[b]! - x[a]!) * (y[p]! - y[a]!) < (y[b]! - y[a]!) * (x[p]! - x[a]!)) break;
+            chain.pop();
         }
+        chain.push(p);
     }
-    return pareto;
+    return new Uint16Array(chain);
 }
 
-const svgBasisCache = new Map<number, SvgDisplacementBasis>();
+function displacementPeak(basis: SvgDisplacementBasis, heightWeight: number, unitWeight: number): number {
+    const { heightTan: y, unitTan: x, hull } = basis;
+    if (heightWeight >= 0 && unitWeight >= 0) {
+        // Along a concave chain, the slope of the weighted sum decreases.
+        // Find the first non-increasing edge instead of visiting every vertex.
+        let lo = 0, hi = hull.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const a = hull[mid]!, b = hull[mid + 1]!;
+            if (unitWeight * (x[b]! - x[a]!) > heightWeight * (y[a]! - y[b]!)) lo = mid + 1;
+            else hi = mid;
+        }
+        const peak = hull[lo]!;
+        return heightWeight * y[peak]! + unitWeight * x[peak]!;
+    }
+    // Signed parameters can select a sample on the opposite side of the hull.
+    let peak = 0;
+    for (let i = 0; i < y.length; i++) {
+        const displacement = Math.abs(heightWeight * y[i]! + unitWeight * x[i]!);
+        if (displacement > peak) peak = displacement;
+    }
+    return peak;
+}
+
+const svgBasisCache = new Map<string, SvgDisplacementBasis>();
 
 const SVG_PEAK_CACHE_SLOTS = 16;
 const svgPeakCacheSurfaceIdx = new Int8Array(SVG_PEAK_CACHE_SLOTS).fill(-1);
-const svgPeakCacheIorRounded = new Int32Array(SVG_PEAK_CACHE_SLOTS);
+const svgPeakCacheIorRounded = new Float64Array(SVG_PEAK_CACHE_SLOTS);
 const svgPeakCacheScaleInvariant = new Uint8Array(SVG_PEAK_CACHE_SLOTS);
 const svgPeakCacheBezel = new Float64Array(SVG_PEAK_CACHE_SLOTS);
 const svgPeakCacheThickness = new Float64Array(SVG_PEAK_CACHE_SLOTS);
@@ -998,8 +1008,10 @@ export function resolveSvgPeakDisplacement(
     const safeIor = Number.isFinite(ior) ? Math.max(1.01, ior) : 1.49;
     const roundedIor = Math.round(safeIor * 1000);
     const surfaceIndex = surfaceToIndex(surface);
-    const canScaleRatio = bezel > 1e-6;
-    const ratio = canScaleRatio ? thickness / bezel : 0;
+    // Even finite operands can overflow. Infinity would match every cache
+    // entry in the relative tolerance check below.
+    const ratio = bezel > 1e-6 ? thickness / bezel : 0;
+    const canScaleRatio = bezel > 1e-6 && Number.isFinite(ratio);
 
     for (let slot = 0; slot < SVG_PEAK_CACHE_SLOTS; slot += 1) {
         if (
@@ -1024,14 +1036,15 @@ export function resolveSvgPeakDisplacement(
         }
     }
 
-    const cacheKey = roundedIor * 8 + surfaceIndex;
+    const cacheKey = `${roundedIor}:${surfaceIndex}`;
     let basis = svgBasisCache.get(cacheKey);
     if (!basis) {
         const geomBasis = getSurfaceGeometryBasis(surface, DUFFY_BASIS_STEPS, true);
         const { height: heightArr, sinI: sinIArr, cosI: cosIArr, taperMask: taperArr } = geomBasis;
         const heightTan = new Float32Array(DUFFY_BASIS_STEPS);
         const unitTan = new Float32Array(DUFFY_BASIS_STEPS);
-        const eta = 1 / safeIor;
+        // Match the WebGL table even on the first request for this IOR bucket.
+        const eta = 1 / (roundedIor / 1000);
         for (let stepIndex = 0; stepIndex < DUFFY_BASIS_STEPS; stepIndex += 1) {
             const sI = sinIArr[stepIndex]!;
             const cI = cosIArr[stepIndex]!;
@@ -1039,69 +1052,29 @@ export function resolveSvgPeakDisplacement(
             const cosT = Math.sqrt(Math.max(1e-6, 1 - sinT * sinT));
             const sinDelta = sI * cosT - cI * sinT;
             const cosDelta = Math.max(1e-4, cI * cosT + sI * sinT);
-            const uTan = (sinDelta / cosDelta) * taperArr[stepIndex]!;
+            const uTan = Math.abs((sinDelta / cosDelta) * taperArr[stepIndex]!);
             unitTan[stepIndex] = uTan;
             heightTan[stepIndex] = heightArr[stepIndex]! * uTan;
-        }
-        const posHull = extractPositiveQuadrantHull(unitTan, heightTan, 1);
-        const negHull = extractPositiveQuadrantHull(unitTan, heightTan, -1);
-        const hullCount = posHull.length + negHull.length;
-        const hullHeightTan = new Float32Array(hullCount);
-        const hullUnitTan = new Float32Array(hullCount);
-        let writeIdx = 0;
-        for (let idx = 0; idx < posHull.length; idx += 1) {
-            const pointIdx = posHull[idx]!;
-            hullHeightTan[writeIdx] = heightTan[pointIdx]!;
-            hullUnitTan[writeIdx] = unitTan[pointIdx]!;
-            writeIdx += 1;
-        }
-        for (let idx = 0; idx < negHull.length; idx += 1) {
-            const pointIdx = negHull[idx]!;
-            hullHeightTan[writeIdx] = heightTan[pointIdx]!;
-            hullUnitTan[writeIdx] = unitTan[pointIdx]!;
-            writeIdx += 1;
         }
         if (svgBasisCache.size >= 32) {
             svgBasisCache.delete(svgBasisCache.keys().next().value!);
         }
-        basis = { heightTan, unitTan, hullHeightTan, hullUnitTan };
+        basis = { heightTan, unitTan, hull: displacementHull(unitTan, heightTan) };
         svgBasisCache.set(cacheKey, basis);
     }
 
-    let maxAbsDisplacement = 0;
-    const scanHeightTan = bezel >= 0 && thickness >= 0 ? basis.hullHeightTan : basis.heightTan;
-    const scanUnitTan = bezel >= 0 && thickness >= 0 ? basis.hullUnitTan : basis.unitTan;
-    const scanLength = scanHeightTan.length;
-    if (canScaleRatio) {
-        for (let stepIndex = 0; stepIndex < scanLength; stepIndex += 1) {
-            const unitDisp = scanHeightTan[stepIndex]! + ratio * scanUnitTan[stepIndex]!;
-            const absUnitDisp = unitDisp < 0 ? -unitDisp : unitDisp;
-            if (absUnitDisp > maxAbsDisplacement) {
-                maxAbsDisplacement = absUnitDisp;
-            }
-        }
-        const slot = svgPeakCacheWriteCursor;
-        svgPeakCacheWriteCursor = (slot + 1) & (SVG_PEAK_CACHE_SLOTS - 1);
-        svgPeakCacheSurfaceIdx[slot] = surfaceIndex;
-        svgPeakCacheIorRounded[slot] = roundedIor;
-        svgPeakCacheScaleInvariant[slot] = 1;
-        svgPeakCacheRatio[slot] = ratio;
-        svgPeakCacheResult[slot] = maxAbsDisplacement;
-        return Math.max(1e-4, bezel * maxAbsDisplacement);
-    }
-
-    for (let stepIndex = 0; stepIndex < scanLength; stepIndex += 1) {
-        const displacement = bezel * scanHeightTan[stepIndex]! + thickness * scanUnitTan[stepIndex]!;
-        const absDisplacement = displacement < 0 ? -displacement : displacement;
-        if (absDisplacement > maxAbsDisplacement) {
-            maxAbsDisplacement = absDisplacement;
-        }
-    }
-    const result = Math.max(1e-4, maxAbsDisplacement);
+    const peak = canScaleRatio ? displacementPeak(basis, 1, ratio) : displacementPeak(basis, bezel, thickness);
     const slot = svgPeakCacheWriteCursor;
     svgPeakCacheWriteCursor = (slot + 1) & (SVG_PEAK_CACHE_SLOTS - 1);
     svgPeakCacheSurfaceIdx[slot] = surfaceIndex;
     svgPeakCacheIorRounded[slot] = roundedIor;
+    if (canScaleRatio) {
+        svgPeakCacheScaleInvariant[slot] = 1;
+        svgPeakCacheRatio[slot] = ratio;
+        svgPeakCacheResult[slot] = peak;
+        return Math.max(1e-4, bezel * peak);
+    }
+    const result = Math.max(1e-4, peak);
     svgPeakCacheScaleInvariant[slot] = 0;
     svgPeakCacheBezel[slot] = bezel;
     svgPeakCacheThickness[slot] = thickness;

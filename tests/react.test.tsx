@@ -39,6 +39,26 @@ describe("React bindings", () => {
         vi.restoreAllMocks();
     });
 
+    it("skips and releases provider captures when switching to Lite", () => {
+        const destroy = vi.fn();
+        const capture = vi.spyOn(sceneCapture, "acquireSharedSceneCapture").mockImplementation(source => ({
+            source, canvas: null, subscribe: () => () => {}, scheduleCapture: vi.fn(), destroy,
+        }));
+        const provider = (engine: "webgl" | "lite") => (
+            <LiquidGlassProvider captureScene="always" defaults={{ engine }}>
+                <span>Scene</span>
+            </LiquidGlassProvider>
+        );
+        const view = render(provider("lite"));
+        expect(capture).not.toHaveBeenCalled();
+        view.rerender(provider("webgl"));
+        expect(capture).toHaveBeenCalledTimes(1);
+        view.rerender(provider("lite"));
+        expect(destroy).toHaveBeenCalledTimes(1);
+        view.unmount();
+        expect(destroy).toHaveBeenCalledTimes(1);
+    });
+
     it("renders polymorphic LiquidGlass inside LiquidGlassProvider", () => {
         setForcedChromium(false);
         vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -490,6 +510,44 @@ describe("React bindings", () => {
         expect(glassCleanup).toHaveBeenCalledTimes(1);
         expect(sliderCleanup).toHaveBeenCalledTimes(1);
         expect(switchCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    it("restores the controlled switch selection when a removed item returns", () => {
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+        const items = [{ value: "a", label: "A" }, { value: "b", label: "B" }];
+        const onChange = vi.fn();
+        const tabs = (visible: boolean) => (
+            <LiquidGlassSwitch engine="lite" value="b" onChange={onChange}
+                items={visible ? items : items.slice(0, 1)} />
+        );
+        const view = render(tabs(true));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("B");
+        view.rerender(tabs(false));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("A");
+        view.rerender(tabs(true));
+        expect(screen.getByRole("tab", { selected: true }).textContent).toBe("B");
+        expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("syncs useGlassSlider on external updates (bind input value: %s)", (bind) => {
+        const onChange = vi.fn();
+        function Slider({ amount }: { amount: number }) {
+            const input = useRef<HTMLInputElement>(null);
+            const { value } = useGlassSlider(input, { engine: "css", value: amount, onChange });
+            return (
+                <div>
+                    <input ref={input} type="range" value={bind ? amount : undefined} readOnly />
+                    <output>{value}</output>
+                </div>
+            );
+        }
+        const view = render(<Slider amount={20} />);
+        expect(screen.getByRole("status").textContent).toBe("20");
+        view.rerender(<Slider amount={75} />);
+        expect(screen.getByRole("status").textContent).toBe("75");
+        const track = screen.getByRole("slider").closest<HTMLElement>(".lg-slider")!;
+        expect(track.style.getPropertyValue("--lg-slider-progress")).toBe("0.7500");
+        expect(onChange).not.toHaveBeenCalled();
     });
 
     it("reconciles controlled slider and switch state when parent rejects or clamps updates", async () => {

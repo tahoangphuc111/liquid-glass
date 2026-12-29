@@ -180,8 +180,25 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
         };
     }
     const dt = Number.isFinite(safeDt) && safeDt > 0 ? safeDt : 0.016;
+    if (stiffness === 0) {
+        // Integrate free drag directly. Squaring gamma can lose the entire decay.
+        const exponent = -2 * (gamma * dt);
+        return {
+            c00: 1,
+            c01: Math.abs(exponent) < 1e-16 ? dt : (-0.5 * Math.expm1(exponent)) / gamma,
+            c10: 0,
+            c11: Math.exp(exponent),
+            settleDisplacement,
+            settleVelocity,
+        };
+    }
     const discriminant = stiffness - gamma * gamma;
-    const phaseSquared = discriminant * dt * dt;
+    // Scale by gamma when its square overflows, keeping both modal rates usable.
+    const scaled = discriminant === -Infinity;
+    const scaledGap = scaled ? Math.max(0, 1 - stiffness / gamma / gamma) : 0;
+    const phaseSquared = scaled
+        ? -scaledGap * (gamma * dt) * (gamma * dt)
+        : discriminant * dt * dt;
 
     let decayC0: number;
     let decayDtC1: number;
@@ -209,19 +226,20 @@ export function buildSpringPropagator(safeDt: number, params: DampedSpringParams
         decayC0 = decay * Math.cos(phase);
         decayDtC1 = (decay * Math.sin(phase)) / omegaD;
     } else {
-        const lambda = Math.sqrt(-discriminant);
-        const sumRate = gamma + lambda;
-        const slowEigenvalue = -stiffness / sumRate;
+        const lambda = scaled ? gamma * Math.sqrt(scaledGap) : Math.sqrt(-discriminant);
+        const slowEigenvalue = scaled
+            ? -(stiffness / gamma) / (1 + lambda / gamma)
+            : -stiffness / (gamma + lambda);
         const expSlow = Math.exp(slowEigenvalue * dt);
-        const expFast = Math.exp(-sumRate * dt);
-        const modeDiff = -Math.expm1(-2 * lambda * dt);
+        const expFast = Math.exp(-(gamma * dt + lambda * dt));
+        const modeDiff = -Math.expm1(-2 * (lambda * dt));
         const invTwoLambda = 0.5 / lambda;
         const c01 = expSlow * modeDiff * invTwoLambda;
         return {
             c00: expSlow * (1 - slowEigenvalue * modeDiff * invTwoLambda),
             c01,
             c10: -stiffness * c01,
-            c11: (slowEigenvalue * expSlow + sumRate * expFast) * invTwoLambda,
+            c11: expFast + slowEigenvalue * c01,
             settleDisplacement,
             settleVelocity,
         };
@@ -243,7 +261,7 @@ export function getCachedSpringPropagator(dtSeconds: number, params: DampedSprin
     const settleVel = params.settleVelocity ?? SETTLE_VELOCITY;
     const bucket = Math.round(safeDt * 2000);
     const isBucketAligned =
-        bucket >= 2 && bucket <= MAX_DT_BUCKET && Math.abs(bucket * 0.0005 - safeDt) <= 1e-12;
+        bucket >= 2 && bucket <= MAX_DT_BUCKET && bucket * 0.0005 === safeDt;
     let entry = propagatorCache.get(params);
     if (
         entry &&
@@ -308,16 +326,19 @@ function stepSpringWithPropagator(
     if (value === target && velocity === 0) {
         return { value: target, velocity: 0, settled: true };
     }
-    const offset = value - target;
+    // Free drag has no restoring force. Subtracting and adding a distant
+    // target can erase the entire position and the velocity contribution.
+    const origin = prop.c00 === 1 && prop.c10 === 0 ? 0 : target;
+    const offset = value - origin;
     const nextOffset = prop.c00 * offset + prop.c01 * velocity;
     const nextVelocity = prop.c10 * offset + prop.c11 * velocity;
     const settled =
-        Math.abs(nextOffset) < prop.settleDisplacement &&
+        Math.abs(origin === target ? nextOffset : nextOffset - target) < prop.settleDisplacement &&
         Math.abs(nextVelocity) < prop.settleVelocity;
 
     return settled
         ? { value: target, velocity: 0, settled: true }
-        : { value: target + nextOffset, velocity: nextVelocity, settled: false };
+        : { value: origin + nextOffset, velocity: nextVelocity, settled: false };
 }
 
 export function stepSpringInPlace(
@@ -326,30 +347,33 @@ export function stepSpringInPlace(
     target: number,
     prop: SpringPropagator,
 ): boolean {
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex * 2 + 1 >= state.length) {
+        throw new RangeError("Spring slot must reference a complete position and velocity pair");
+    }
     const valIdx = slotIndex * 2;
     const velIdx = valIdx + 1;
     const value = state[valIdx]!;
     const velocity = state[velIdx]!;
-    if (value === target && velocity === 0) {
-        return true;
-    }
     if (!Number.isFinite(value) || !Number.isFinite(velocity) || !Number.isFinite(target)) {
         state[valIdx] = Number.isFinite(target) ? target : 0;
         state[velIdx] = 0;
         return true;
     }
-    const offset = value - target;
+    if (value === target && velocity === 0) return true;
+    if (prop.c00 === 1 && prop.c01 === 0 && prop.c10 === 0 && prop.c11 === 1) return false;
+    const origin = prop.c00 === 1 && prop.c10 === 0 ? 0 : target;
+    const offset = value - origin;
     const nextOffset = prop.c00 * offset + prop.c01 * velocity;
     const nextVelocity = prop.c10 * offset + prop.c11 * velocity;
     if (
-        Math.abs(nextOffset) < prop.settleDisplacement &&
+        Math.abs(origin === target ? nextOffset : nextOffset - target) < prop.settleDisplacement &&
         Math.abs(nextVelocity) < prop.settleVelocity
     ) {
         state[valIdx] = target;
         state[velIdx] = 0;
         return true;
     }
-    state[valIdx] = target + nextOffset;
+    state[valIdx] = origin + nextOffset;
     state[velIdx] = nextVelocity;
     return false;
 }
@@ -363,6 +387,9 @@ export function stepSpring(
 ): SpringStepResult {
     if (!Number.isFinite(value) || !Number.isFinite(velocity) || !Number.isFinite(target)) {
         return { value: Number.isFinite(target) ? target : 0, velocity: 0, settled: true };
+    }
+    if (dtSeconds === 0) {
+        return { value, velocity, settled: value === target && velocity === 0 };
     }
     return stepSpringWithPropagator(
         value,
@@ -389,89 +416,145 @@ export function stepDampedSpring(
     return { displacement: next.value, velocity: next.velocity, settled: next.settled };
 }
 
-const activeSpringDrivers = new Set<(dtBucket: number) => boolean>();
-let sharedSpringRafId: number | null = null;
-let sharedSpringLastTime = 0;
-let sharedSpringRafCtor: typeof requestAnimationFrame | null = null;
-let sharedSpringBurstStart = true;
-let inSpringTick = false;
+interface SpringDriver {
+    running: boolean;
+    startedAt: number | null;
+    tick(dtBucket: number): void;
+    finish(): void;
+}
 
-function runSharedSpringCoordinatorTick(now: number): void {
-    sharedSpringRafId = null;
-    if (activeSpringDrivers.size === 0) {
-        sharedSpringLastTime = 0;
-        sharedSpringBurstStart = true;
+const activeSpringDrivers = new Set<SpringDriver>();
+const pendingSpringDrivers = new Set<SpringDriver>();
+
+interface SpringClock {
+    request: typeof requestAnimationFrame;
+    cancel: typeof cancelAnimationFrame | null;
+    tick: FrameRequestCallback;
+    id: number | null;
+    lastTime: number;
+    burstStart: boolean;
+}
+
+let sharedSpringClock: SpringClock | null = null;
+export let inSpringTick = false;
+
+function springNow(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+function stopSpringClock(): void {
+    const clock = sharedSpringClock;
+    sharedSpringClock = null;
+    if (clock && clock.id !== null) clock.cancel?.call(globalThis, clock.id);
+}
+
+function scheduleSpringTick(): void {
+    if (activeSpringDrivers.size === 0 || typeof requestAnimationFrame !== "function") {
+        stopSpringClock();
         return;
     }
-    const isBurstStart = sharedSpringBurstStart;
-    sharedSpringBurstStart = false;
-    recordActiveRenderFrame(now, isBurstStart);
-    const dtMs = sharedSpringLastTime > 0 ? Math.max(1, now - sharedSpringLastTime) : 16;
-    sharedSpringLastTime = now;
-    const dtBucket = resolveQuantizedDtBucket(dtMs);
+    if (!sharedSpringClock || sharedSpringClock.request !== requestAnimationFrame) {
+        stopSpringClock();
+        // IDs belong to the issuing clock. Reuse one callback for its entire burst.
+        const clock: SpringClock = {
+            request: requestAnimationFrame,
+            cancel: typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null,
+            tick: now => runSharedSpringCoordinatorTick(clock, now),
+            id: null,
+            lastTime: springNow(),
+            burstStart: true,
+        };
+        sharedSpringClock = clock;
+    }
+    if (sharedSpringClock.id === null) {
+        sharedSpringClock.id = requestAnimationFrame(sharedSpringClock.tick);
+    }
+}
 
+function runSharedSpringCoordinatorTick(clock: SpringClock, now: number): void {
+    // Cancellation may be unavailable or the callback may already be queued.
+    if (sharedSpringClock !== clock) return;
+    clock.id = null;
+    const isBurstStart = clock.burstStart;
+    clock.burstStart = false;
+    const dtMs = now - clock.lastTime;
+    const dtBucket = resolveQuantizedDtBucket(Math.max(1, dtMs));
+    // Carry rounding error across frames, but never repay a suspended clock's gap.
+    clock.lastTime = dtMs >= 1 && dtMs <= MAX_DT_BUCKET * 0.5
+        ? clock.lastTime + dtBucket * 0.5
+        : now;
+
+    let errors: unknown[] | undefined;
     inSpringTick = true;
     try {
-        if (activeSpringDrivers.size === 1) {
-            const singleDriver = activeSpringDrivers.values().next().value;
-            if (singleDriver && !singleDriver(dtBucket)) {
-                activeSpringDrivers.delete(singleDriver);
-            }
-        } else {
-            const drivers = Array.from(activeSpringDrivers);
-            for (let index = 0; index < drivers.length; index++) {
-                const stepDriver = drivers[index]!;
-                if (!activeSpringDrivers.has(stepDriver)) continue;
-                if (!stepDriver(dtBucket)) {
-                    activeSpringDrivers.delete(stepDriver);
+        recordActiveRenderFrame(now, isBurstStart);
+        // Set iteration skips removals. Defer additions (including restarts)
+        // so callbacks cannot extend the current batch.
+        if (typeof requestAnimationFrame === "function") {
+            for (const driver of activeSpringDrivers) {
+                try {
+                    let bucket = dtBucket;
+                    if (driver.startedAt !== null) {
+                        const elapsed = Math.max(1, now - driver.startedAt);
+                        bucket = Math.min(bucket, resolveQuantizedDtBucket(elapsed));
+                        driver.startedAt = null;
+                    }
+                    driver.tick(bucket);
+                } catch (error) {
+                    driver.running = false;
+                    pendingSpringDrivers.delete(driver);
+                    (errors ??= []).push(error);
                 }
+                if (!driver.running) activeSpringDrivers.delete(driver);
             }
         }
     } finally {
         inSpringTick = false;
+        if (pendingSpringDrivers.size) {
+            for (const driver of pendingSpringDrivers) activeSpringDrivers.add(driver);
+            pendingSpringDrivers.clear();
+        }
     }
 
-    if (activeSpringDrivers.size > 0 && typeof requestAnimationFrame === "function") {
-        if (sharedSpringRafId === null) {
-            sharedSpringRafCtor = requestAnimationFrame;
-            sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+    // A queued frame may outlive its clock, including removal by a subscriber.
+    if (typeof requestAnimationFrame !== "function") {
+        stopSpringClock();
+        for (const driver of activeSpringDrivers) {
+            // A rest callback can install a new clock and restart a driver.
+            if (typeof requestAnimationFrame === "function") break;
+            try {
+                driver.finish();
+            } catch (error) {
+                (errors ??= []).push(error);
+            }
         }
-    } else {
-        sharedSpringLastTime = 0;
-        sharedSpringRafCtor = null;
-        sharedSpringBurstStart = true;
     }
+    scheduleSpringTick();
+    // Surface render failures only after scheduling the remaining springs.
+    if (errors) throw errors.length === 1 ? errors[0] : new AggregateError(errors, "Spring callbacks failed");
 }
 
-function registerSharedSpringDriver(stepDriver: (dtBucket: number) => boolean): void {
-    const wasIdle = activeSpringDrivers.size === 0 && !inSpringTick;
-    activeSpringDrivers.add(stepDriver);
-    if (inSpringTick) return;
-    if (typeof requestAnimationFrame !== "function") return;
-    if (sharedSpringRafId === null || sharedSpringRafCtor !== requestAnimationFrame) {
-        if (sharedSpringRafId !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(sharedSpringRafId);
-        }
-        if (wasIdle || sharedSpringRafId === null) {
-            sharedSpringBurstStart = true;
-        }
-        sharedSpringLastTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-        sharedSpringRafCtor = requestAnimationFrame;
-        sharedSpringRafId = requestAnimationFrame(runSharedSpringCoordinatorTick);
+function registerSharedSpringDriver(driver: SpringDriver): void {
+    driver.startedAt = null;
+    if (inSpringTick) {
+        pendingSpringDrivers.add(driver);
+        return;
     }
+    // A new driver can join between frames, well after the previous tick.
+    if (sharedSpringClock?.request === requestAnimationFrame && !activeSpringDrivers.has(driver)) {
+        driver.startedAt = springNow();
+    }
+    activeSpringDrivers.add(driver);
+    scheduleSpringTick();
 }
 
-function unregisterSharedSpringDriver(stepDriver: (dtBucket: number) => boolean): void {
-    activeSpringDrivers.delete(stepDriver);
-    if (activeSpringDrivers.size === 0) {
-        if (sharedSpringRafId !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(sharedSpringRafId);
-        }
-        sharedSpringRafId = null;
-        sharedSpringLastTime = 0;
-        sharedSpringRafCtor = null;
-        sharedSpringBurstStart = true;
+function unregisterSharedSpringDriver(driver: SpringDriver): void {
+    activeSpringDrivers.delete(driver);
+    if (inSpringTick) {
+        pendingSpringDrivers.delete(driver);
+        return;
     }
+    if (activeSpringDrivers.size === 0) stopSpringClock();
 }
 
 export function createInteractiveSpring(
@@ -488,7 +571,6 @@ export function createInteractiveSpring(
     let freeDragMode = false;
     let reducedMotion = false;
     let destroyed = false;
-    let running = false;
     const scratchStretchMatrix: [number, number, number, number] = [1, 0, 0, 1];
     const scratchFrame: SpringFrame = {
         scaleX: 1,
@@ -589,12 +671,7 @@ export function createInteractiveSpring(
         springState[9] = 0;
     };
 
-    const tick = (dtBucket: number): boolean => {
-        if (destroyed) {
-            running = false;
-            return false;
-        }
-
+    function tick(dtBucket: number): void {
         let pressSettled = true;
         if (springState[0] !== target || springState[1] !== 0) {
             const pressProp = pressed
@@ -634,48 +711,82 @@ export function createInteractiveSpring(
             dragYSettled = stepSpringInPlace(springState, 4, targetDragY, dragProp);
         }
 
-        emitCurrent();
-
         const allSettled =
             pressSettled && tiltHSettled && tiltVSettled && dragXSettled && dragYSettled;
-        if (!allSettled && !reducedMotion) {
-            running = true;
-            return true;
-        }
-        running = false;
-        if (isAtRest()) {
-            resetSettledState();
-            onRest();
-        }
-        return running;
-    };
+        // The last frame can synchronously request another target or stop the loop.
+        driver.running = !allSettled;
+        deliver(true);
+    }
+
+    const driver: SpringDriver = { tick, running: false, startedAt: null, finish: finishWithoutClock };
 
     const stopLoop = () => {
-        running = false;
-        unregisterSharedSpringDriver(tick);
+        driver.running = false;
+        unregisterSharedSpringDriver(driver);
     };
+
+    let delivering = false;
+    let queuedFrame = false;
+    let notifyingRest = false;
+
+    const deliver = (emit: boolean) => {
+        // A subscriber can change targets or motion mode synchronously. Finish
+        // its read of the scratch frame before emitting the latest state.
+        queuedFrame ||= emit;
+        if (delivering) return;
+        delivering = true;
+        try {
+            do {
+                if (queuedFrame) {
+                    queuedFrame = false;
+                    emitCurrent();
+                }
+                if (!queuedFrame && !destroyed && !driver.running && isAtRest()) {
+                    resetSettledState();
+                    notifyingRest = true;
+                    onRest();
+                    notifyingRest = false;
+                }
+            } while (queuedFrame && !destroyed && !driver.running);
+        } finally {
+            notifyingRest = false;
+            delivering = false;
+            queuedFrame = false;
+        }
+    };
+
+    function finishWithoutClock(): void {
+        if (driver.running) stopLoop();
+        if (!reducedMotion) {
+            resetSettledState();
+            springState[0] = target;
+            springState[2] = targetTiltHorizontal;
+            springState[4] = targetTiltVertical;
+        }
+        deliver(true);
+    }
 
     const ensureRunning = () => {
         if (destroyed) return;
         if (reducedMotion || typeof requestAnimationFrame !== "function") {
-            emitCurrent();
-            if (isAtRest()) {
-                resetSettledState();
-                onRest();
-            }
+            finishWithoutClock();
             return;
         }
-        if (!running) {
-            running = true;
-            registerSharedSpringDriver(tick);
+        if (!driver.running || (!inSpringTick && sharedSpringClock?.request !== requestAnimationFrame)) {
+            driver.running = true;
+            registerSharedSpringDriver(driver);
         }
     };
+
+    const isDelivering = () => delivering || (inSpringTick && activeSpringDrivers.has(driver));
 
     return {
         press(directTouch = false) {
             if (destroyed) return;
+            const nextTarget = directTouch ? TOUCH_PRESS_TARGET : PRESS_TARGET;
+            if (pressed && target === nextTarget && isDelivering()) return;
             pressed = true;
-            target = directTouch ? TOUCH_PRESS_TARGET : PRESS_TARGET;
+            target = nextTarget;
             if (reducedMotion) {
                 springState[0] = 0;
                 springState[1] = 0;
@@ -684,6 +795,7 @@ export function createInteractiveSpring(
         },
         release(bounce = true) {
             if (destroyed) return;
+            if (!pressed && isDelivering()) return;
             const pressDepth = pressed ? -target : 0;
             pressed = false;
             target = 0;
@@ -697,7 +809,7 @@ export function createInteractiveSpring(
             const nextHorizontal = Math.max(-1, Math.min(1, Number.isFinite(horizontal) ? horizontal : 0));
             const nextVertical = Math.max(-1, Math.min(1, Number.isFinite(vertical) ? vertical : 0));
             if (
-                !running &&
+                !driver.running &&
                 nextHorizontal === targetTiltHorizontal &&
                 nextVertical === targetTiltVertical &&
                 Math.abs(springState[2]! - nextHorizontal) < 1e-4 &&
@@ -723,7 +835,7 @@ export function createInteractiveSpring(
             const nextDragX = Number.isFinite(offsetX) ? offsetX : 0;
             const nextDragY = Number.isFinite(offsetY) ? offsetY : 0;
             if (
-                !running &&
+                !driver.running &&
                 nextDragX === targetDragX &&
                 nextDragY === targetDragY &&
                 Math.abs(springState[6]! - nextDragX) < 0.08 &&
@@ -745,6 +857,7 @@ export function createInteractiveSpring(
         },
         impulseDrag(impulseVelocityX: number, impulseVelocityY: number) {
             if (destroyed || reducedMotion) return;
+            if (!impulseVelocityX && !impulseVelocityY) return;
             springState[7] = springState[7]! + (Number.isFinite(impulseVelocityX) ? impulseVelocityX : 0);
             springState[9] = springState[9]! + (Number.isFinite(impulseVelocityY) ? impulseVelocityY : 0);
             ensureRunning();
@@ -753,22 +866,21 @@ export function createInteractiveSpring(
             freeDragMode = enabled;
         },
         setReducedMotion(reduced: boolean) {
+            if (destroyed || reducedMotion === reduced) return;
             reducedMotion = reduced;
             if (reduced) {
                 stopLoop();
                 resetSettledState();
-                if (pressed || targetDragX !== 0 || targetDragY !== 0) {
-                    emitCurrent();
-                }
-                if (isAtRest()) {
-                    onRest();
-                }
+                deliver(pressed || targetDragX !== 0 || targetDragY !== 0);
+            } else if (pressed || targetTiltHorizontal !== 0 || targetTiltVertical !== 0) {
+                ensureRunning();
             }
         },
         destroy() {
             if (destroyed) return;
             destroyed = true;
             stopLoop();
+            if (notifyingRest) return;
             try {
                 onRest();
             } catch {

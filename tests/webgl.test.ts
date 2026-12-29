@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { applyQualityTier, qualityTier } from "../src/core/telemetry.js";
 import { destroyLiquidGlass } from "../src/index.js";
 import {
     captureDomToCanvas,
@@ -143,6 +144,76 @@ describe("optical transfer caching", () => {
         const renderer = GlassWebglRenderer.create(canvas)!;
         return { gl: gl as WebGL2RenderingContext, renderer };
     }
+
+    it("uploads only the texture rectangle while moving glass and refreshes changed uniforms", () => {
+        const { gl, renderer } = setup();
+        const params = {
+            ...frame, variant: "clear" as const, dark: false,
+            sceneRect: { relX: 0.1, relY: 0.2, relW: 0.4, relH: 0.2 },
+        };
+        try {
+            renderer.setSceneCanvas(document.createElement("canvas"));
+            renderer.render(params);
+            vi.clearAllMocks();
+            renderer.render({ ...params, sceneRect: { ...params.sceneRect, relX: 0.25 } });
+            expect(gl.drawArrays).toHaveBeenCalledOnce();
+            expect(gl.uniform4f).toHaveBeenCalledOnce();
+            expect(gl.uniform4f).toHaveBeenCalledWith(expect.objectContaining({ name: "rect" }),
+                0.25, 1 - 0.2 - 0.2, 0.4, 0.2);
+            expect(gl.uniform2f).not.toHaveBeenCalled();
+            expect(gl.uniform1i).not.toHaveBeenCalled();
+            expect(gl.uniform1f).not.toHaveBeenCalled();
+            expect(gl.texImage2D).not.toHaveBeenCalled();
+            expect(gl.texSubImage2D).not.toHaveBeenCalled();
+            renderer.render({ ...params, width: 280, dark: true, tintOpacity: 0.4, highlight: 0.475 });
+            expect(gl.uniform2f).toHaveBeenCalledWith(expect.objectContaining({ name: "size" }), 280, 120);
+            expect(gl.uniform4f).toHaveBeenCalledWith(expect.objectContaining({ name: "tint" }), 1, 1, 1, 0.4);
+            expect(gl.uniform1i).toHaveBeenCalledWith(expect.objectContaining({ name: "dark" }), 1);
+            expect(gl.uniform1f).toHaveBeenCalledWith(expect.objectContaining({ name: "light" }), 0.5);
+        } finally {
+            renderer.dispose();
+        }
+    });
+
+    it("restores trilinear filtering across material and direct shader switches without rebuilding clean levels", () => {
+        const { gl, renderer } = setup({ transferCache: false });
+        Object.assign(gl, { LINEAR_MIPMAP_LINEAR: 0x2703, generateMipmap: vi.fn() });
+        const params = { ...frame, sceneRect: { relX: 0, relY: 0, relW: 0.4, relH: 0.2 } };
+        const material = { ...params, variant: "clear" as const };
+        try {
+            renderer.setSceneCanvas(document.createElement("canvas"));
+            renderer.render(params);
+            renderer.render(material);
+            expect(gl.texParameteri).toHaveBeenLastCalledWith(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            renderer.render(params);
+            expect(gl.texParameteri).toHaveBeenLastCalledWith(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            renderer.render(material);
+            renderer.render({ ...material, blur: 4 });
+            expect(gl.generateMipmap).toHaveBeenCalledOnce();
+        } finally {
+            renderer.dispose();
+        }
+    });
+
+    it("retains travel, dispersion and a fixed light at T2", () => {
+        const { gl, renderer } = setup();
+        const previous = qualityTier;
+        try {
+            applyQualityTier(2);
+            renderer.setSceneCanvas(document.createElement("canvas"));
+            renderer.render({
+                ...frame, variant: "clear", highlight: 0.95, blur: 1, ior: 2.15, thickness: 48, scaleRatio: 2.35,
+                chromaticAberration: 0.35, bezel: 20,
+                sceneRect: { relX: 0.1, relY: 0.2, relW: 0.4, relH: 0.2 },
+            });
+            for (const [name, value] of [["travel", 52], ["dispersion", 3.5], ["light", 1]]) {
+                expect(gl.uniform1f).toHaveBeenCalledWith(expect.objectContaining({ name }), value);
+            }
+        } finally {
+            applyQualityTier(previous);
+            renderer.dispose();
+        }
+    });
 
     it("limits refraction travel equally in the direct and cached shader paths after resize", () => {
         const { gl, uniform4fCalls } = createMockWebglContext({ transferCache: true });
@@ -453,6 +524,21 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
             }
         },
     );
+
+    it.each(["program", "buffer", "texture"])("releases the context when initial %s creation fails", failure => {
+        const { gl } = createMockWebglContext();
+        const loseContext = vi.fn();
+        vi.mocked(gl.getExtension).mockReturnValue({ loseContext });
+        if (failure === "program") vi.mocked(gl.getProgramParameter).mockReturnValue(false);
+        if (failure === "buffer") Object.assign(gl, { createBuffer: () => null });
+        if (failure === "texture") Object.assign(gl, { createTexture: () => null });
+        const canvas = document.createElement("canvas");
+        vi.spyOn(canvas, "getContext").mockReturnValue(gl);
+        expect(GlassWebglRenderer.create(canvas)).toBeNull();
+        expect(gl.deleteProgram).toHaveBeenCalledOnce();
+        expect(gl.deleteBuffer).toHaveBeenCalledTimes(failure === "texture" ? 1 : 0);
+        expect(loseContext).toHaveBeenCalledOnce();
+    });
 
     it("tries WebGL 1 when WebGL 2 throws and permits CSS fallback when both are blocked", () => {
         const canvas = document.createElement("canvas");
@@ -794,6 +880,32 @@ describe("WebGL high-DPI pixel resolution and scene capture scaling", () => {
         rectSpy.mockRestore();
         slider.destroy();
         expect(document.querySelector(".lg-slider")).toBeNull();
+    });
+
+    it("releases the downscale canvas when scene texture allocation fails and permits retry", () => {
+        const { gl } = createMockWebglContext({ maxTextureSize: 1024 });
+        const target = document.createElement("canvas");
+        vi.spyOn(target, "getContext").mockReturnValue(gl);
+        const renderer = GlassWebglRenderer.create(target)!;
+        const source = document.createElement("canvas");
+        source.width = source.height = 2048;
+        const uploads: HTMLCanvasElement[] = [];
+        vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+            uploads.push(this);
+            return { clearRect: vi.fn(), drawImage: vi.fn() } as unknown as CanvasRenderingContext2D;
+        });
+        Object.assign(gl, { createTexture: vi.fn().mockReturnValueOnce(null).mockReturnValue({}) });
+        try {
+            renderer.setSceneCanvas(source);
+            expect(renderer.hasSceneTexture).toBe(false);
+            expect(uploads[0]!.width * uploads[0]!.height).toBe(0);
+            renderer.setSceneCanvas(source);
+            expect(renderer.hasSceneTexture).toBe(true);
+            expect(uploads[1]!.width * uploads[1]!.height).toBe(1024 * 1024);
+        } finally {
+            renderer.dispose();
+        }
+        expect(uploads[1]!.width * uploads[1]!.height).toBe(0);
     });
 
     it("clamps oversized scene textures to maxTextureSize and skips lost WebGL contexts", () => {

@@ -1,6 +1,8 @@
 const MAX_CACHED_TEXT_LAYOUTS = 1024;
 const MAX_CACHED_TEXT_LENGTH = 2048;
 const MAX_CACHED_TEXT_LINES = 32;
+const MAX_PROBE_LENGTH = 256;
+const MAX_PROBE_WIDTHS = 64;
 const WIDTH_EPSILON_PX = 0.05;
 
 class TextLayoutCache<K, V> {
@@ -39,7 +41,8 @@ interface CachedTextLayout {
     letterSpacing: string;
     widths: readonly number[];
     lines: readonly (string | undefined)[];
-    computedLineCount: number;
+    rectCount: number;
+    hardBreaks?: readonly number[];
 }
 
 interface FontSnapshot {
@@ -160,16 +163,32 @@ export function resolveWrappedTextLines(
     node: Node,
     text: string,
     whiteSpace: string,
-    rects: DOMRectList,
+    rects: ArrayLike<Pick<DOMRect, "width">>,
     activeFont?: string,
     activeLetterSpacing?: string | null,
     maxVisibleLines?: number,
+    hardBreaks?: readonly number[],
 ): readonly (string | undefined)[] {
     const neededLineCount =
         maxVisibleLines !== undefined ? Math.min(rects.length, maxVisibleLines) : rects.length;
     if (neededLineCount <= 0) return [];
-    if (!layouts || text.length > MAX_CACHED_TEXT_LENGTH || rects.length > MAX_CACHED_TEXT_LINES) {
-        return layoutWrappedText(ctx, text, whiteSpace, rects, activeFont, neededLineCount);
+    // Long paragraphs bypass the node cache. For clipped normal text a
+    // complete word beyond the visible lines proves the prefix is sufficient.
+    if (whiteSpace === "normal" && text.length > MAX_CACHED_TEXT_LENGTH && neededLineCount < rects.length) {
+        const estimate = Math.max(512, neededLineCount * 64);
+        const space = /[ \t\r\n]/g;
+        for (let limit = estimate; limit < text.length / 2; limit *= 2) {
+            space.lastIndex = limit;
+            const end = space.exec(text)?.index;
+            if (end === undefined || end >= text.length / 2) break;
+            const prefix = layoutWrappedText(ctx, text.slice(0, end), whiteSpace, rects, activeFont, neededLineCount, true);
+            if (prefix.length) return prefix;
+            limit = end;
+        }
+    }
+    if (!layouts || text.length > MAX_CACHED_TEXT_LENGTH || neededLineCount > MAX_CACHED_TEXT_LINES ||
+        (hardBreaks && hardBreaks.length > MAX_CACHED_TEXT_LINES)) {
+        return layoutWrappedText(ctx, text, whiteSpace, rects, activeFont, neededLineCount, false, hardBreaks);
     }
 
     let nodeId = textNodeIds.get(node);
@@ -183,12 +202,14 @@ export function resolveWrappedTextLines(
     const cached = entries.get(nodeId);
     if (
         cached &&
-        cached.computedLineCount >= neededLineCount &&
+        cached.widths.length >= neededLineCount &&
         cached.text === text &&
         cached.whiteSpace === whiteSpace &&
         cached.font === font &&
         cached.letterSpacing === letterSpacing &&
-        cached.widths.length === rects.length
+        cached.rectCount === rects.length &&
+        cached.hardBreaks?.length === hardBreaks?.length &&
+        (!hardBreaks || hardBreaks.every((row, i) => row === cached.hardBreaks![i]))
     ) {
         let widthsMatch = true;
         for (let index = 0; index < neededLineCount; index++) {
@@ -202,9 +223,10 @@ export function resolveWrappedTextLines(
         }
     }
 
-    const lines = layoutWrappedText(ctx, text, whiteSpace, rects, font, neededLineCount);
-    const widths = new Array<number>(rects.length);
-    for (let index = 0; index < rects.length; index++) {
+    const lines = layoutWrappedText(ctx, text, whiteSpace, rects, font, neededLineCount, false, hardBreaks);
+    // Only visible widths affect the prefix. The total still determines the final line.
+    const widths: number[] = [];
+    for (let index = 0; index < neededLineCount; index++) {
         widths[index] = rects[index]!.width;
     }
     entries.set(nodeId, {
@@ -214,7 +236,8 @@ export function resolveWrappedTextLines(
         letterSpacing,
         widths,
         lines,
-        computedLineCount: neededLineCount,
+        rectCount: rects.length,
+        hardBreaks,
     });
     return lines;
 }
@@ -261,15 +284,57 @@ function findWordIndexAtOrBeforeChar(
     return searchLow;
 }
 
+let graphemeSegmenter: Intl.Segmenter | undefined;
+
+function isAsciiOrHan(code: number): boolean {
+    return code < 128 || (code >= 0x4e00 && code <= 0x9fff);
+}
+
+interface TextRun {
+    measure(start: number, end: number): number;
+    align(lower: number, candidate: number): number;
+}
+
+function createTextRun(ctx: CanvasRenderingContext2D, text: string, widths?: Map<string, number>): TextRun {
+    let segments: Intl.Segments | undefined;
+    return {
+        measure(start, end) {
+            const sample = text.slice(start, end);
+            if (!widths || sample.length > MAX_PROBE_LENGTH) return ctx.measureText(sample).width;
+            const cached = widths.get(sample);
+            if (cached !== undefined) return cached;
+            const width = ctx.measureText(sample).width;
+            if (widths.size < MAX_PROBE_WIDTHS) widths.set(sample, width);
+            return width;
+        },
+        // Round down inside a cluster unless that would stall the search.
+        align(lower, candidate) {
+            if (candidate === text.length) return candidate;
+            const prev = text.charCodeAt(candidate - 1);
+            const next = text.charCodeAt(candidate);
+            if (isAsciiOrHan(prev) && isAsciiOrHan(next)) return candidate;
+            if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+                graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+                segments ??= graphemeSegmenter.segment(text);
+                const cluster = segments.containing(candidate)!;
+                return cluster.index > lower ? cluster.index : cluster.index + cluster.segment.length;
+            }
+            if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                return candidate > lower + 1 ? candidate - 1 : candidate + 1;
+            }
+            return candidate;
+        },
+    };
+}
+
 function findCharBreakSecant(
-    ctx: CanvasRenderingContext2D,
-    normalizedText: string,
+    run: TextRun,
     lineCharStart: number,
     tokenEnd: number,
     tokenWidth: number,
     maxLineWidth: number,
-    initialFitEnd = lineCharStart + 1,
-    initialFitWidth = -1,
+    initialFitEnd = lineCharStart,
+    initialFitWidth = 0,
 ): { charEnd: number; measuredDensity: number } {
     let fitEnd = initialFitEnd;
     let fitChars = initialFitEnd - lineCharStart;
@@ -286,26 +351,24 @@ function findCharBreakSecant(
     let prevSpan = overEnd - fitEnd;
     let slowSteps = 0;
 
-    while (fitEnd < overEnd) {
+    while (fitEnd + 1 < overEnd) {
         const currentSpan = overEnd - fitEnd;
         let probeEnd: number;
         if (slowSteps >= 2 || currentSpan <= 2) {
             probeEnd = (fitEnd + overEnd) >> 1;
-            if (fitWidth >= 0 && probeEnd === fitEnd) probeEnd = fitEnd + 1;
             slowSteps = 0;
-        } else if (fitWidth >= 0 && overWidth > fitWidth) {
+        } else if (overWidth > fitWidth) {
             const frac = (maxLineWidth - fitWidth) / (overWidth - fitWidth);
             const interp = lineCharStart + fitChars + Math.floor(frac * (overChars - fitChars));
             probeEnd = Math.min(overEnd - 1, Math.max(fitEnd + 1, interp));
-        } else if (overWidth > 0) {
-            const estChars = Math.max(1, Math.floor((overChars * maxLineWidth) / overWidth));
-            probeEnd = Math.min(overEnd - 1, Math.max(fitEnd, lineCharStart + estChars));
         } else {
             probeEnd = (fitEnd + overEnd) >> 1;
         }
 
+        probeEnd = run.align(fitEnd, probeEnd);
+        if (probeEnd >= overEnd) break;
         const probeChars = probeEnd - lineCharStart;
-        const probeWidth = ctx.measureText(normalizedText.slice(lineCharStart, probeEnd)).width;
+        const probeWidth = run.measure(lineCharStart, probeEnd);
         if (probeWidth > 0 && probeChars > 0) {
             measuredDensity = probeWidth / probeChars;
         }
@@ -313,16 +376,10 @@ function findCharBreakSecant(
             fitEnd = probeEnd;
             fitChars = probeChars;
             fitWidth = probeWidth;
-            if (fitEnd + 1 >= overEnd) break;
         } else {
-            if (probeEnd <= lineCharStart + 1) {
-                fitEnd = lineCharStart + 1;
-                break;
-            }
             overEnd = probeEnd;
             overChars = probeChars;
             overWidth = probeWidth;
-            if (fitWidth >= 0 && fitEnd + 1 >= overEnd) break;
         }
 
         const nextSpan = overEnd - fitEnd;
@@ -330,51 +387,23 @@ function findCharBreakSecant(
         prevSpan = nextSpan;
     }
 
-    if (fitEnd > lineCharStart && fitEnd < tokenEnd) {
-        const prevCode = normalizedText.charCodeAt(fitEnd - 1);
-        const nextCode = normalizedText.charCodeAt(fitEnd);
-        if (
-            prevCode >= 0xd800 &&
-            prevCode <= 0xdbff &&
-            nextCode >= 0xdc00 &&
-            nextCode <= 0xdfff
-        ) {
-            fitEnd =
-                fitEnd > lineCharStart + 1
-                    ? fitEnd - 1
-                    : Math.min(tokenEnd, fitEnd + 1);
-        }
-    }
-    return { charEnd: fitEnd, measuredDensity };
-}
-
-function adjustSurrogateBoundary(text: string, lineCharStart: number, tokenEnd: number, candidateEnd: number): number {
-    if (candidateEnd > lineCharStart && candidateEnd < tokenEnd) {
-        const prevCode = text.charCodeAt(candidateEnd - 1);
-        const nextCode = text.charCodeAt(candidateEnd);
-        if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
-            return candidateEnd > lineCharStart + 1 ? candidateEnd - 1 : Math.min(tokenEnd, candidateEnd + 1);
-        }
-    }
-    return candidateEnd;
+    // Even an oversized first grapheme must advance the cursor.
+    return { charEnd: fitEnd === lineCharStart ? overEnd : fitEnd, measuredDensity };
 }
 
 function findCharBreakFromDensity(
-    ctx: CanvasRenderingContext2D,
-    normalizedText: string,
+    run: TextRun,
     lineCharStart: number,
     tokenEnd: number,
     maxLineWidth: number,
     charDensity: number,
 ): { charEnd: number; measuredDensity: number; fitEntireToken: boolean; tokenWidth: number } {
     const estChars = Math.max(1, Math.round(maxLineWidth / Math.max(1, charDensity)));
-    const initialEnd = adjustSurrogateBoundary(
-        normalizedText,
+    const initialEnd = run.align(
         lineCharStart,
-        tokenEnd,
         Math.min(tokenEnd, lineCharStart + estChars),
     );
-    const initialWidth = ctx.measureText(normalizedText.slice(lineCharStart, initialEnd)).width;
+    const initialWidth = run.measure(lineCharStart, initialEnd);
     const initialChars = initialEnd - lineCharStart;
     let measuredDensity = initialWidth > 0 && initialChars > 0 ? initialWidth / initialChars : charDensity;
 
@@ -383,8 +412,7 @@ function findCharBreakFromDensity(
             return { charEnd: initialEnd, measuredDensity, fitEntireToken: false, tokenWidth: initialWidth };
         }
         const secant = findCharBreakSecant(
-            ctx,
-            normalizedText,
+            run,
             lineCharStart,
             initialEnd,
             initialWidth,
@@ -405,13 +433,11 @@ function findCharBreakFromDensity(
             fitWidth > 0
                 ? lineCharStart + Math.max(fitEnd - lineCharStart + 1, Math.ceil((maxLineWidth * (fitEnd - lineCharStart)) / fitWidth) + 2)
                 : fitEnd + expandStep;
-        const probeEnd = adjustSurrogateBoundary(
-            normalizedText,
-            lineCharStart,
-            tokenEnd,
+        const probeEnd = run.align(
+            fitEnd,
             Math.min(tokenEnd, Math.max(estTarget, fitEnd + expandStep)),
         );
-        const probeWidth = ctx.measureText(normalizedText.slice(lineCharStart, probeEnd)).width;
+        const probeWidth = run.measure(lineCharStart, probeEnd);
         const probeChars = probeEnd - lineCharStart;
         if (probeWidth > 0 && probeChars > 0) {
             measuredDensity = probeWidth / probeChars;
@@ -421,8 +447,7 @@ function findCharBreakFromDensity(
                 return { charEnd: fitEnd, measuredDensity, fitEntireToken: false, tokenWidth: probeWidth };
             }
             const secant = findCharBreakSecant(
-                ctx,
-                normalizedText,
+                run,
                 lineCharStart,
                 probeEnd,
                 probeWidth,
@@ -443,13 +468,54 @@ function findCharBreakFromDensity(
     return { charEnd: fitEnd, measuredDensity, fitEntireToken: fitEnd >= tokenEnd, tokenWidth: fitWidth };
 }
 
+// A word-based fit can miss breaks within CJK text or overflow-wrap tokens.
+// Compare both layouts against the actual row widths. A local improvement
+// must not push a larger error into the rest of the viewport.
+export function reconcileClippedTextLines(
+    ctx: CanvasRenderingContext2D,
+    content: string,
+    rows: ArrayLike<Pick<DOMRect, "width">>,
+    original: readonly (string | undefined)[],
+    limit: number,
+): readonly (string | undefined)[] {
+    if (limit > 24 || content.length > 16384) return original;
+    function distance(lines: readonly (string | undefined)[]): number {
+        let total = 0;
+        for (let i = 0; i < limit; i++) {
+            total += Math.abs(ctx.measureText(lines[i] ?? "").width - rows[i]!.width);
+        }
+        return total;
+    }
+    const error = distance(original);
+    if (error < 4) return original;
+
+    const text = content.replace(/[ \n\t\r]+/g, " ").replace(/^ | $/g, "");
+    const run = createTextRun(ctx, text);
+    const lines: string[] = [];
+    let offset = 0;
+    let density = estimateInitialCharDensity(ctx.font);
+    for (let i = 0; i < limit && offset < text.length; i++) {
+        const split = findCharBreakFromDensity(run, offset, text.length, rows[i]!.width + 4, density);
+        density = split.measuredDensity;
+        lines.push(text.slice(offset, split.charEnd).replace(/ $/, ""));
+        offset = split.charEnd;
+        if (text[offset] === " ") offset++;
+    }
+    // A complete range must not lose a short trailing word if the
+    // character fit overestimates the number of rows.
+    if (limit === rows.length && offset < text.length) return original;
+    return distance(lines) < error ? lines : original;
+}
+
 function layoutWrappedText(
     ctx: CanvasRenderingContext2D,
     content: string,
     whiteSpace: string,
-    rects: DOMRectList,
+    rects: ArrayLike<Pick<DOMRect, "width">>,
     activeFont?: string,
     maxVisibleLines?: number,
+    requireLookahead = false,
+    hardBreaks?: readonly number[],
 ): (string | undefined)[] {
     const lines: (string | undefined)[] = [];
     const lineLimit = maxVisibleLines !== undefined ? Math.min(rects.length, maxVisibleLines) : rects.length;
@@ -463,31 +529,41 @@ function layoutWrappedText(
         whiteSpace === "pre" ||
         whiteSpace === "pre-wrap" ||
         whiteSpace === "break-spaces";
-    const segments =
-        preservesNewlines && content.includes("\n")
-            ? content.split(/\r?\n/)
-            : [content];
     let lineIdx = 0;
     let charDensity = estimateInitialCharDensity(activeFont ?? ctx.font);
     let hasMeasuredDensity = false;
+    // Probe widths are valid only within this call, under one canvas shaping state.
+    const widths = lineLimit > 2 && whiteSpace !== "pre" ? new Map<string, number>() : undefined;
 
-    for (let segIdx = 0; segIdx < segments.length && lineIdx < lineLimit; segIdx++) {
-        const rawSegment = segments[segIdx]!;
+    // A clipped preformatted block may contain thousands of untouched lines.
+    // Scan only through the segments needed by the visible prefix.
+    let start = 0;
+    let breakIndex = 0;
+    while (start <= content.length && lineIdx < lineLimit) {
+        const newline = preservesNewlines ? content.indexOf("\n", start) : -1;
+        const isLastSegment = newline === -1;
+        // A soft wrap estimated one word too early must not shift every
+        // later paragraph. Geometry fixes the final row of each hard line.
+        const segmentEnd = isLastSegment ? rects.length : hardBreaks?.[breakIndex++];
+        const end = isLastSegment ? content.length : newline;
+        const rawSegment = content.slice(start, !isLastSegment && content.charCodeAt(end - 1) === 13 ? end - 1 : end);
+        start = end + 1;
         const normalizedText = preservesSpaces
             ? rawSegment
-            : rawSegment.replace(/\s+/g, " ").trim();
-        const isLastSegment = segIdx === segments.length - 1;
+            : rawSegment.replace(/[ \t\r\n]{2,}|[\t\r\n]/g, " ").replace(/^ | $/g, "");
         if (normalizedText.length === 0) {
-            if (rects[lineIdx] && rects[lineIdx]!.width <= 1) {
+            if (segmentEnd !== undefined && hardBreaks) lineIdx = segmentEnd;
+            else if (rects[lineIdx] && rects[lineIdx]!.width <= 1) {
                 lineIdx++;
             }
             continue;
         }
-        if (whiteSpace === "pre" || (isLastSegment && lineIdx === rects.length - 1)) {
+        if (whiteSpace === "pre" || (segmentEnd !== undefined && lineIdx === segmentEnd - 1)) {
             lines[lineIdx] = normalizedText;
             lineIdx++;
             continue;
         }
+        const run = createTextRun(ctx, normalizedText, widths);
         const wordEnds = findWordEnds(normalizedText);
         const wordCount = wordEnds.length;
         let charCursor = 0;
@@ -504,7 +580,7 @@ function layoutWrappedText(
             }
             if (charCursor >= normalizedText.length) break;
             const lineRect = rects[lineIdx]!;
-            if (isLastSegment && lineIdx === rects.length - 1) {
+            if (segmentEnd !== undefined && lineIdx === segmentEnd - 1) {
                 lines[lineIdx] = normalizedText.slice(charCursor);
                 lineIdx++;
                 break;
@@ -532,8 +608,7 @@ function layoutWrappedText(
 
             if (firstTokenEnd - lineCharStart > Math.max(2, estLineChars * 1.5)) {
                 const fastBreak = findCharBreakFromDensity(
-                    ctx,
-                    normalizedText,
+                    run,
                     lineCharStart,
                     firstTokenEnd,
                     maxLineWidth,
@@ -574,9 +649,7 @@ function layoutWrappedText(
 
             const measureWordEnd = (candidateIdx: number): number => {
                 const candidateEnd = wordEnds[candidateIdx]!;
-                const width = ctx.measureText(
-                    normalizedText.slice(lineCharStart, candidateEnd),
-                ).width;
+                const width = run.measure(lineCharStart, candidateEnd);
                 const measuredChars = candidateEnd - lineCharStart;
                 if (width > 0 && measuredChars > 0) {
                     const localDensity = width / measuredChars;
@@ -678,8 +751,7 @@ function layoutWrappedText(
                 const firstWordEnd = wordEnds[wordIdx]!;
                 if (firstWordEnd - lineCharStart > 1) {
                     const { charEnd, measuredDensity } = findCharBreakSecant(
-                        ctx,
-                        normalizedText,
+                        run,
                         lineCharStart,
                         firstWordEnd,
                         knownOverWidth,
@@ -701,6 +773,8 @@ function layoutWrappedText(
             wordIdx = knownFitIdx + 1;
             lineIdx++;
         }
+        if (segmentEnd !== undefined && hardBreaks) lineIdx = segmentEnd;
+        if (requireLookahead && (lineIdx < lineLimit || charCursor >= normalizedText.length)) return [];
     }
     return lines;
 }

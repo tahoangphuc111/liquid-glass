@@ -1,6 +1,6 @@
 # React, Next.js, and Vue 3
 
-Framework wrappers manage lifecycle cleanup, automatic CSS injection, and reactive option updates automatically.
+Framework wrappers manage cleanup, CSS injection and reactive option updates. See [SDKs and focused imports](./sdks.md) for Svelte actions, Alpine, Vue directives and server rendering.
 
 Base styles are injected automatically on the client (with deduplication if the static stylesheet is already loaded). For instant SSR glass before hydration or strict CSP without inline `<style>`, you can optionally import the stylesheet once in your app entry (or render `LIQUID_GLASS_STYLES` / `buildGlassCssStyle()`):
 
@@ -12,7 +12,7 @@ import "@tahoangphuc111/liquid-glass/styles.css";
 
 ## React (`@tahoangphuc111/liquid-glass/react`)
 
-Exports: `LiquidGlass`, `LiquidGlassSwitch`, `LiquidGlassProvider`, `useLiquidGlass`, `useGlassSwitch`, and `useLiquidGlassContext`.
+Exports: `LiquidGlass`, `LiquidGlassSwitch`, `LiquidGlassSlider`, `LiquidGlassProvider`, `useLiquidGlass`, `useGlassSwitch`, `useGlassSlider`, and `useLiquidGlassContext`.
 
 Wrap WebGL scenes and glass components in `<LiquidGlassProvider>` so child surfaces share one captured scene canvas:
 
@@ -50,6 +50,8 @@ export function App() {
 }
 ```
 
+A provider with a `sceneRef` follows direct replacements under the scene's parent. If you assign the ref to a different existing node without a DOM change or provider render, call `refreshCapture()` from `useLiquidGlassContext()` after the new node is committed. A custom `as` component should forward its ref to the actual surface or switch element.
+
 ### Hooks
 
 - `useLiquidGlass(targetRef, options?)` returns `{ engine, refresh }`.
@@ -79,7 +81,7 @@ Marked with `"use client";` for App Router and Pages Router. Re-exports the Reac
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
     LiquidGlassProvider,
     LiquidGlassSwitch,
@@ -87,7 +89,6 @@ import {
 
 export function NavigationShell({ children }: { children: React.ReactNode }) {
     const pathname = usePathname();
-    const router = useRouter();
 
     return (
         <LiquidGlassProvider>
@@ -96,10 +97,6 @@ export function NavigationShell({ children }: { children: React.ReactNode }) {
                 pathname={pathname}
                 linkComponent={Link}
                 prefetch
-                onChange={(_value, _index, el) => {
-                    const href = el.getAttribute("href");
-                    if (href) router.push(href);
-                }}
                 items={[
                     { value: "home", href: "/", label: "Home", exact: true },
                     { value: "search", href: "/search", label: "Search" },
@@ -111,13 +108,13 @@ export function NavigationShell({ children }: { children: React.ReactNode }) {
 }
 ```
 
-Also exports `resolveSwitchValueForPathname(items, pathname)` for custom active-tab matching.
+The switch matches exact paths first and otherwise uses the longest segment prefix. Set `exact: true` on a link to disable prefix matching. A controlled `value` takes precedence over `pathname`. If both are omitted, the switch follows browser history after hydration. Use `resolveSwitchValueForPathname(items, pathname)` for custom matching. Disabled links render without a destination even before hydration.
 
 ---
 
-## Vue 3 (`@tahoangphuc111/liquid-glass/vue`)
+## Vue 3
 
-Exports `LiquidGlassPlugin` (registers `LiquidGlass`, `LiquidGlassSwitch`, and `LiquidGlassProvider` globally), the components themselves, and the composables `useLiquidGlass`, `useGlassSwitch`, and `useLiquidGlassContext` (with `LIQUID_GLASS_INJECTION_KEY`).
+Import from `@tahoangphuc111/liquid-glass/vue`. `LiquidGlassPlugin` registers `LiquidGlass`, `LiquidGlassSwitch`, `LiquidGlassSlider`, `LiquidGlassProvider` and the [three directives](./sdks.md#vue-3-directives). The composables include `useLiquidGlass`, `useGlassSwitch`, `useGlassSlider` and `useLiquidGlassContext`.
 
 `LiquidGlassSwitch` supports `v-model`, emits `change` and `engineChange`, and renders either `:items` or default slot content:
 

@@ -1,13 +1,11 @@
 import {
     useCallback,
     useEffect,
-    useLayoutEffect,
     useRef,
     useState,
     type RefObject,
 } from "react";
 
-const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 import {
     mergeGlassOptions,
     serializeLightTiltKey,
@@ -24,6 +22,7 @@ import {
     serializeDragBoundsKey,
     useLiquidGlassContext,
 } from "./context.js";
+import { useCommittedRef, useIsomorphicLayoutEffect } from "./useCommittedRef.js";
 
 export interface UseGlassSliderResult {
     engine: GlassEngine;
@@ -44,29 +43,26 @@ export function useGlassSlider(
     const [value, setValueState] = useState<number>(0);
 
     const { value: controlledValue, ...sliderOptions } = options;
-    const controlledValueRef = useRef(controlledValue);
-    controlledValueRef.current = controlledValue;
+    const controlledInput = controlledValue === undefined ? undefined : String(controlledValue);
+    const previousInputRef = useRef<string | undefined>(undefined);
 
     const { sceneElement, sceneCanvas } = resolveContextSceneTargets(sliderOptions, context);
-    const onChangeRef = useRef(sliderOptions.onChange);
-    onChangeRef.current = sliderOptions.onChange;
-    const onEngineChangeRef = useRef(sliderOptions.onEngineChange);
-    onEngineChangeRef.current = sliderOptions.onEngineChange;
-    const defaultOnEngineChangeRef = useRef(context?.defaults?.onEngineChange);
-    defaultOnEngineChangeRef.current = context?.defaults?.onEngineChange;
-    const onDragChangeRef = useRef(sliderOptions.onDragChange);
-    onDragChangeRef.current = sliderOptions.onDragChange;
-    const defaultOnDragChangeRef = useRef(context?.defaults?.onDragChange);
-    defaultOnDragChangeRef.current = context?.defaults?.onDragChange;
+    const callbacks = useCommittedRef({
+        controlledValue,
+        onChange: sliderOptions.onChange,
+        onEngineChange: sliderOptions.onEngineChange ?? context?.defaults.onEngineChange,
+        onDragChange: sliderOptions.onDragChange ?? context?.defaults.onDragChange,
+    });
 
     const handleChange = useCallback((nextValue: number, inputElement: HTMLInputElement) => {
         setValueState(nextValue);
-        onChangeRef.current?.(nextValue, inputElement);
-        if (controlledValueRef.current !== undefined) {
+        const source = instanceRef.current;
+        callbacks.current.onChange?.(nextValue, inputElement);
+        if (callbacks.current.controlledValue !== undefined) {
             queueMicrotask(() => {
                 const currentInstance = instanceRef.current;
-                const latestControlled = controlledValueRef.current;
-                if (!currentInstance || latestControlled === undefined) return;
+                const latestControlled = callbacks.current.controlledValue;
+                if (!currentInstance || currentInstance !== source || latestControlled === undefined) return;
                 const expectedValue = String(latestControlled);
                 const numericControlled =
                     expectedValue.trim() !== "" ? Number(expectedValue) : Number.NaN;
@@ -86,26 +82,23 @@ export function useGlassSlider(
     }, []);
     const handleDragChange = useCallback(
         (offsetX: number, offsetY: number, isDragging: boolean) => {
-            const dragCallback = onDragChangeRef.current ?? defaultOnDragChangeRef.current;
-            dragCallback?.(offsetX, offsetY, isDragging);
+            callbacks.current.onDragChange?.(offsetX, offsetY, isDragging);
         },
         [],
     );
     const handleEngineChange = useCallback((nextEngine: GlassEngine) => {
         setEngine(nextEngine);
-        const engineCallback = onEngineChangeRef.current ?? defaultOnEngineChangeRef.current;
-        engineCallback?.(nextEngine);
+        callbacks.current.onEngineChange?.(nextEngine);
     }, []);
 
-    const latestMergedOptionsRef = useRef<LiquidGlassSliderOptions>({});
-    latestMergedOptionsRef.current = {
+    const latestMergedOptionsRef = useCommittedRef<LiquidGlassSliderOptions>({
         ...mergeGlassOptions(context?.defaults, sliderOptions),
         sceneCanvas,
         sceneElement,
         onChange: handleChange,
         onDragChange: handleDragChange,
         onEngineChange: handleEngineChange,
-    };
+    });
 
     const syncTargetElement = useCallback(() => {
         const element = inputRef.current;
@@ -116,6 +109,12 @@ export function useGlassSlider(
             return;
         }
         const mergedOptions = latestMergedOptionsRef.current;
+        const valueChanged = previousInputRef.current !== controlledInput;
+        previousInputRef.current = controlledInput;
+        // Native range inputs clamp assignments. Read the resulting value from the controller.
+        if (controlledInput !== undefined && element.value !== controlledInput) {
+            element.value = controlledInput;
+        }
         if (!instanceRef.current || instanceRef.current.element !== element) {
             instanceRef.current?.destroy();
             const instance = createGlassSlider(element, mergedOptions);
@@ -129,10 +128,11 @@ export function useGlassSlider(
             if (Object.keys(patch).length > 0) {
                 instanceRef.current.update(patch);
             }
+            if (valueChanged) instanceRef.current.refresh();
             setEngine(instanceRef.current.engine);
             setValueState(instanceRef.current.value);
         }
-    }, [inputRef]);
+    }, [inputRef, controlledInput]);
 
     useEffect(() => {
         const hasExplicitScene = Boolean(

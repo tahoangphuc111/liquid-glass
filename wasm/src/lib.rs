@@ -2,9 +2,11 @@
 
 use core::cell::UnsafeCell;
 
+mod material;
+
 const BMP_HEADER_BYTES: usize = 64;
 const MAX_TEXELS: usize = 136_000;
-const MAX_BMP_BYTES: usize = BMP_HEADER_BYTES + MAX_TEXELS * 4;
+const MAX_BMP_BYTES: usize = material::HEADER + MAX_TEXELS * 4;
 const HALF_TEXEL_DIAGONAL: f32 = core::f32::consts::FRAC_1_SQRT_2;
 const NEUTRAL_BGRA_PIXEL: u32 = 0xff80_8080;
 
@@ -4410,7 +4412,7 @@ pub extern "C" fn generateDirectionalDisplacementBmp(
     let height = target_h as usize;
     let pixel_bytes = width.saturating_mul(height).saturating_mul(4);
     let total_bytes = BMP_HEADER_BYTES.saturating_add(pixel_bytes);
-    if total_bytes > MAX_BMP_BYTES {
+    if pixel_bytes > MAX_TEXELS * 4 {
         unsafe { write_max_displacement(0.0) };
         return 0;
     }
@@ -4450,6 +4452,12 @@ pub extern "C" fn generateDirectionalDisplacementBmp(
     } else {
         clamp_f32(safe_radius * safe_scale, 0.0, half_min)
     };
+
+    if flags & (material::REGULAR | material::CLEAR) != 0 && direction == 0 && !is_axis_x {
+        return unsafe {
+            material::generate(width, height, scaled_radius, scaled_bezel, safe_scale, flags & material::CLEAR != 0)
+        };
+    }
 
     unsafe {
         let cached_ptr = get_or_build_refraction_lut_with_ratio(

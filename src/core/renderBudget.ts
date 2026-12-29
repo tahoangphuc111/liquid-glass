@@ -1,12 +1,35 @@
+import { isRenderOverloaded } from "./telemetry.js";
+import type { GlassEngineMode } from "./types.js";
+
+export function shouldUseLiteGlass(mode?: GlassEngineMode): boolean {
+    if (mode === "css") return false;
+    return mode === "lite" || isRenderOverloaded || hasMinimalHardware() ||
+        (typeof window !== "undefined" && typeof WebAssembly === "undefined" &&
+            typeof WebGLRenderingContext === "undefined" && typeof WebGL2RenderingContext === "undefined") ||
+        (typeof document !== "undefined" && document.documentElement.classList.contains("low-end-device"));
+}
+
+export function hasMinimalHardware(): boolean {
+    if (typeof navigator === "undefined") return false;
+    const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    const cores = navigator.hardwareConcurrency;
+    const limitedMemory = typeof memory === "number" && memory > 0 && memory <= 4;
+    return (limitedMemory && memory <= 2) || (cores > 0 && cores <= (limitedMemory ? 2 : 1));
+}
+
 export function useSmallMemoryBudget(): boolean {
     if (typeof navigator === "undefined") return true;
     const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
     return !(typeof memory === "number" && Number.isFinite(memory) && memory > 4);
 }
 
-export function automaticRoundedPixelRatio(minRatio: number, maxRatio: number): number {
-    const rawDpr = typeof window === "undefined" ? 1 : window.devicePixelRatio;
-    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+export function readDevicePixelRatio(doc?: Document): number {
+    const view = doc?.defaultView ?? (typeof window !== "undefined" ? window : undefined);
+    const dpr = view?.devicePixelRatio ?? 1;
+    return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+}
+
+export function automaticRoundedPixelRatio(minRatio: number, maxRatio: number, dpr = readDevicePixelRatio()): number {
     if (typeof navigator !== "undefined") {
         const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
         const cores = navigator.hardwareConcurrency;

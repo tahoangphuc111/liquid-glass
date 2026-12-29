@@ -1,4 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+    destroyLiquidGlass,
+    elementStateMap,
+    getLiquidGlassStats,
+    initLiquidGlass,
+    rebuildAllLiquidGlassFilters,
+    registerManagedElement,
+    unregisterManagedElement,
+} from "../src/core/engine.js";
+import { createLiquidGlass } from "../src/core/controller.js";
 import {
     DEFAULT_GLASS_CONFIG,
     MAP_PRELOAD_TIMEOUT_MS,
@@ -727,7 +737,7 @@ describe("SVG displacement filter builder", () => {
         disposeSharedFilter(explicitMaxT1.key, true);
     });
 
-    it("pools chromatic SVG filter subtrees, updates exclusive scales in place, and collapses chromatic splitting at T2", () => {
+    it("pools chromatic SVG filter subtrees, updates exclusive scales in place, and keeps chromatic splitting at T2", () => {
         Object.defineProperty(URL, "createObjectURL", {
             value: vi.fn(() => "blob:lg-chroma-opt"),
             configurable: true,
@@ -830,7 +840,7 @@ describe("SVG displacement filter builder", () => {
 
             const t2Rec = acquireSharedFilter(
                 {
-                    sharedKey: "chroma_t2_single_pass",
+                    sharedKey: "chroma_t2_rgb",
                     baseKey: "chroma_t2_base",
                     config: highChromaCfg,
                     w: 200,
@@ -843,9 +853,12 @@ describe("SVG displacement filter builder", () => {
                 },
                 2,
             )!;
-            expect(t2Rec.node?.querySelectorAll("feDisplacementMap")).toHaveLength(1);
-            expect(t2Rec.node?.querySelectorAll("feColorMatrix")).toHaveLength(0);
-            expect(t2Rec.node?.querySelector("feComposite")).toBeNull();
+            const scales = Array.from(t2Rec.node!.querySelectorAll("feDisplacementMap"), n => Number(n.getAttribute("scale")));
+            expect(scales).toHaveLength(3);
+            expect(scales[0]).toBeLessThan(scales[1]);
+            expect(scales[1]).toBeLessThan(scales[2]);
+            expect(t2Rec.node?.querySelectorAll("feColorMatrix")).toHaveLength(3);
+            expect(t2Rec.node?.querySelector("feComposite")).not.toBeNull();
             disposeSharedFilter(t2Rec.key, true);
         } finally {
             svgRoot.remove();
@@ -939,5 +952,132 @@ describe("SVG displacement filter builder", () => {
         expect(archetype.decoded).toBe(true);
 
         disposeSharedFilter(second.key, true);
+    });
+});
+
+describe("managed SVG filter ownership", () => {
+    function target(width = 180, parent: HTMLElement = document.body) {
+        const el = parent.appendChild(document.createElement("div"));
+        Object.defineProperties(el, { offsetWidth: { value: width }, offsetHeight: { value: 60 } });
+        return el;
+    }
+
+    beforeEach(() => {
+        destroyLiquidGlass();
+        vi.useFakeTimers();
+        vi.stubGlobal("__LG_FORCE_CHROMIUM__", true);
+        let id = 0;
+        vi.stubGlobal("URL", class extends URL {
+            static createObjectURL() { return "blob:managed-" + ++id; }
+            static revokeObjectURL() {}
+        });
+        vi.stubGlobal("Image", class {
+            removeAttribute() {}
+        });
+    });
+
+    afterEach(() => {
+        destroyLiquidGlass();
+        document.body.replaceChildren();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    it("moves a pending filter into its final shadow tree while reusing bitmap data", async () => {
+        const el = target();
+        const shadow = document.body.appendChild(document.createElement("aside")).attachShadow({ mode: "open" });
+        registerManagedElement(el, resolveGlassConfig());
+        const first = elementStateMap.get(el)!.pendingFilter!.record;
+        shadow.appendChild(el);
+        first.finishPreload!(true, false);
+        await first.readyPromise;
+        const node = shadow.querySelector("filter");
+        expect(node?.id).toBeTruthy();
+        expect(el.style.getPropertyValue("--lg-filter")).toContain(`url(#${node!.id})`);
+        expect(node?.querySelector("feImage")?.getAttribute("href")).toBe(first.blobUrl);
+        expect(first.refCount).toBe(0);
+        unregisterManagedElement(el);
+        expect(shadow.querySelector("svg")).toBeNull();
+    });
+
+    it("keeps caller-owned definitions and releases foreign nodes on last unmount", async () => {
+        const iframe = document.body.appendChild(document.createElement("iframe"));
+        const doc = iframe.contentDocument!;
+        doc.body.innerHTML = '<svg><defs id="svg-defs"></defs></svg>';
+        const defs = doc.querySelector("defs");
+        const el = target(180, doc.body);
+        registerManagedElement(el, resolveGlassConfig());
+        const record = elementStateMap.get(el)!.pendingFilter!.record;
+        record.finishPreload!(true, false);
+        await record.readyPromise;
+        expect(record.node?.parentNode).toBe(defs);
+        unregisterManagedElement(el);
+        expect(record.node).toBeNull();
+        expect(doc.querySelector("defs")).toBe(defs);
+    });
+
+    it("releases a child that finishes decoding before its parent", async () => {
+        const parent = target(240);
+        const child = target(120, parent);
+        const config = resolveGlassConfig();
+        registerManagedElement(parent, config);
+        registerManagedElement(child, config);
+        const outer = elementStateMap.get(parent)!.pendingFilter!.record;
+        const inner = elementStateMap.get(child)!.pendingFilter!.record;
+        inner.finishPreload!(true, false);
+        await inner.readyPromise;
+        expect(child.classList.contains("lg-on")).toBe(true);
+        outer.finishPreload!(true, false);
+        await outer.readyPromise;
+        expect(parent.classList.contains("lg-on")).toBe(true);
+        expect(child.classList.contains("lg-on")).toBe(false);
+        expect(inner.refCount).toBe(0);
+        expect(getLiquidGlassStats().activeElements).toBe(1);
+    });
+
+    it("retains a pending shared filter across SVG root replacement and one owner leaving", async () => {
+        const a = target(), b = target();
+        const config = resolveGlassConfig();
+        registerManagedElement(a, config);
+        registerManagedElement(b, config);
+        const record = elementStateMap.get(a)!.pendingFilter!.record;
+        document.querySelector("#svg-defs")!.parentElement!.remove();
+        rebuildAllLiquidGlassFilters();
+        unregisterManagedElement(a);
+        record.finishPreload!(true, false);
+        await record.readyPromise;
+        expect(b.style.getPropertyValue("--lg-filter")).toContain(`url(#${record.filterId})`);
+        expect(record.node?.isConnected).toBe(true);
+        expect(record.refCount).toBe(1);
+        expect(a.style.getPropertyValue("--lg-filter")).toBe("");
+    });
+
+    it("restores selector paint before a controller takes ownership during decode", async () => {
+        const el = target();
+        el.dataset.liquidGlass = "";
+        el.dataset.lgPreset = "clear";
+        el.dataset.lgCapsule = "original";
+        initLiquidGlass();
+        const record = elementStateMap.get(el)!.pendingFilter!.record;
+        const controller = createLiquidGlass(el, { engine: "css" });
+        controller.destroy();
+        await vi.advanceTimersByTimeAsync(MAP_PRELOAD_TIMEOUT_MS);
+        expect(record.refCount).toBe(0);
+        expect(el.classList.contains("lg-surface")).toBe(false);
+        expect(el.dataset.lgVariant).toBeUndefined();
+        expect(el.dataset.lgCapsule).toBe("original");
+        expect(el.style.getPropertyValue("--_lg-filter")).toBe("");
+    });
+
+    it("keeps one-row and full-height material displacement maps separate", () => {
+        const a = target(), b = target();
+        const config = resolveGlassConfig({ preset: "clear" });
+        registerManagedElement(a, { ...config, axis: "x" });
+        registerManagedElement(b, config);
+        const row = elementStateMap.get(a)!.pendingFilter!.record.archetype!;
+        const full = elementStateMap.get(b)!.pendingFilter!.record.archetype!;
+        expect(row.targetH).toBe(1);
+        expect(full.targetH).toBe(120);
+        expect(full.blobUrl).not.toBe(row.blobUrl);
     });
 });

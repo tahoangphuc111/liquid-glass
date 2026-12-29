@@ -4,6 +4,7 @@ import {
     parseElementGlassAttributes,
 } from "./config.js";
 import { createLiquidGlass } from "./controller.js";
+import { shouldUseLiteGlass } from "./observer.js";
 import { createGlassSlider } from "./slider.js";
 import {
     LIQUID_GLASS_STYLES,
@@ -55,7 +56,7 @@ export interface LiquidGlassGroup {
 export const DEFAULT_GLASS_EFFECT_SELECTOR =
     "[data-liquid-glass], [data-glass-effect], [data-lg-switch], [data-lg-slider], .lg-surface:not(.lg-switch-glider):not(.lg-slider-thumb), .lg-switch";
 
-const GLASS_EFFECT_OWN_KEYS = new Set(["css", "className", "observe", "root", "selector"]);
+const GLASS_EFFECT_OWN_KEYS = ["css", "className", "observe", "root", "selector"] as const;
 
 const UNITLESS_CSS_PROPERTIES = new Set([
     "animation-iteration-count",
@@ -108,12 +109,6 @@ interface StoredCssDeclaration {
     priority: string;
 }
 
-interface AppliedCssDeclaration extends StoredCssDeclaration {
-    normalizedValue: string;
-    normalizedPriority: string;
-    touchedProps: Set<string>;
-}
-
 interface ElementStyleOverrideManager {
     prepareUpdate(options: Partial<AnyGlassEffectOptions>): void;
     apply(options: Partial<AnyGlassEffectOptions>): void;
@@ -122,6 +117,7 @@ interface ElementStyleOverrideManager {
 }
 
 const activeGlassInstances = new WeakMap<HTMLElement, AnyGlassInstance>();
+const sliderWrappers = new WeakMap<AnyGlassInstance, HTMLElement>();
 const initialInjectStylesByInstance = new WeakMap<AnyGlassInstance, boolean>();
 
 function isHtmlElement(value: unknown): value is HTMLElement {
@@ -142,10 +138,6 @@ function isHtmlElement(value: unknown): value is HTMLElement {
     );
 }
 
-function isDocumentNode(value: unknown): value is Document {
-    return Boolean(value && typeof value === "object" && (value as Node).nodeType === 9);
-}
-
 function isInternalGlassSubElement(element: Element): boolean {
     const classList = element.classList;
     return (
@@ -163,6 +155,7 @@ function toKebabCssProperty(rawProperty: string): string {
     const trimmed = rawProperty.trim();
     if (!trimmed) return "";
     if (trimmed.startsWith("--")) return trimmed;
+    if (!/[A-Z]/.test(trimmed)) return trimmed;
     if (trimmed.includes("-")) return trimmed.toLowerCase();
     const kebab = trimmed.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
     if (
@@ -178,8 +171,11 @@ function toKebabCssProperty(rawProperty: string): string {
 
 function splitImportantValue(rawValue: string): StoredCssDeclaration {
     const trimmed = rawValue.trim();
-    const importantMatch = /\s*!important\s*$/i.exec(trimmed);
+    const importantMatch = /!\s*important$/i.exec(trimmed);
     if (importantMatch) {
+        let start = importantMatch.index;
+        while (trimmed[start - 1] === "\\") start--;
+        if ((importantMatch.index - start) % 2) return { value: trimmed, priority: "" };
         return {
             value: trimmed.slice(0, importantMatch.index).trim(),
             priority: "important",
@@ -191,45 +187,71 @@ function splitImportantValue(rawValue: string): StoredCssDeclaration {
 function parseCssDeclarationString(rawCss: string): Map<string, StoredCssDeclaration> {
     const declarations = new Map<string, StoredCssDeclaration>();
     let segmentStart = 0;
-    let parenDepth = 0;
+    let prefix = "";
+    const closers: string[] = [];
     let quoteChar: string | null = null;
 
     const commitSegment = (segment: string) => {
         const colonIndex = segment.indexOf(":");
         if (colonIndex <= 0) return;
-        const property = toKebabCssProperty(segment.slice(0, colonIndex));
+        const name = segment.slice(0, colonIndex).trim();
+        // CSS names are case-insensitive. Keep accepting camelCase aliases.
+        const property = /^[A-Z]/.test(name) && !/^(Webkit|Moz|O)[A-Z]/.test(name)
+            ? name.toLowerCase()
+            : toKebabCssProperty(name);
         if (!property) return;
         const parsed = splitImportantValue(segment.slice(colonIndex + 1));
-        if (!parsed.value) return;
+        if (!parsed.value || (!parsed.priority && declarations.get(property)?.priority)) return;
+        // The last winning declaration must retain its position relative to
+        // overlapping shorthands. Map.set alone keeps the first position.
+        declarations.delete(property);
         declarations.set(property, parsed);
     };
 
     for (let index = 0; index < rawCss.length; index += 1) {
         const char = rawCss[index]!;
-        if (quoteChar) {
-            if (char === "\\" && index + 1 < rawCss.length) {
-                index += 1;
-            } else if (char === quoteChar) {
-                quoteChar = null;
-            }
-            continue;
-        }
-        if (char === '"' || char === "'") {
+        if (char === "\\") {
+            index++;
+        } else if (quoteChar) {
+            if (char === quoteChar) quoteChar = null;
+        } else if (char === '"' || char === "'") {
             quoteChar = char;
-        } else if (char === "(") {
-            parenDepth += 1;
-        } else if (char === ")" && parenDepth > 0) {
-            parenDepth -= 1;
-        } else if (char === ";" && parenDepth === 0) {
-            commitSegment(rawCss.slice(segmentStart, index));
+        } else if (char === "/" && rawCss[index + 1] === "*") {
+            // Keep tokens on opposite sides of a comment separate.
+            prefix += rawCss.slice(segmentStart, index) + " ";
+            const end = rawCss.indexOf("*/", index + 2);
+            index = end < 0 ? rawCss.length : end + 1;
+            segmentStart = index + 1;
+        } else if (char === "(" || char === "[" || char === "{") {
+            closers.push(char === "(" ? ")" : char === "[" ? "]" : "}");
+        } else if (char === closers[closers.length - 1]) {
+            closers.pop();
+        } else if (char === ";" && !closers.length) {
+            commitSegment(prefix + rawCss.slice(segmentStart, index));
+            prefix = "";
             segmentStart = index + 1;
         }
     }
 
-    if (segmentStart < rawCss.length) {
-        commitSegment(rawCss.slice(segmentStart));
+    if (prefix || segmentStart < rawCss.length) {
+        commitSegment(prefix + rawCss.slice(segmentStart));
     }
 
+    return orderCssDeclarations(declarations);
+}
+
+function orderCssDeclarations(declarations: Map<string, StoredCssDeclaration>) {
+    // CSSStyleDeclaration.setProperty overwrites even an important longhand.
+    // Apply important declarations last, preserving order within each group.
+    const important = [];
+    for (const [key, declaration] of declarations) {
+        if (declaration.priority) important.push(key);
+    }
+    for (const key of important) {
+        const value = declarations.get(key)!;
+        declarations.delete(key);
+        declarations.set(key, value);
+    }
     return declarations;
 }
 
@@ -242,27 +264,37 @@ function normalizeCssInput(input: GlassCssInput | undefined): Map<string, Stored
     }
 
     const declarations = new Map<string, StoredCssDeclaration>();
+    let hasImportant = false;
     for (const [rawKey, rawValue] of Object.entries(input)) {
         if (rawValue === undefined || rawValue === null) continue;
         const property = toKebabCssProperty(rawKey);
         if (!property) continue;
 
+        let parsed: StoredCssDeclaration;
         if (typeof rawValue === "number") {
             if (!Number.isFinite(rawValue)) continue;
             const formatted =
                 property.startsWith("--") || rawValue === 0 || UNITLESS_CSS_PROPERTIES.has(property)
                     ? String(rawValue)
                     : `${rawValue}px`;
-            declarations.set(property, { value: formatted, priority: "" });
-            continue;
+            parsed = { value: formatted, priority: "" };
+        } else {
+            parsed = splitImportantValue(String(rawValue));
+            if (!parsed.value) continue;
         }
 
-        const parsed = splitImportantValue(String(rawValue));
-        if (!parsed.value) continue;
+        // Camel-case and kebab-case keys may describe the same property.
+        if (hasImportant && !parsed.priority && declarations.get(property)?.priority) continue;
+        if (parsed.priority) hasImportant = true;
+        const size = declarations.size;
         declarations.set(property, parsed);
+        if (declarations.size === size) {
+            declarations.delete(property);
+            declarations.set(property, parsed);
+        }
     }
 
-    return declarations;
+    return hasImportant ? orderCssDeclarations(declarations) : declarations;
 }
 
 function normalizeClassTokens(input: string | readonly string[] | null | undefined): string[] {
@@ -290,7 +322,21 @@ function snapshotInlineDeclarations(target: HTMLElement): Map<string, StoredCssD
     const style = target.style;
     for (let index = 0; index < style.length; index += 1) {
         const property = style.item(index);
-        if (!property) continue;
+        if (!property || property.startsWith("--")) continue;
+        // Some CSSOMs enumerate box shorthands instead of their four sides.
+        // Use the same keys as a partial declaration so edits stay independent.
+        if ((property === "padding" || property === "margin") &&
+            style.getPropertyValue(property + "-top")) {
+            const priority = style.getPropertyPriority(property);
+            for (const side of ["top", "right", "bottom", "left"]) {
+                const key = property + "-" + side;
+                snapshot.set(key, {
+                    value: style.getPropertyValue(key),
+                    priority: priority || style.getPropertyPriority(key),
+                });
+            }
+            continue;
+        }
         snapshot.set(property, {
             value: style.getPropertyValue(property),
             priority: style.getPropertyPriority(property),
@@ -301,132 +347,104 @@ function snapshotInlineDeclarations(target: HTMLElement): Map<string, StoredCssD
 
 function createElementStyleOverrideManager(
     target: HTMLElement,
-    preMountCssText: string,
     hadPreMountStyleAttr: boolean,
 ): ElementStyleOverrideManager {
-    const liveBaselines = new Map<string, StoredCssDeclaration>();
-    const appliedDeclarations = new Map<string, AppliedCssDeclaration>();
+    const { style } = target;
+    const owned = new Map<string, { baseline: StoredCssDeclaration; written: StoredCssDeclaration }>();
+    let applied = new Map<string, StoredCssDeclaration>();
+    let expectedRegular: Map<string, StoredCssDeclaration> | undefined;
     const addedClasses = new Set<string>();
-
-    const removePropertiesAndRestore = (
-        propsToRemove: string[],
-        restoreBaselines: boolean,
-    ): void => {
-        if (propsToRemove.length === 0) return;
-        const allPropsToRemove = new Set<string>();
-        for (let index = 0; index < propsToRemove.length; index += 1) {
-            const primaryProp = propsToRemove[index]!;
-            allPropsToRemove.add(primaryProp);
-            const applied = appliedDeclarations.get(primaryProp);
-            if (applied) {
-                for (const touchedProp of applied.touchedProps) {
-                    allPropsToRemove.add(touchedProp);
-                }
-            }
-            appliedDeclarations.delete(primaryProp);
-        }
-
-        const currentSnapshot = snapshotInlineDeclarations(target);
-        const preservedCurrent = new Map<string, StoredCssDeclaration>();
-        for (const [prop, decl] of currentSnapshot.entries()) {
-            if (!allPropsToRemove.has(prop)) {
-                preservedCurrent.set(prop, decl);
-            }
-        }
-
-        const baselinesToRestore = new Map<string, StoredCssDeclaration>();
-        for (const prop of allPropsToRemove) {
-            const baseline = liveBaselines.get(prop);
-            liveBaselines.delete(prop);
-            if (restoreBaselines && baseline && baseline.value) {
-                baselinesToRestore.set(prop, baseline);
-            }
-        }
-
-        target.style.cssText = preMountCssText;
-        for (const [prop, decl] of preservedCurrent.entries()) {
-            target.style.setProperty(prop, decl.value, decl.priority);
-        }
-        for (const [prop, decl] of baselinesToRestore.entries()) {
-            target.style.setProperty(prop, decl.value, decl.priority);
-        }
-        for (const [prop, applied] of appliedDeclarations.entries()) {
-            target.style.setProperty(prop, applied.value, applied.priority);
-            applied.normalizedValue = target.style.getPropertyValue(prop);
-            applied.normalizedPriority = target.style.getPropertyPriority(prop);
-        }
-        if (!hadPreMountStyleAttr && target.style.length === 0) {
-            target.removeAttribute("style");
-        }
+    const read = (key: string) => ({
+        value: style.getPropertyValue(key),
+        priority: style.getPropertyPriority(key),
+    });
+    const matches = (key: string, expected: StoredCssDeclaration) => {
+        if (style.getPropertyValue(key) !== expected.value) return false;
+        const priority = style.getPropertyPriority(key);
+        if (priority === expected.priority) return true;
+        // A CSSOM enumerating the shorthand may report priority only there.
+        return !priority && /^(margin|padding)-(top|right|bottom|left)$/.test(key) &&
+            style.getPropertyPriority(key.slice(0, key.indexOf("-"))) === expected.priority;
     };
 
-    const dropRemovedCssProps = (nextDeclarations: ReadonlyMap<string, StoredCssDeclaration>): void => {
-        const droppedProps: string[] = [];
-        for (const previousProp of appliedDeclarations.keys()) {
-            if (!nextDeclarations.has(previousProp)) {
-                droppedProps.push(previousProp);
-            }
-        }
-        removePropertiesAndRestore(droppedProps, true);
+    const record = (key: string, before: StoredCssDeclaration, written: StoredCssDeclaration) => {
+        const saved = owned.get(key);
+        const unchanged = saved && before.value === saved.written.value && before.priority === saved.written.priority;
+        owned.set(key, { baseline: unchanged ? saved.baseline : before, written });
     };
 
-    const applyCss = (input: GlassCssInput | undefined): void => {
-        const nextDeclarations = normalizeCssInput(input);
-        dropRemovedCssProps(nextDeclarations);
-        for (const [property, declaration] of nextDeclarations.entries()) {
-            const beforeSet = snapshotInlineDeclarations(target);
-            const currentValue = target.style.getPropertyValue(property);
-            const currentPriority = target.style.getPropertyPriority(property);
-            const previousApplied = appliedDeclarations.get(property);
-            if (!liveBaselines.has(property)) {
-                liveBaselines.set(property, {
-                    value: currentValue,
-                    priority: currentPriority,
-                });
-            } else if (
-                previousApplied &&
-                (currentValue !== previousApplied.normalizedValue ||
-                    currentPriority !== previousApplied.normalizedPriority)
-            ) {
-                liveBaselines.set(property, {
-                    value: currentValue,
-                    priority: currentPriority,
-                });
+    const dropRemovedCssProps = (next: ReadonlyMap<string, StoredCssDeclaration>): void => {
+        // Shorthands and longhands can overlap. If a regular property disappears,
+        // release that layer together and let applyCss replay the remaining keys
+        // in their new order. Custom properties are always independent.
+        let releaseRegular = false;
+        for (const key of applied.keys()) {
+            if (!key.startsWith("--") && !next.has(key)) {
+                releaseRegular = true;
+                break;
             }
-            target.style.setProperty(property, declaration.value, declaration.priority);
-            const afterSet = snapshotInlineDeclarations(target);
-            const touchedProps = previousApplied
-                ? new Set<string>(previousApplied.touchedProps)
-                : new Set<string>();
-            touchedProps.add(property);
-            for (const [propName, afterDecl] of afterSet.entries()) {
-                const beforeDecl = beforeSet.get(propName);
-                if (
-                    !beforeDecl ||
-                    beforeDecl.value !== afterDecl.value ||
-                    beforeDecl.priority !== afterDecl.priority
-                ) {
-                    touchedProps.add(propName);
-                    if (!liveBaselines.has(propName)) {
-                        liveBaselines.set(propName, beforeDecl ?? { value: "", priority: "" });
+        }
+        // Establish ownership before clearing anything, since writing one side
+        // can change the serialized values of other declarations.
+        const restore = new Map<string, StoredCssDeclaration>();
+        for (const [key, saved] of owned) {
+            if (key.startsWith("--") ? next.has(key) : !releaseRegular) continue;
+            if (matches(key, saved.written)) restore.set(key, saved.baseline);
+            owned.delete(key);
+        }
+        for (const [key, baseline] of restore) {
+            if (!baseline.value) style.setProperty(key, "");
+        }
+        for (const [key, baseline] of restore) {
+            if (baseline.value) style.setProperty(key, baseline.value, baseline.priority);
+        }
+        if (restore.size && !hadPreMountStyleAttr && style.length === 0) target.removeAttribute("style");
+    };
+
+    const applyCss = (next: Map<string, StoredCssDeclaration>): void => {
+        dropRemovedCssProps(next);
+        const previous = applied;
+        applied = next;
+        expectedRegular = undefined;
+        let before: Map<string, StoredCssDeclaration> | undefined;
+        try {
+            for (const [key, declaration] of next) {
+                const { value, priority } = declaration;
+                if (key.startsWith("--")) {
+                    const prior = previous.get(key);
+                    const saved = owned.get(key);
+                    if (prior?.value === value && prior.priority === priority && saved && matches(key, saved.written)) {
+                        continue;
                     }
+                    const original = read(key);
+                    style.setProperty(key, value, priority);
+                    record(key, original, read(key));
+                } else {
+                    before ??= snapshotInlineDeclarations(target);
+                    style.setProperty(key, value, priority);
                 }
             }
-            for (const [propName, beforeDecl] of beforeSet.entries()) {
-                if (!afterSet.has(propName)) {
-                    touchedProps.add(propName);
-                    if (!liveBaselines.has(propName)) {
-                        liveBaselines.set(propName, beforeDecl);
+        } finally {
+            // Diff actual CSSOM longhands only once, including partial writes
+            // if a later setter fails. No intermediate shorthand owns a side.
+            if (before) {
+                // A matching initial value has no diff to undo but still needs
+                // reapplying on refresh if its host subsequently changes it.
+                expectedRegular = new Map();
+                for (const key of next.keys()) {
+                    if (!key.startsWith("--")) expectedRegular.set(key, read(key));
+                }
+                const after = snapshotInlineDeclarations(target);
+                for (const [key, current] of after) {
+                    const prior = before.get(key);
+                    if (!prior || prior.value !== current.value || prior.priority !== current.priority) {
+                        record(key, prior ?? { value: "", priority: "" }, current);
                     }
                 }
+                for (const [key, prior] of before) {
+                    if (!after.has(key)) record(key, prior, read(key));
+                }
             }
-            appliedDeclarations.set(property, {
-                value: declaration.value,
-                priority: declaration.priority,
-                normalizedValue: target.style.getPropertyValue(property),
-                normalizedPriority: target.style.getPropertyPriority(property),
-                touchedProps,
-            });
         }
     };
 
@@ -454,32 +472,27 @@ function createElementStyleOverrideManager(
         },
         apply(options: Partial<AnyGlassEffectOptions>): void {
             if ("css" in options) {
-                applyCss(options.css);
+                applyCss(normalizeCssInput(options.css));
             }
             if ("className" in options) {
                 applyClassName(options.className);
             }
         },
         reapply(): void {
-            for (const [property, applied] of appliedDeclarations.entries()) {
-                const currentValue = target.style.getPropertyValue(property);
-                const currentPriority = target.style.getPropertyPriority(property);
-                if (
-                    currentValue !== applied.normalizedValue ||
-                    currentPriority !== applied.normalizedPriority
-                ) {
-                    liveBaselines.set(property, {
-                        value: currentValue,
-                        priority: currentPriority,
-                    });
-                    target.style.setProperty(property, applied.value, applied.priority);
-                    applied.normalizedValue = target.style.getPropertyValue(property);
-                    applied.normalizedPriority = target.style.getPropertyPriority(property);
+            if (expectedRegular) {
+                for (const [key, expected] of expectedRegular) {
+                    if (!matches(key, expected)) return applyCss(applied);
+                }
+            }
+            for (const [key, saved] of owned) {
+                if (!matches(key, saved.written)) {
+                    applyCss(applied);
+                    break;
                 }
             }
         },
         destroy(): void {
-            removePropertiesAndRestore(Array.from(appliedDeclarations.keys()), false);
+            dropRemovedCssProps(new Map());
             for (const token of Array.from(addedClasses)) {
                 target.classList.remove(token);
             }
@@ -491,13 +504,14 @@ function createElementStyleOverrideManager(
 function stripGlassEffectOwnOptions<T extends Partial<AnyGlassEffectOptions>>(
     options: T,
 ): Partial<LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions> {
-    const cleaned: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(options)) {
-        if (!GLASS_EFFECT_OWN_KEYS.has(key)) {
-            cleaned[key] = value;
+    let cleaned: Record<string, unknown> | undefined;
+    for (const key of GLASS_EFFECT_OWN_KEYS) {
+        if (key in options) {
+            cleaned ??= { ...options };
+            delete cleaned[key];
         }
     }
-    return cleaned as Partial<LiquidGlassOptions | LiquidGlassSwitchOptions | LiquidGlassSliderOptions>;
+    return cleaned ?? options;
 }
 
 function inferMinimalOptions(
@@ -505,6 +519,14 @@ function inferMinimalOptions(
     options: LiquidGlassOptions,
 ): LiquidGlassOptions {
     const resolved: LiquidGlassOptions = { ...options };
+
+    if (resolved.preset === undefined && resolved.surface === undefined &&
+        resolved.blur === undefined && resolved.bezel === undefined &&
+        resolved.thickness === undefined && resolved.scaleRatio === undefined &&
+        resolved.ior === undefined && resolved.coreFilter === undefined &&
+        !resolved.hollow && !resolved.refractionDirection && !resolved.cornerStyle) {
+        resolved.preset = "regular";
+    }
 
     if (resolved.interactive === undefined) {
         const tag = element.tagName;
@@ -536,6 +558,7 @@ function inferMinimalOptions(
     if (
         resolved.pill === undefined &&
         resolved.radius === undefined &&
+        !shouldUseLiteGlass(resolved.engine) &&
         view &&
         typeof view.getComputedStyle === "function"
     ) {
@@ -652,7 +675,6 @@ function commitGlassApplication(
         ensureGlassStyles(element, { nonce: controllerOptions.styleNonce });
     }
 
-    const preMountCssText = isRangeInput ? "" : element.style.cssText;
     const hadPreMountStyleAttr = isRangeInput ? false : element.hasAttribute("style");
 
     const baseInstance = isRangeInput
@@ -666,10 +688,29 @@ function commitGlassApplication(
         : element;
     const styleOverrides = createElementStyleOverrideManager(
         styleTarget,
-        preMountCssText,
         hadPreMountStyleAttr,
     );
-    styleOverrides.apply(options);
+    const destroyLayers = () => {
+        // Unwind overrides first. A controller can restore an author value
+        // identical to the override, hiding the change of ownership.
+        try {
+            destroyAll([styleOverrides, baseInstance]);
+        } finally {
+            if (!hadPreMountStyleAttr && styleTarget.style.length === 0) {
+                styleTarget.removeAttribute("style");
+            }
+        }
+    };
+    try {
+        styleOverrides.apply(options);
+    } catch (error) {
+        try {
+            destroyLayers();
+        } catch (cleanupError) {
+            console.error("[LiquidGlass] Failed to undo style application", cleanupError);
+        }
+        throw error;
+    }
 
     let destroyed = false;
 
@@ -695,6 +736,7 @@ function commitGlassApplication(
             }
             if (hasControllerPatch) {
                 baseInstance.update(controllerPatch);
+                if (destroyed) return;
             }
             styleOverrides.apply(nextOptions);
             if (hasControllerPatch && !("css" in nextOptions)) {
@@ -704,7 +746,7 @@ function commitGlassApplication(
         refresh() {
             if (destroyed) return;
             baseInstance.refresh();
-            styleOverrides.reapply();
+            if (!destroyed) styleOverrides.reapply();
         },
         refreshMotion(sceneChanged?: boolean) {
             if (destroyed) return;
@@ -725,8 +767,7 @@ function commitGlassApplication(
                 activeGlassInstances.delete(element);
             }
             initialInjectStylesByInstance.delete(wrappedInstance);
-            baseInstance.destroy();
-            styleOverrides.destroy();
+            destroyLayers();
         },
     };
 
@@ -760,6 +801,7 @@ function commitGlassApplication(
     }
 
     const wrappedInstance = wrappedObj as unknown as AnyGlassInstance;
+    if (isRangeInput) sliderWrappers.set(wrappedInstance, styleTarget);
     activeGlassInstances.set(element, wrappedInstance);
     initialInjectStylesByInstance.set(wrappedInstance, initialInjectStyles);
     return wrappedInstance;
@@ -799,6 +841,91 @@ function queryMatchingElements(
     return elements;
 }
 
+// The destination observer can reuse a controller before the source's queued
+// removal runs. Only the last observing group should tear it down.
+const watcherCounts = new WeakMap<AnyGlassInstance, number>();
+
+function releaseWatched(instance: AnyGlassInstance): void {
+    const count = watcherCounts.get(instance);
+    if (count && count > 1) {
+        watcherCounts.set(instance, count - 1);
+        return;
+    }
+    watcherCounts.delete(instance);
+    instance.destroy();
+}
+
+function destroyAll<T extends { destroy(): void }>(
+    instances: readonly T[],
+    release?: (instance: T) => void,
+): void {
+    let failure: { error: unknown } | undefined;
+    for (const instance of instances) {
+        try {
+            if (release) release(instance);
+            else instance.destroy();
+        } catch (error) {
+            failure ??= { error };
+        }
+    }
+    if (failure) throw failure.error;
+}
+
+function commitGroup(
+    prepared: PreparedGlassApplication[],
+    options: AnyGlassEffectOptions,
+    stopped?: () => boolean,
+    observedRoot?: Document | ShadowRoot | HTMLElement | null,
+): AnyGlassInstance[] {
+    const committed: AnyGlassInstance[] = [];
+    const rollback: AnyGlassInstance[] = [];
+    const release = observedRoot ? releaseWatched : undefined;
+    try {
+        for (let index = 0; index < prepared.length; index++) {
+            let item = prepared[index]!;
+            // An earlier mount callback can remove a target or change its owner.
+            if (observedRoot && !observedRoot.contains(item.element)) continue;
+            if (activeGlassInstances.get(item.element) !== item.existing) {
+                item = prepareGlassApplication(item.element, options);
+            }
+            // Reserve a shared controller before update or a later mount can
+            // synchronously destroy its source group.
+            if (observedRoot && item.existing) {
+                const count = watcherCounts.get(item.existing);
+                if (count) {
+                    watcherCounts.set(item.existing, count + 1);
+                    rollback.push(item.existing);
+                }
+            }
+            const instance = commitGlassApplication(item, options);
+            committed.push(instance);
+            if (!item.existing) {
+                if (observedRoot) watcherCounts.set(instance, 1);
+                rollback.push(instance);
+            }
+            if (stopped?.()) break;
+        }
+    } catch (error) {
+        try {
+            destroyAll(rollback, release);
+        } catch (cleanupError) {
+            console.error("[LiquidGlass] Group rollback failed", cleanupError);
+        }
+        throw error;
+    }
+    if (stopped?.()) {
+        destroyAll(rollback, release);
+        return [];
+    }
+    // Previously independent instances stay independent on a failed mount.
+    if (observedRoot) {
+        for (const instance of committed) {
+            if (!watcherCounts.has(instance)) watcherCounts.set(instance, 1);
+        }
+    }
+    return committed;
+}
+
 function createSelectorGlassGroup(
     selector: string,
     initialOptions: GlassEffectGroupOptions = {},
@@ -816,106 +943,185 @@ function createSelectorGlassGroup(
     let observer: MutationObserver | null = null;
     const instances: AnyGlassInstance[] = [];
     const trackedByElement = new Map<HTMLElement, AnyGlassInstance>();
+    const stillTracked = (element: HTMLElement): boolean => {
+        const instance = trackedByElement.get(element);
+        if (!instance || activeGlassInstances.get(element) !== instance) return false;
+        const wrapper = sliderWrappers.get(instance);
+        return !wrapper || element.parentNode === wrapper;
+    };
+
+    // A detached wrapper may already be empty when mutation records arrive.
+    // Index its previous ancestry, without retaining removed DOM subtrees.
+    let memberAncestors = new WeakSet<Node>();
+    const movedMembers = new Set<HTMLElement>();
+    let checkAll = false;
+    const markAncestors = (element: HTMLElement): void => {
+        let parent = element.parentNode;
+        while (parent && parent !== queryRoot && !memberAncestors.has(parent)) {
+            memberAncestors.add(parent);
+            parent = parent.parentNode;
+        }
+    };
 
     const attachElements = (elements: HTMLElement[]): void => {
         if (destroyed || elements.length === 0) return;
         const prepared: PreparedGlassApplication[] = [];
-        for (let index = 0; index < elements.length; index += 1) {
-            const element = elements[index]!;
-            if (trackedByElement.has(element)) continue;
+        const stale: AnyGlassInstance[] = [];
+        for (const element of elements) {
+            const previous = trackedByElement.get(element);
+            if (previous) {
+                trackedByElement.delete(element);
+                stale.push(previous);
+            }
+        }
+        if (stale.length) {
+            let kept = 0;
+            for (const instance of trackedByElement.values()) instances[kept++] = instance;
+            instances.length = kept;
+            destroyAll(stale, releaseWatched);
+            if (destroyed) return;
+        }
+        for (const element of elements) {
+            // Moving just the native input strands its track and listeners
+            // in the old tree. Recreate them against the new parent.
+            const active = activeGlassInstances.get(element);
+            const wrapper = active && sliderWrappers.get(active);
+            if (wrapper && element.parentNode !== wrapper) {
+                active.destroy();
+                if (destroyed) return;
+            }
+            // Record the path before a mount callback can detach the wrapper.
+            if (observer) markAncestors(element);
             prepared.push(prepareGlassApplication(element, currentOptions));
         }
-        for (let index = 0; index < prepared.length; index += 1) {
-            if (destroyed) break;
-            const item = prepared[index]!;
-            const instance = commitGlassApplication(item, currentOptions);
-            if (destroyed) {
-                instance.destroy();
-                break;
-            }
-            trackedByElement.set(item.element, instance);
+        const committed = commitGroup(
+            prepared, currentOptions, () => destroyed, observer ? queryRoot : null,
+        );
+        for (const instance of committed) {
+            if (observer) markAncestors(instance.element);
+            trackedByElement.set(instance.element, instance);
             instances.push(instance);
         }
     };
 
-    if (queryRoot) {
-        attachElements(queryMatchingElements(selector, queryRoot));
-    }
-
     const pruneDisconnectedElements = (): void => {
         disconnectCheckQueued = false;
         if (destroyed) return;
-        for (const [element, instance] of Array.from(trackedByElement.entries())) {
-            if (!element.isConnected) {
-                trackedByElement.delete(element);
-                const idx = instances.indexOf(instance);
-                if (idx >= 0) {
-                    instances.splice(idx, 1);
+        if (!checkAll) {
+            for (const element of movedMembers) {
+                if (!queryRoot?.contains(element)) {
+                    checkAll = true;
+                    break;
                 }
-                instance.destroy();
+                markAncestors(element);
             }
         }
+        movedMembers.clear();
+        if (!checkAll) return;
+        checkAll = false;
+        memberAncestors = new WeakSet();
+        // Compact in insertion order without invalidating the public array.
+        // Finish bookkeeping before a destroy callback can re-enter this group.
+        let kept = 0;
+        const removed: AnyGlassInstance[] = [];
+        for (const [element, instance] of trackedByElement) {
+            if (queryRoot?.contains(element)) {
+                markAncestors(element);
+                instances[kept++] = instance;
+            } else {
+                trackedByElement.delete(element);
+                removed.push(instance);
+            }
+        }
+        instances.length = kept;
+        destroyAll(removed, releaseWatched);
     };
 
     if (currentOptions.observe && queryRoot && typeof MutationObserver === "function") {
-        const observeTarget: Node | null = isDocumentNode(queryRoot)
-            ? queryRoot.body ?? queryRoot.documentElement
-            : queryRoot;
-
-        if (observeTarget) {
-            observer = new MutationObserver((records) => {
-                if (destroyed) return;
-                const newlyAdded: HTMLElement[] = [];
-                const seenAdded = new Set<HTMLElement>();
-                let hadRemovals = false;
-
-                for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
-                    const record = records[recordIndex]!;
-                    if (record.removedNodes.length > 0) {
-                        hadRemovals = true;
-                    }
-                    for (let nodeIndex = 0; nodeIndex < record.addedNodes.length; nodeIndex += 1) {
-                        const addedNode = record.addedNodes[nodeIndex];
-                        if (!isHtmlElement(addedNode) || isInternalGlassSubElement(addedNode)) {
-                            continue;
+        // A selector containing :scope must always resolve against the original root.
+        const scoped = /:scope\b/i.test(selector);
+        observer = new MutationObserver((records) => {
+            if (destroyed) return;
+            const additions = new Map<Element, number>();
+            for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+                const record = records[recordIndex]!;
+                if (!checkAll && trackedByElement.size) {
+                    for (const removed of record.removedNodes) {
+                        if (memberAncestors.has(removed)) {
+                            checkAll = true;
+                            break;
                         }
-                        if (
-                            !seenAdded.has(addedNode) &&
-                            !trackedByElement.has(addedNode) &&
-                            addedNode.matches(selector)
-                        ) {
-                            seenAdded.add(addedNode);
-                            newlyAdded.push(addedNode);
-                        }
-                        const descendants = addedNode.querySelectorAll(selector);
-                        for (let descIndex = 0; descIndex < descendants.length; descIndex += 1) {
-                            const descendant = descendants[descIndex];
-                            if (
-                                isHtmlElement(descendant) &&
-                                !isInternalGlassSubElement(descendant) &&
-                                !seenAdded.has(descendant) &&
-                                !trackedByElement.has(descendant)
-                            ) {
-                                seenAdded.add(descendant);
-                                newlyAdded.push(descendant);
-                            }
-                        }
+                        if (trackedByElement.has(removed as HTMLElement)) movedMembers.add(removed as HTMLElement);
                     }
                 }
-
-                if (newlyAdded.length > 0) {
-                    attachElements(newlyAdded);
-                }
-                if (hadRemovals && !disconnectCheckQueued && trackedByElement.size > 0) {
-                    disconnectCheckQueued = true;
-                    if (typeof queueMicrotask === "function") {
-                        queueMicrotask(pruneDisconnectedElements);
-                    } else {
-                        void Promise.resolve().then(pruneDisconnectedElements);
+                for (const node of record.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    const element = node as Element;
+                    if (!additions.has(element) && !isInternalGlassSubElement(element)) {
+                        additions.set(element, additions.size);
                     }
                 }
-            });
-            observer.observe(observeTarget, { childList: true, subtree: true });
+            }
+
+            // Queue before mounting additions so a failed mount cannot skip cleanup.
+            if ((checkAll || movedMembers.size) && !disconnectCheckQueued) {
+                disconnectCheckQueued = true;
+                if (typeof queueMicrotask === "function") {
+                    queueMicrotask(pruneDisconnectedElements);
+                } else {
+                    void Promise.resolve().then(pruneDisconnectedElements);
+                }
+            }
+            if (!additions.size) return;
+
+            // Query only outermost additions, even when children were inserted
+            // first. Attribute each match to its earliest covering record so
+            // inside-out moves retain discovery order. Cache shared paths.
+            const coverage = new Map<Element, number>();
+            const path: Element[] = [];
+            const firstCover = (node: Element | null): number => {
+                while (node && node !== queryRoot && !coverage.has(node)) {
+                    path.push(node);
+                    node = node.parentElement;
+                }
+                let first = (node && coverage.get(node)) ?? Infinity;
+                while (path.length) {
+                    const current = path.pop()!;
+                    first = Math.min(first, additions.get(current) ?? Infinity);
+                    coverage.set(current, first);
+                }
+                return first;
+            };
+            let scopedMatches: Set<HTMLElement> | undefined;
+            const batches: HTMLElement[][] = [];
+            const collect = (element: Element): void => {
+                if (!isHtmlElement(element) || isInternalGlassSubElement(element) ||
+                    stillTracked(element) || (scopedMatches && !scopedMatches.has(element))) return;
+                const index = additions.size === 1 ? 0 : firstCover(element);
+                (batches[index] ??= []).push(element);
+            };
+            for (const element of additions.keys()) {
+                if (additions.size > 1 && firstCover(element.parentElement) !== Infinity) continue;
+                if (!queryRoot.contains(element)) continue;
+                if (scoped) scopedMatches ??= new Set(queryMatchingElements(selector, queryRoot));
+                if (isHtmlElement(element) && !stillTracked(element) &&
+                    (scoped || element.matches(selector))) collect(element);
+                if (element.childElementCount) {
+                    for (const child of element.querySelectorAll(scoped ? "*" : selector)) collect(child);
+                }
+            }
+            if (batches.length) attachElements(batches.length === 1 ? batches[0]! : batches.flat());
+        });
+        observer.observe(queryRoot, { childList: true, subtree: true });
+    }
+
+    // Initial mount callbacks can add or remove matches before the group returns.
+    if (queryRoot) {
+        try {
+            attachElements(queryMatchingElements(selector, queryRoot));
+        } catch (error) {
+            observer?.disconnect();
+            throw error;
         }
     }
 
@@ -963,11 +1169,12 @@ function createSelectorGlassGroup(
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            const release = observer ? releaseWatched : undefined;
             observer?.disconnect();
             observer = null;
-            forEachInstance((inst) => inst.destroy());
+            movedMembers.clear();
             trackedByElement.clear();
-            instances.length = 0;
+            destroyAll(instances.splice(0), release);
         },
     };
 }
@@ -987,10 +1194,7 @@ function createIterableGlassGroup(
         ensureGlassStyles(undefined, { nonce: options.styleNonce });
     }
 
-    const instances: AnyGlassInstance[] = new Array(prepared.length);
-    for (let index = 0; index < prepared.length; index += 1) {
-        instances[index] = commitGlassApplication(prepared[index]!, options);
-    }
+    const instances = commitGroup(prepared, options);
 
     let destroyed = false;
 
@@ -1022,8 +1226,7 @@ function createIterableGlassGroup(
         destroy() {
             if (destroyed) return;
             destroyed = true;
-            forEachInstance((inst) => inst.destroy());
-            instances.length = 0;
+            destroyAll(instances.splice(0));
         },
     };
 }
@@ -1084,11 +1287,11 @@ function glassEffectImpl(
         | null,
     options: AnyGlassEffectOptions = {},
 ): AnyGlassInstance | LiquidGlassGroup {
-    if (target === undefined) {
+    if (arguments.length === 0) {
         return createSelectorGlassGroup(DEFAULT_GLASS_EFFECT_SELECTOR, options);
     }
 
-    if (target === null) {
+    if (target == null) {
         if (options.injectStyles !== false) {
             ensureGlassStyles(undefined, { nonce: options.styleNonce });
         }

@@ -138,13 +138,8 @@ function updateGlassPart(
 }
 
 function resolveItemValue(item: HTMLElement, index: number): string {
-    const attrValue =
-        item.dataset.switchValue ??
-        item.dataset.value ??
-        item.getAttribute("data-value");
-    if (attrValue && attrValue.length > 0) {
-        return attrValue;
-    }
+    const attrValue = item.dataset.switchValue || item.dataset.value;
+    if (attrValue) return attrValue;
     const textValue = item.textContent?.trim();
     if (textValue && textValue.length > 0) {
         return textValue;
@@ -220,7 +215,9 @@ function interpolateGliderWidth(posPx: number, spatialAnchors: SwitchItemAnchor[
 
 function isItemDisabled(el?: HTMLElement | null): boolean {
     if (!el) return false;
-    if ((el as HTMLButtonElement).disabled === true || el.hasAttribute("disabled")) return true;
+    // Native :disabled includes disabled fieldsets and the first legend exception.
+    if (el.hasAttribute("disabled")) return true;
+    if ("form" in el ? el.matches(":disabled") : (el as HTMLButtonElement).disabled === true) return true;
     const className = el.className;
     if (
         typeof className === "string" &&
@@ -305,21 +302,36 @@ function findClosestAnchorIndex(
     return fallbackIndex;
 }
 
+function saveInlineStyles(element: HTMLElement, properties: string[]): () => void {
+    const { style } = element;
+    const saved = properties.map((name) => ({
+        name,
+        value: style.getPropertyValue(name),
+        priority: style.getPropertyPriority(name),
+    }));
+    return () => {
+        for (const { name, value, priority } of saved) {
+            if (value) style.setProperty(name, value, priority);
+            else style.removeProperty(name);
+        }
+    };
+}
+
 export function createGlassSwitch(
     element: HTMLElement,
     options: LiquidGlassSwitchOptions = {},
 ): LiquidGlassSwitchInstance {
+    let itemSelector = options.itemSelector ?? DEFAULT_ITEM_SELECTOR;
+    // Let the browser reject malformed selectors before installing either controller.
+    if (itemSelector !== DEFAULT_ITEM_SELECTOR) element.querySelector(itemSelector);
     if (options.injectStyles !== false) {
         ensureGlassStyles(element, { nonce: options.styleNonce });
     }
-    element.classList.add("lg-switch");
+    const hadSwitchClass = element.classList.contains("lg-switch");
+    const restoreSweep = saveInlineStyles(element, ["--sweep"]);
     const assignedRole = !element.getAttribute("role");
-    if (assignedRole) {
-        element.setAttribute("role", "tablist");
-    }
     const originalAriaOrientation = element.getAttribute("aria-orientation");
 
-    let itemSelector = options.itemSelector ?? DEFAULT_ITEM_SELECTOR;
     let isVertical = options.orientation === "vertical";
     const syncOrientationAttribute = (): void => {
         if (isVertical) {
@@ -330,28 +342,20 @@ export function createGlassSwitch(
             element.setAttribute("aria-orientation", "horizontal");
         }
     };
-    syncOrientationAttribute();
 
     const ownerDoc = element.ownerDocument ?? document;
     const existingTrack = element.querySelector<HTMLElement>(":scope > .lg-switch-track");
     const createdTrack = !existingTrack;
     const trackEl: HTMLElement = existingTrack ?? ownerDoc.createElement("span");
-    trackEl.classList.add("lg-switch-track");
-    if (createdTrack) {
-        trackEl.setAttribute("aria-hidden", "true");
-        element.prepend(trackEl);
-    }
-
     const existingGlider =
         options.gliderElement ??
         element.querySelector<HTMLElement>(":scope > .lg-switch-glider");
     const createdGlider = !existingGlider;
     const gliderEl: HTMLElement = existingGlider ?? ownerDoc.createElement("span");
-    gliderEl.classList.add("lg-switch-glider");
-    if (createdGlider) {
-        gliderEl.setAttribute("aria-hidden", "true");
-        element.prepend(gliderEl);
-    }
+    const hadGliderClass = gliderEl.classList.contains("lg-switch-glider");
+    const restoreGliderStyles = existingGlider && saveInlineStyles(existingGlider, [
+        "--p", "transform", "width", "height", "left", "top", "opacity",
+    ]);
 
     let onChangeCallback = options.onChange;
     let userOnEngineChange = options.onEngineChange;
@@ -359,23 +363,25 @@ export function createGlassSwitch(
     let isGliderHighlightActive = false;
     let appliedGliderHighlight: number | null = null;
     let syncingGliderHighlight = false;
-    let gliderGlassRef: (LiquidGlassInstance & { refreshMotion(sceneChanged?: boolean): void }) | null = null;
+    let trackGlass: LiquidGlassInstance;
+    let gliderGlass: ReturnType<typeof createLiquidGlassController>;
 
     function syncGliderHighlightForEngine(engine: GlassEngine): void {
-        if (!gliderGlassRef || syncingGliderHighlight) return;
+        if (!gliderGlass || syncingGliderHighlight) return;
         const baseHighlight = gliderOptions.highlight ?? 0.62;
         const desiredHighlight = engine === "webgl" && !isGliderHighlightActive ? 0 : baseHighlight;
         if (appliedGliderHighlight === desiredHighlight) return;
         appliedGliderHighlight = desiredHighlight;
         syncingGliderHighlight = true;
         try {
-            gliderGlassRef.update({ highlight: desiredHighlight });
+            gliderGlass.update({ highlight: desiredHighlight });
         } finally {
             syncingGliderHighlight = false;
         }
     }
 
     function syncGlassAttribute(nextEngine: GlassEngine): void {
+        if (isDestroyed) return;
         if (nextEngine === "css") {
             element.removeAttribute("data-lg-switch-glass");
         } else {
@@ -424,11 +430,6 @@ export function createGlassSwitch(
 
     let trackOptions = resolvePartOptions(false);
     let gliderOptions = resolvePartOptions(true);
-    const trackGlass: LiquidGlassInstance = createLiquidGlass(element, trackOptions);
-    const gliderGlass = createLiquidGlassController(gliderEl, gliderOptions);
-    gliderGlassRef = gliderGlass;
-    appliedGliderHighlight = gliderOptions.highlight ?? 0.62;
-    syncGlassAttribute(gliderGlass.engine);
 
     function syncGliderWebglHighlight(active: boolean): void {
         if (isGliderHighlightActive === active) return;
@@ -437,6 +438,7 @@ export function createGlassSwitch(
     }
 
     const { reducedMotionQuery } = getMediaQueries();
+    const isMotionReduced = () => gliderEl.hasAttribute("data-lg-lite") || Boolean(reducedMotionQuery?.matches);
 
     let lastPropagatorDt = -1;
     let lastPropagatorSlot = -1;
@@ -474,10 +476,16 @@ export function createGlassSwitch(
 
     let anchors: SwitchItemAnchor[] = [];
     let spatialAnchors: SwitchItemAnchor[] = [];
+    let enabledAnchors: SwitchItemAnchor[] = [];
+    let enabledSpatialAnchors: SwitchItemAnchor[] = [];
     const anchorByElement = new Map<HTMLElement, SwitchItemAnchor>();
     const anchorIndexByValue = new Map<string, number>();
     const itemResizeSubscriptions = new Map<HTMLElement, () => void>();
-    const managedAriaByElement = new WeakMap<HTMLElement, "aria-selected" | "aria-pressed">();
+    const managedSelection = new WeakMap<HTMLElement, {
+        wasActive: boolean;
+        attribute: "aria-selected" | "aria-pressed" | null;
+        originalValue: string | null;
+    }>();
     let layoutRefreshRaf: number | null = null;
     let layoutChangedWhilePressed = false;
     let currentIndex = 0;
@@ -532,12 +540,19 @@ export function createGlassSwitch(
         return element.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
     }
 
+    function restoreSelectionAttribute(item: HTMLElement, attribute: string, value: string | null): void {
+        if (value === null) item.removeAttribute(attribute);
+        else item.setAttribute(attribute, value);
+    }
+
     function clearAnchorState(anchor: SwitchItemAnchor): void {
-        anchor.element.classList.remove("active");
-        const managedAriaAttr = managedAriaByElement.get(anchor.element);
-        if (managedAriaAttr) {
-            anchor.element.removeAttribute(managedAriaAttr);
-            managedAriaByElement.delete(anchor.element);
+        const selection = managedSelection.get(anchor.element);
+        if (selection) {
+            anchor.element.classList.toggle("active", selection.wasActive);
+            if (selection.attribute) {
+                restoreSelectionAttribute(anchor.element, selection.attribute, selection.originalValue);
+            }
+            managedSelection.delete(anchor.element);
         }
         anchor.element.style.removeProperty("--lg-switch-coverage");
         anchor.element.style.removeProperty("--lg-switch-hit-start");
@@ -563,6 +578,9 @@ export function createGlassSwitch(
     }
 
     function measureAnchors(): void {
+        // A full measurement includes any DOM changes awaiting observer delivery.
+        switchMutationObserver?.takeRecords();
+        if (switchMutationObserver && enclosingFieldsetsChanged()) observeSwitchMutations();
         const previousSelection = anchors[currentIndex]?.element;
         const rawNodeList = element.querySelectorAll<HTMLElement>(itemSelector);
         const candidateSet = new Set<HTMLElement>();
@@ -591,9 +609,10 @@ export function createGlassSwitch(
             if (isNested) continue;
             candidateSet.add(candidate);
             candidates.push(candidate);
+            if (hasLayoutGeometry) continue;
             const extent = isVertical ? candidate.offsetHeight : candidate.offsetWidth;
             const coord = isVertical ? candidate.offsetTop : candidate.offsetLeft;
-            if (!hasLayoutGeometry && (extent > 0 || coord > 0)) {
+            if (extent > 0 || coord > 0) {
                 hasLayoutGeometry = true;
             }
         }
@@ -632,6 +651,8 @@ export function createGlassSwitch(
             anchorIndexByValue.clear();
             anchors = [];
             spatialAnchors = [];
+            enabledAnchors = [];
+            enabledSpatialAnchors = [];
             currentIndex = 0;
             targetPosX = 0;
             baseOffsetLeft = CONTAINER_PADDING_PX;
@@ -650,7 +671,7 @@ export function createGlassSwitch(
         baseOffsetLeft = hasLayoutGeometry ? firstOffset : CONTAINER_PADDING_PX;
 
         const nextAnchors = new Array<SwitchItemAnchor>(candidates.length);
-        let firstEnabledIndex = -1;
+        enabledAnchors = [];
         let isMonotonicLeft = true;
         let previousLeft = -Infinity;
 
@@ -745,9 +766,7 @@ export function createGlassSwitch(
                 lastLitState: sameLabelEl ? prevAnchor.lastLitState : -1,
             };
             nextAnchors[idx] = anchor;
-            if (firstEnabledIndex === -1 && !isItemDisabled(item)) {
-                firstEnabledIndex = idx;
-            }
+            if (!isItemDisabled(item)) enabledAnchors.push(anchor);
             if (resolvedLeft < previousLeft) {
                 isMonotonicLeft = false;
             }
@@ -786,13 +805,19 @@ export function createGlassSwitch(
             }
         }
 
-        if (isItemDisabled(anchors[currentIndex]!.element) && firstEnabledIndex >= 0) {
-            currentIndex = firstEnabledIndex;
+        if (isItemDisabled(anchors[currentIndex]!.element) && enabledAnchors.length > 0) {
+            currentIndex = enabledAnchors[0]!.index;
         }
+
+        // Reconcile membership and role changes even while a frame is pending.
+        for (const anchor of anchors) syncSelectionAria(anchor);
 
         spatialAnchors = isMonotonicLeft
             ? anchors
             : [...anchors].sort((first, second) => first.left - second.left);
+        enabledSpatialAnchors = isMonotonicLeft
+            ? enabledAnchors
+            : [...enabledAnchors].sort((first, second) => first.left - second.left);
         if (hasLayoutGeometry) {
             anchorsDirty = false;
         }
@@ -835,19 +860,23 @@ export function createGlassSwitch(
         return null;
     }
 
-    function setHighlightSelection(anchor: SwitchItemAnchor | undefined, active: boolean): void {
-        if (!anchor) return;
+    function syncSelectionAria(anchor: SwitchItemAnchor): void {
         const item = anchor.element;
-        item.classList.toggle("active", active);
         const desiredAttr = resolveManagedAriaAttribute(item);
-        const previousAttr = managedAriaByElement.get(item);
-        if (previousAttr && previousAttr !== desiredAttr) {
-            item.removeAttribute(previousAttr);
-            managedAriaByElement.delete(item);
+        const previous = managedSelection.get(item);
+        if (previous?.attribute !== desiredAttr) {
+            if (previous?.attribute) {
+                restoreSelectionAttribute(item, previous.attribute, previous.originalValue);
+            }
+            managedSelection.set(item, {
+                wasActive: previous?.wasActive ?? item.classList.contains("active"),
+                attribute: desiredAttr,
+                originalValue: desiredAttr && item.getAttribute(desiredAttr),
+            });
         }
-        if (desiredAttr) {
-            item.setAttribute(desiredAttr, active ? "true" : "false");
-            managedAriaByElement.set(item, desiredAttr);
+        const selected = anchor.index === currentIndex ? "true" : "false";
+        if (desiredAttr && item.getAttribute(desiredAttr) !== selected) {
+            item.setAttribute(desiredAttr, selected);
         }
     }
 
@@ -873,17 +902,18 @@ export function createGlassSwitch(
             element.style.setProperty("--sweep", `${(sweepQuant * 0.1).toFixed(1)}%`);
         }
 
-        const closestIndex = findClosestAnchorIndex(visualPosX, spatialAnchors, anchors, currentIndex);
+        const closestIndex = closestEnabledIndex(visualPosX);
         if (lastHighlightIndex === -1) {
             for (let idx = 0; idx < anchors.length; idx += 1) {
-                setHighlightSelection(anchors[idx], idx === closestIndex);
+                anchors[idx]!.element.classList.toggle("active", idx === closestIndex);
             }
         } else if (closestIndex !== lastHighlightIndex) {
-            setHighlightSelection(anchors[lastHighlightIndex], false);
-            setHighlightSelection(anchors[closestIndex], true);
+            anchors[lastHighlightIndex]!.element.classList.remove("active");
+            anchors[closestIndex]!.element.classList.add("active");
         }
         lastHighlightIndex = closestIndex;
 
+        if (!force && gliderEl.hasAttribute("data-lg-lite")) return;
         const hasLiquidGlass = gliderGlass.engine !== "css";
         const effectiveScaleX = Math.max(0.5, visualScaleX);
         const gliderCenter = visualPosX + visualWidth * 0.5;
@@ -1071,7 +1101,7 @@ export function createGlassSwitch(
     }
 
     function renderGliderTransform(forceWidth = false): void {
-        if (anchors.length === 0) {
+        if (isDestroyed || anchors.length === 0) {
             return;
         }
 
@@ -1090,7 +1120,7 @@ export function createGlassSwitch(
             }
         }
 
-        const rawVel = reducedMotionQuery?.matches ? 0 : isDragging ? smoothedDragVel : velX * 0.001;
+        const rawVel = isMotionReduced() ? 0 : isDragging ? smoothedDragVel : velX * 0.001;
         const speedMs = Math.abs(rawVel);
         const direction = rawVel > 0 ? 1 : rawVel < 0 ? -1 : 0;
         const stepSpan =
@@ -1123,6 +1153,7 @@ export function createGlassSwitch(
 
         if (
             forceWidth ||
+            lastHighlightIndex === -1 ||
             widthChanged ||
             txQuant !== lastTxQuant ||
             sxQuant !== lastSxQuant ||
@@ -1138,7 +1169,7 @@ export function createGlassSwitch(
                 ? `translate3d(0, ${translatePx}px, 0) scale(${curSy}, ${curSx})`
                 : `translate3d(${translatePx}px, 0, 0) scale(${curSx}, ${curSy})`;
             syncVisualHighlight(tx, widthPx, scaleX, forceWidth);
-            if (gliderGlass.engine === "webgl") {
+            if (gliderGlass.engine === "webgl" || gliderGlass.engine === "lite") {
                 gliderGlass.refreshMotion();
             } else if (forceWidth || widthChanged) {
                 gliderGlass.refresh();
@@ -1256,7 +1287,7 @@ export function createGlassSwitch(
     }
 
     function onReducedMotionChange(): void {
-        if (!reducedMotionQuery?.matches) return;
+        if (!isMotionReduced()) return;
         holdSwellUntil = 0;
         targetSwell = 1;
         settleGlider();
@@ -1275,7 +1306,7 @@ export function createGlassSwitch(
             return;
         }
 
-        if (reducedMotionQuery?.matches) {
+        if (isMotionReduced()) {
             onReducedMotionChange();
             return;
         }
@@ -1303,7 +1334,7 @@ export function createGlassSwitch(
         if (isDestroyed || anchors.length === 0) {
             return;
         }
-        if (reducedMotionQuery?.matches) {
+        if (isMotionReduced()) {
             onReducedMotionChange();
             return;
         }
@@ -1335,11 +1366,17 @@ export function createGlassSwitch(
         const boundedIndex = Math.max(0, Math.min(anchors.length - 1, nextIndex));
         const previousIndex = currentIndex;
         currentIndex = boundedIndex;
-        pendingWantedValue = undefined;
+        // A cancelled gesture settles silently without superseding a pending value.
+        if (emitChange) pendingWantedValue = undefined;
         const targetAnchor = anchors[boundedIndex]!;
         targetPosX = targetAnchor.left;
+        // Only the visual highlight follows the glider through intermediate items.
+        if (boundedIndex !== previousIndex) {
+            syncSelectionAria(anchors[previousIndex]!);
+            syncSelectionAria(targetAnchor);
+        }
 
-        if (!animate || reducedMotionQuery?.matches) {
+        if (!animate || isMotionReduced()) {
             holdSwellUntil = 0;
             settleGlider();
         } else {
@@ -1394,7 +1431,7 @@ export function createGlassSwitch(
         preventClickUntil = 0;
 
         measureAnchors();
-        if (anchors.length === 0) {
+        if (enabledAnchors.length === 0) {
             return;
         }
 
@@ -1420,7 +1457,7 @@ export function createGlassSwitch(
         element.classList.add("is-pressed");
         syncGliderWebglHighlight(true);
 
-        if (!reducedMotionQuery?.matches) {
+        if (!isMotionReduced()) {
             targetSwell = event.pointerType === "touch" || event.pointerType === "pen" ? SWELL_PEAK : MOUSE_SWELL;
             holdSwellUntil = 0;
             startLoop();
@@ -1487,7 +1524,7 @@ export function createGlassSwitch(
             posX = rawPos;
             targetPosX = rawPos;
             renderGliderTransform();
-            if (!rafId && !reducedMotionQuery?.matches) startLoop();
+            if (!rafId && !isMotionReduced()) startLoop();
         }
     }
 
@@ -1520,7 +1557,7 @@ export function createGlassSwitch(
         isPointerDown = false;
         element.classList.remove("is-pressed");
         syncGliderWebglHighlight(false);
-        if (layoutChangedWhilePressed) {
+        if (layoutChangedWhilePressed || hasPendingMutations()) {
             layoutChangedWhilePressed = false;
             measureAnchors();
         }
@@ -1545,11 +1582,18 @@ export function createGlassSwitch(
             const releaseVel = Math.max(-3.0, Math.min(3.0, rawReleaseVel));
 
             const projectedPosX = posX + releaseVel * 1000 * 0.12;
-            const nextIndex = findClosestAnchorIndex(projectedPosX, spatialAnchors, anchors, currentIndex);
-
-            velX = releaseVel * 1000;
+            const nextIndex = closestEnabledIndex(projectedPosX);
             targetSwell = 1.0;
             holdSwellUntil = 0;
+
+            // With no enabled destination, settle like a cancellation. A pending
+            // controlled value must survive until its item becomes available.
+            if (anchors.length === 0 || isItemDisabled(anchors[nextIndex]!.element)) {
+                commitActiveIndex(currentIndex, true, false);
+                return;
+            }
+
+            velX = releaseVel * 1000;
             velWobble += Math.abs(releaseVel) * 0.12;
 
             commitActiveIndex(nextIndex, true, true, false);
@@ -1571,10 +1615,12 @@ export function createGlassSwitch(
         if (!isPointerDown) {
             return;
         }
+        // An item's implicit touch capture is lost when the switch takes over the drag.
+        if (event?.type === "lostpointercapture" && event.target !== element) return;
         if (event && activePointerId !== -1 && event.pointerId !== activePointerId) {
             return;
         }
-        const needsMeasure = layoutChangedWhilePressed;
+        const needsMeasure = layoutChangedWhilePressed || hasPendingMutations();
         cancelActivePointerGesture();
         if (needsMeasure) {
             measureAnchors();
@@ -1587,6 +1633,14 @@ export function createGlassSwitch(
     }
 
     function handleContainerClick(event: MouseEvent): void {
+        // Keyboard and programmatic clicks can carry a negative pointer ID.
+        if (
+            isPointerDown && activePointerId >= 0 && "pointerId" in event &&
+            typeof event.pointerId === "number" && event.pointerId >= 0 && event.pointerId !== activePointerId
+        ) {
+            event.preventDefault();
+            return;
+        }
         if (performance.now() < preventClickUntil) {
             preventClickUntil = 0;
             event.preventDefault();
@@ -1599,9 +1653,7 @@ export function createGlassSwitch(
             return;
         }
 
-        if (anchorsDirty || anchors.length === 0) {
-            measureAnchors();
-        }
+        ensureCurrentAnchors();
 
         let matchedAnchor = resolveHitAnchor(eventTarget);
         if (!matchedAnchor) {
@@ -1623,7 +1675,25 @@ export function createGlassSwitch(
         commitActiveIndex(matchedIndex, true, true, true);
     }
 
+    function closestEnabledIndex(position: number): number {
+        // Without observation or during deferred layout, check disabled state live.
+        const candidates = switchMutationObserver && !layoutChangedWhilePressed
+            ? enabledSpatialAnchors : spatialAnchors;
+        return findClosestAnchorIndex(position, candidates, anchors, currentIndex);
+    }
+
     function findEnabledAnchorIndex(startIndex: number, step: 1 | -1): number {
+        if (switchMutationObserver) {
+            let low = 0;
+            let high = enabledAnchors.length;
+            const boundary = step === 1 ? startIndex : startIndex + 1;
+            while (low < high) {
+                const mid = (low + high) >> 1;
+                if (enabledAnchors[mid]!.index < boundary) low = mid + 1;
+                else high = mid;
+            }
+            return enabledAnchors[step === 1 ? low : low - 1]?.index ?? -1;
+        }
         for (let idx = startIndex; idx >= 0 && idx < anchors.length; idx += step) {
             if (!isItemDisabled(anchors[idx]!.element)) {
                 return idx;
@@ -1650,9 +1720,7 @@ export function createGlassSwitch(
             return;
         }
         preventClickUntil = 0;
-        if (anchorsDirty || anchors.length === 0) {
-            measureAnchors();
-        }
+        ensureCurrentAnchors();
         if (anchors.length === 0) {
             return;
         }
@@ -1693,7 +1761,13 @@ export function createGlassSwitch(
             cancelActivePointerGesture();
         }
         commitActiveIndex(targetIndex, true, true, true);
-        anchors[targetIndex]?.element.focus();
+        // onChange can reorder or disable items before the observer runs.
+        if (isDestroyed) return;
+        if (hasPendingMutations()) refreshAnchorLayout();
+        const selected = anchors[currentIndex];
+        if (selected && (switchMutationObserver ? enabledAnchors.length > 0 : !isItemDisabled(selected.element))) {
+            selected.element.focus();
+        }
     }
 
     function syncHostClasses(): void {
@@ -1712,22 +1786,6 @@ export function createGlassSwitch(
     }
 
     let anchorsDirty = true;
-    measureAnchors();
-
-    isSwitchInitialized = true;
-    if (anchors.length > 0) {
-        posX = anchors[currentIndex]!.left;
-        targetPosX = posX;
-        gliderEl.style.setProperty("--p", "0.000");
-        renderGliderTransform(true);
-    }
-
-    const unregisterRuntimeClassSync = registerGlassRuntimeClassSync(element, syncHostClasses);
-    element.addEventListener("pointerdown", handlePointerDown);
-    element.addEventListener("lostpointercapture", handlePointerCancel);
-    element.addEventListener("click", handleContainerClick);
-    element.addEventListener("keydown", handleKeyDown);
-    reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
 
     function refreshAnchorLayout(): void {
         if (isDestroyed) return;
@@ -1762,53 +1820,126 @@ export function createGlassSwitch(
         });
     }
 
-    const unobserveSwitchResize = observeSharedElementResize(element, scheduleLayoutRefresh);
-
+    let unregisterRuntimeClassSync: (() => void) | undefined;
+    let unobserveSwitchResize: (() => void) | undefined;
     let switchMutationObserver: MutationObserver | null = null;
-    if (typeof MutationObserver === "function") {
-        const isInternalNode = (node: Node): boolean => {
-            if (node === gliderEl || node === trackEl) return true;
-            if (node instanceof HTMLElement) {
-                return node.classList.contains("lg-switch-glider") || node.classList.contains("lg-switch-track");
-            }
-            return false;
-        };
-        const hasExternalNode = (nodes: NodeList): boolean => {
-            for (let idx = 0; idx < nodes.length; idx += 1) {
-                if (!isInternalNode(nodes[idx]!)) return true;
-            }
-            return false;
-        };
-        switchMutationObserver = new MutationObserver((records) => {
-            if (isDestroyed) return;
-            let relevant = false;
-            for (const record of records) {
-                if (record.type === "attributes") {
-                    if (record.target !== element && !isInternalNode(record.target)) {
-                        relevant = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (
-                    record.type === "childList" &&
-                    (hasExternalNode(record.addedNodes) || hasExternalNode(record.removedNodes))
-                ) {
-                    relevant = true;
-                    break;
-                }
-            }
-            if (relevant) {
+    const enclosingFieldsets: HTMLElement[] = [];
+
+    // Reparenting the entire switch need not produce any records in its subtree.
+    function enclosingFieldsetsChanged(): boolean {
+        let index = 0;
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+            if (parent.localName === "fieldset" && enclosingFieldsets[index++] !== parent) return true;
+        }
+        return index !== enclosingFieldsets.length;
+    }
+
+    function relevantMutation(record: MutationRecord): boolean {
+        const target = record.target;
+        if (gliderEl.contains(target) || trackEl.contains(target)) return false;
+        if (record.type === "childList" || record.type === "characterData") return true;
+        if (target === element) return record.attributeName === "role" || record.attributeName === "disabled";
+        if (record.attributeName !== "class") return true;
+        // The glider toggles active as it crosses tabs. Ignore only that token.
+        const withoutActive = (value: string | null) =>
+            (value ?? "").split(/\s+/).filter(token => token && token !== "active").join(" ");
+        return withoutActive(record.oldValue) !== withoutActive((target as Element).getAttribute("class"));
+    }
+
+    function hasPendingMutations(): boolean {
+        return switchMutationObserver !== null &&
+            (switchMutationObserver.takeRecords().some(relevantMutation) || enclosingFieldsetsChanged());
+    }
+
+    function ensureCurrentAnchors(): void {
+        const pending = hasPendingMutations();
+        if (pending && !isPointerDown) {
+            refreshAnchorLayout();
+        } else if (pending || anchorsDirty || anchors.length === 0) {
+            measureAnchors();
+        }
+    }
+
+    function observeSwitchMutations(): void {
+        if (typeof MutationObserver !== "function") return;
+        switchMutationObserver?.disconnect();
+        switchMutationObserver ??= new MutationObserver((records) => {
+            if (!isDestroyed && records.some(relevantMutation)) {
                 anchorsDirty = true;
                 refreshAnchorLayout();
             }
         });
         switchMutationObserver.observe(element, {
             childList: true,
+            characterData: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ["disabled", "aria-disabled", "data-value", "data-switch-value", "value"],
+            attributeOldValue: true,
+            attributeFilter: [
+                "disabled", "aria-disabled", "data-value", "data-switch-value", "value",
+                "class", "role", "data-switch-item", "hidden",
+            ],
         });
+        // A fieldset outside the switch can change which controls are enabled.
+        // Direct child changes can also change which legend is exempt.
+        enclosingFieldsets.length = 0;
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+            if (parent.localName === "fieldset") {
+                enclosingFieldsets.push(parent);
+                switchMutationObserver.observe(parent, { attributeFilter: ["disabled"], childList: true });
+            }
+        }
+    }
+
+    try {
+        element.classList.add("lg-switch");
+        if (assignedRole) {
+            element.setAttribute("role", "tablist");
+        }
+        syncOrientationAttribute();
+        trackEl.classList.add("lg-switch-track");
+        if (createdTrack) {
+            trackEl.setAttribute("aria-hidden", "true");
+            element.prepend(trackEl);
+        }
+
+        gliderEl.classList.add("lg-switch-glider");
+        if (createdGlider) {
+            gliderEl.setAttribute("aria-hidden", "true");
+            element.prepend(gliderEl);
+        }
+
+        trackGlass = createLiquidGlass(element, trackOptions);
+        gliderGlass = createLiquidGlassController(gliderEl, gliderOptions);
+        appliedGliderHighlight = gliderOptions.highlight ?? 0.62;
+        syncGlassAttribute(gliderGlass.engine);
+
+        measureAnchors();
+
+        isSwitchInitialized = true;
+        if (anchors.length > 0) {
+            posX = anchors[currentIndex]!.left;
+            targetPosX = posX;
+            gliderEl.style.setProperty("--p", "0.000");
+            renderGliderTransform(true);
+        }
+
+        unregisterRuntimeClassSync = registerGlassRuntimeClassSync(element, syncHostClasses);
+        element.addEventListener("pointerdown", handlePointerDown);
+        element.addEventListener("lostpointercapture", handlePointerCancel);
+        element.addEventListener("click", handleContainerClick);
+        element.addEventListener("keydown", handleKeyDown);
+        reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
+        unobserveSwitchResize = observeSharedElementResize(element, scheduleLayoutRefresh);
+        observeSwitchMutations();
+    } catch (error) {
+        // A failed mount never returns a handle to release the completed stages.
+        try {
+            destroy();
+        } catch (cleanupError) {
+            console.error("[LiquidGlass] Switch rollback failed", cleanupError);
+        }
+        throw error;
     }
 
     return {
@@ -1827,7 +1958,7 @@ export function createGlassSwitch(
         setValue(value: string, animate = true): void {
             if (isDestroyed) return;
             pendingWantedValue = undefined;
-            if (anchorsDirty || anchors.length === 0) measureAnchors();
+            ensureCurrentAnchors();
             const foundIndex = anchorIndexByValue.get(value);
             if (foundIndex !== undefined) {
                 if (!isItemDisabled(anchors[foundIndex]!.element)) {
@@ -1841,7 +1972,7 @@ export function createGlassSwitch(
         setActiveIndex(index: number, animate = true): void {
             if (isDestroyed || !Number.isFinite(index)) return;
             pendingWantedValue = undefined;
-            if (anchorsDirty || anchors.length === 0) measureAnchors();
+            ensureCurrentAnchors();
             if (anchors.length === 0) return;
             const boundedIndex = Math.max(0, Math.min(anchors.length - 1, Math.round(index)));
             if (isItemDisabled(anchors[boundedIndex]!.element)) return;
@@ -1850,6 +1981,10 @@ export function createGlassSwitch(
         },
         update(nextOptions: Partial<LiquidGlassSwitchOptions>): void {
             if (isDestroyed || Object.keys(nextOptions).length === 0) return;
+            const nextSelector = "itemSelector" in nextOptions
+                ? nextOptions.itemSelector ?? DEFAULT_ITEM_SELECTOR
+                : itemSelector;
+            if (nextSelector !== itemSelector) element.querySelector(nextSelector);
             switchOptions = { ...switchOptions, ...nextOptions };
             if ("onChange" in nextOptions) onChangeCallback = nextOptions.onChange;
             if ("onEngineChange" in nextOptions) userOnEngineChange = nextOptions.onEngineChange;
@@ -1874,30 +2009,22 @@ export function createGlassSwitch(
                     }
                 }
             }
-            if ("itemSelector" in nextOptions) {
-                const nextSelector = nextOptions.itemSelector ?? DEFAULT_ITEM_SELECTOR;
-                if (nextSelector !== itemSelector) {
-                    itemSelector = nextSelector;
-                    anchorsDirty = true;
-                    lastWidthQuant = -1;
-                    lastTxQuant = -999999;
-                    refreshAnchorLayout();
-                }
+            if (nextSelector !== itemSelector) {
+                itemSelector = nextSelector;
+                anchorsDirty = true;
+                lastWidthQuant = -1;
+                lastTxQuant = -999999;
+                refreshAnchorLayout();
             }
             if ("value" in nextOptions) pendingWantedValue = undefined;
             if (nextOptions.value !== undefined) {
-                if (anchorsDirty || anchors.length === 0) measureAnchors();
+                ensureCurrentAnchors();
                 const foundIndex = anchorIndexByValue.get(nextOptions.value);
-                if (foundIndex !== undefined) {
-                    if (
-                        !isItemDisabled(anchors[foundIndex]!.element) &&
-                        (foundIndex !== currentIndex || posX !== anchors[foundIndex]!.left || isPointerDown)
-                    ) {
-                        if (isPointerDown) cancelActivePointerGesture();
-                        commitActiveIndex(foundIndex, true, false, true);
-                    }
-                } else {
+                if (foundIndex === undefined || isItemDisabled(anchors[foundIndex]!.element)) {
                     pendingWantedValue = nextOptions.value;
+                } else if (foundIndex !== currentIndex || posX !== anchors[foundIndex]!.left || isPointerDown) {
+                    if (isPointerDown) cancelActivePointerGesture();
+                    commitActiveIndex(foundIndex, true, false, true);
                 }
             }
             if (
@@ -1976,67 +2103,69 @@ export function createGlassSwitch(
             syncGlassAttribute(gliderGlass.engine);
             renderGliderTransform(true);
         },
-        destroy(): void {
-            if (isDestroyed) return;
-            isDestroyed = true;
-            unregisterRuntimeClassSync();
-            stopLoop();
-            isPointerDown = false;
-            isDragging = false;
-            cleanupWindowPointerListeners();
-            releaseActivePointerCapture();
-            element.removeEventListener("pointerdown", handlePointerDown);
-            element.removeEventListener("lostpointercapture", handlePointerCancel);
-            element.removeEventListener("click", handleContainerClick);
-            element.removeEventListener("keydown", handleKeyDown);
-            reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
-            unobserveSwitchResize();
-            for (const unsubscribe of itemResizeSubscriptions.values()) unsubscribe();
-            itemResizeSubscriptions.clear();
-            if (layoutRefreshRaf !== null) {
-                if (typeof cancelAnimationFrame === "function") {
-                    cancelAnimationFrame(layoutRefreshRaf);
-                }
-                layoutRefreshRaf = null;
-            }
-            switchMutationObserver?.disconnect();
-            switchMutationObserver = null;
-            gliderGlass.destroy();
-            trackGlass.destroy();
-            if (createdGlider) {
-                gliderEl.remove();
-            } else {
-                gliderEl.style.removeProperty("--p");
-                gliderEl.style.removeProperty("transform");
-                gliderEl.style.removeProperty("width");
-                gliderEl.style.removeProperty("height");
-                gliderEl.style.removeProperty("left");
-                gliderEl.style.removeProperty("top");
-                gliderEl.style.removeProperty("opacity");
-            }
-            if (createdTrack) {
-                trackEl.remove();
-            }
-            if (assignedRole) {
-                element.removeAttribute("role");
-            }
-            if (originalAriaOrientation === null) {
-                element.removeAttribute("aria-orientation");
-            } else {
-                element.setAttribute("aria-orientation", originalAriaOrientation);
-            }
-            element.removeAttribute("data-lg-switch-orientation");
-            element.removeAttribute("data-lg-switch-glass");
-            element.classList.remove(
-                "lg-switch",
-                "is-pressed",
-                "is-dragging",
-                "is-animating",
-            );
-            element.style.removeProperty("--sweep");
-            for (const anchor of anchors) {
-                clearAnchorState(anchor);
-            }
-        },
+        destroy,
     };
+
+    function destroy(): void {
+        if (isDestroyed) return;
+        isDestroyed = true;
+        unregisterRuntimeClassSync?.();
+        stopLoop();
+        isPointerDown = false;
+        isDragging = false;
+        cleanupWindowPointerListeners();
+        releaseActivePointerCapture();
+        element.removeEventListener("pointerdown", handlePointerDown);
+        element.removeEventListener("lostpointercapture", handlePointerCancel);
+        element.removeEventListener("click", handleContainerClick);
+        element.removeEventListener("keydown", handleKeyDown);
+        reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
+        unobserveSwitchResize?.();
+        for (const unsubscribe of itemResizeSubscriptions.values()) unsubscribe();
+        itemResizeSubscriptions.clear();
+        if (layoutRefreshRaf !== null) {
+            if (typeof cancelAnimationFrame === "function") {
+                cancelAnimationFrame(layoutRefreshRaf);
+            }
+            layoutRefreshRaf = null;
+        }
+        switchMutationObserver?.disconnect();
+        switchMutationObserver = null;
+        enclosingFieldsets.length = 0;
+        // Releasing either WebGL slot can synchronously invoke a peer's callback.
+        let failure: { error: unknown } | undefined;
+        for (const layer of [gliderGlass, trackGlass]) {
+            try {
+                layer?.destroy();
+            } catch (error) {
+                failure ??= { error };
+            }
+        }
+        if (createdGlider) {
+            gliderEl.remove();
+        } else {
+            restoreGliderStyles?.();
+            if (!hadGliderClass) gliderEl.classList.remove("lg-switch-glider");
+        }
+        if (createdTrack) {
+            trackEl.remove();
+        }
+        if (assignedRole) {
+            element.removeAttribute("role");
+        }
+        if (originalAriaOrientation === null) {
+            element.removeAttribute("aria-orientation");
+        } else {
+            element.setAttribute("aria-orientation", originalAriaOrientation);
+        }
+        element.removeAttribute("data-lg-switch-orientation");
+        element.removeAttribute("data-lg-switch-glass");
+        if (!hadSwitchClass) element.classList.remove("lg-switch");
+        element.classList.remove("is-pressed", "is-dragging", "is-animating");
+        restoreSweep();
+        for (const anchor of anchors) {
+            clearAnchorState(anchor);
+        }
+        if (failure) throw failure.error;
+    }
 }

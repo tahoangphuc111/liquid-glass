@@ -56,7 +56,7 @@ function buildSwitchFixture(itemWidths: number[], values: string[]) {
     return { nav, items };
 }
 
-describe("Apple bottom navigation switch physics (createGlassSwitch)", () => {
+describe("Bottom navigation switch physics (createGlassSwitch)", () => {
     afterEach(() => {
         vi.restoreAllMocks();
         document.body.innerHTML = "";
@@ -419,6 +419,49 @@ describe("Apple bottom navigation switch physics (createGlassSwitch)", () => {
         switchInstance.destroy();
     });
 
+    it("keeps dragging when implicit touch capture transfers from an item to the switch", () => {
+        const { nav, items } = buildSwitchFixture([80, 80], ["a", "b"]);
+        const sw = createGlassSwitch(nav, { engine: "css" });
+        nav.setPointerCapture = vi.fn();
+        const touch = { pointerType: "touch", pointerId: 7 };
+        dispatchPointerEvent(items[0]!, "pointerdown", touch);
+        dispatchPointerEvent(window, "pointermove", { ...touch, clientX: 40 });
+        expect(nav.setPointerCapture).toHaveBeenCalledWith(7);
+        dispatchPointerEvent(items[0]!, "lostpointercapture", touch);
+        expect(nav.classList.contains("is-dragging")).toBe(true);
+        dispatchPointerEvent(nav, "lostpointercapture", touch);
+        expect(nav.classList.contains("is-pressed")).toBe(false);
+        sw.destroy();
+    });
+
+    it("applies a pending controlled value silently once its item becomes enabled", async () => {
+        const { nav, items } = buildSwitchFixture([80, 80], ["a", "b"]);
+        items[1]!.disabled = true;
+        const onChange = vi.fn();
+        const sw = createGlassSwitch(nav, { engine: "css", value: "a", onChange });
+        sw.update({ value: "b" });
+        expect(sw.value).toBe("a");
+        items[1]!.disabled = false;
+        await Promise.resolve();
+        expect(sw.value).toBe("b");
+        expect(items[1]!.getAttribute("aria-selected")).toBe("true");
+        expect(onChange).not.toHaveBeenCalled();
+        sw.destroy();
+    });
+
+    it("rejects malformed selectors before mutating the host or replacing the working selector", () => {
+        const { nav } = buildSwitchFixture([80, 80], ["a", "b"]);
+        const original = nav.outerHTML;
+        expect(() => createGlassSwitch(nav, { engine: "css", itemSelector: "[" })).toThrow();
+        expect(nav.outerHTML).toBe(original);
+        const sw = createGlassSwitch(nav, { engine: "css" });
+        expect(() => sw.update({ itemSelector: "[" })).toThrow();
+        sw.refresh();
+        sw.setValue("b", false);
+        expect(sw.value).toBe("b");
+        sw.destroy();
+    });
+
     it("isolates active drag pointer ID from secondary pointers", () => {
         const { nav } = buildSwitchFixture([100, 100, 100], ["one", "two", "three"]);
         const switchInstance = createGlassSwitch(nav, {
@@ -747,6 +790,27 @@ describe("Apple bottom navigation switch physics (createGlassSwitch)", () => {
         expect(switchInstance.value).toBe("tab2");
 
         switchInstance.destroy();
+    });
+
+    it("restores the author's switch class and custom glider styles on destroy", () => {
+        const { nav } = buildSwitchFixture([80, 80], ["a", "b"]);
+        nav.classList.add("lg-switch");
+        nav.style.setProperty("--sweep", "20%");
+        const glider = document.createElement("div");
+        glider.className = "marker";
+        glider.style.setProperty("width", "42px", "important");
+        glider.style.transform = "scale(2)";
+        nav.append(glider);
+        const sw = createGlassSwitch(nav, { engine: "css", gliderElement: glider });
+        glider.style.color = "red";
+        sw.destroy();
+        expect(nav.classList.contains("lg-switch")).toBe(true);
+        expect(nav.style.getPropertyValue("--sweep")).toBe("20%");
+        expect(glider.className).toBe("marker");
+        expect(glider.style.width).toBe("42px");
+        expect(glider.style.getPropertyPriority("width")).toBe("important");
+        expect(glider.style.transform).toBe("scale(2)");
+        expect(glider.style.color).toBe("red");
     });
 
     it("cleans up inline styles from custom glider element without removing it on destroy", () => {

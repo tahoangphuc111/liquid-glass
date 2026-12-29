@@ -1,3 +1,7 @@
+import { readDevicePixelRatio } from "./renderBudget.js";
+import { createLiteScene, findLiteBackground } from "./liteScene.js";
+import { releaseLiteSurface, syncLiteDensity, updateLiteSurface } from "./lite.js";
+import { materialFallback } from "./material.js";
 import { resolveRefractionBezel } from "./refractionBounds.js";
 import {
     formatCssFallbackFilter,
@@ -19,17 +23,22 @@ import {
 import {
     elementStateMap,
     isSvgElementActive,
-    onSvgEngineDowngrade,
     registerControllerOwnedElement,
     registerManagedElement,
     unregisterControllerOwnedElement,
     unregisterManagedElement,
+    updateManagedOptics,
 } from "./engine.js";
 import {
+    attachGlobalListeners,
     canUseSvgGlass,
+    checkIsChromium,
+    detachGlobalListeners,
     getMediaQueries,
     observeSharedElementResize,
+    observeElementVisibility,
     resolveGlassEngine,
+    shouldUseLiteGlass,
     subscribeBatteryChanges,
     subscribeSharedWindowScroll,
 } from "./observer.js";
@@ -40,14 +49,17 @@ import { computeLightTiltAngleDeg, ensureGlassStyles } from "./styles.js";
 import type {
     GlassConfig,
     GlassEngine,
+    GlassEngineMode,
     GlassLightTiltMode,
     LiquidGlassInstance,
     LiquidGlassOptions,
     SceneCaptureController,
 } from "./types.js";
+import { recordRenderDuration, subscribeRenderPressure } from "./telemetry.js";
 import { isWasmReady, onWasmReady } from "./wasm.js";
 import {
     acquireWebglSlot,
+    getWebglPoolStats,
     isWebglSlotOnStandby,
     releaseWebglSlot,
     updateWebglSlotVisibility,
@@ -60,11 +72,16 @@ const DEFAULT_DARK_GLIDER_TINT_RGB: [number, number, number] = [142 / 255, 142 /
 const PRESERVED_DATA_ATTRS = [
     "data-lg-surface",
     "data-lg-engine",
+    "data-lg-lite",
+    "data-lg-scene",
+    "data-lg-variant",
+    "data-lg-refracting",
     "data-lg-theme",
     "data-lg-pill",
     "data-lg-corner-style",
     "data-lg-refraction-axis",
     "data-lg-draggable",
+    "data-lg-drag-layer",
 ] as const;
 
 function formatRimOpacityCss(highlight: number | undefined): string | null {
@@ -81,81 +98,6 @@ function isDomElementLike(value: unknown): value is Element {
             (value as Node).nodeType === 1 &&
             typeof (value as Element).getBoundingClientRect === "function",
     );
-}
-
-const visibilityHandlers = new WeakMap<Element, Set<(isVisible: boolean) => void>>();
-const observedVisibilityElements = new Set<Element>();
-let sharedVisibilityObserver: IntersectionObserver | null = null;
-let sharedVisibilityObserverCtor: typeof IntersectionObserver | null = null;
-
-function observeElementVisibility(
-    targetElement: Element,
-    onVisibilityChange: (isVisible: boolean) => void,
-): () => void {
-    if (typeof IntersectionObserver !== "function") {
-        return () => {};
-    }
-    if (!sharedVisibilityObserver || sharedVisibilityObserverCtor !== IntersectionObserver) {
-        sharedVisibilityObserver?.disconnect();
-        sharedVisibilityObserverCtor = IntersectionObserver;
-        sharedVisibilityObserver = new IntersectionObserver(
-            (entries) => {
-                for (let index = 0; index < entries.length; index++) {
-                    const entry = entries[index]!;
-                    const handlers = visibilityHandlers.get(entry.target);
-                    if (!handlers || handlers.size === 0) continue;
-                    if (handlers.size === 1) {
-                        for (const handler of handlers) {
-                            try {
-                                handler(entry.isIntersecting);
-                            } catch {
-                            }
-                        }
-                    } else {
-                        for (const handler of Array.from(handlers)) {
-                            if (!handlers.has(handler)) continue;
-                            try {
-                                handler(entry.isIntersecting);
-                            } catch {
-                            }
-                        }
-                    }
-                }
-            },
-            { rootMargin: "120px" },
-        );
-        for (const existingElement of observedVisibilityElements) {
-            sharedVisibilityObserver.observe(existingElement);
-        }
-    }
-    let handlers = visibilityHandlers.get(targetElement);
-    if (!handlers) {
-        handlers = new Set();
-        visibilityHandlers.set(targetElement, handlers);
-        observedVisibilityElements.add(targetElement);
-        sharedVisibilityObserver.observe(targetElement);
-    }
-    handlers.add(onVisibilityChange);
-
-    let active = true;
-    return () => {
-        if (!active) return;
-        active = false;
-        const set = visibilityHandlers.get(targetElement);
-        if (set) {
-            set.delete(onVisibilityChange);
-            if (set.size === 0) {
-                visibilityHandlers.delete(targetElement);
-                observedVisibilityElements.delete(targetElement);
-                sharedVisibilityObserver?.unobserve(targetElement);
-                if (observedVisibilityElements.size === 0) {
-                    sharedVisibilityObserver?.disconnect();
-                    sharedVisibilityObserver = null;
-                    sharedVisibilityObserverCtor = null;
-                }
-            }
-        }
-    };
 }
 
 const pointerTiltListeners = new Set<(horizontal: number, vertical: number) => void>();
@@ -263,6 +205,34 @@ export async function requestDeviceTiltPermission(): Promise<boolean> {
     return true;
 }
 
+export function prepareDragLayer(element: HTMLElement, direct: boolean): () => void {
+    let visible = true;
+    let frame: number | null = null;
+    const clear = () => {
+        if (frame !== null) cancelAnimationFrame(frame);
+        frame = null;
+        element.removeAttribute("data-lg-drag-layer");
+    };
+    const schedule = () => {
+        if (!visible || frame !== null || typeof requestAnimationFrame !== "function" || element.hasAttribute("data-lg-drag-layer")) return;
+        frame = requestAnimationFrame(() => {
+            frame = null;
+            element.setAttribute("data-lg-drag-layer", direct ? "direct" : "");
+        });
+    };
+    const stopSize = observeSharedElementResize(element, schedule, true);
+    const stopVisibility = observeElementVisibility(element, next => {
+        visible = next;
+        if (visible) schedule();
+        else clear();
+    });
+    return () => {
+        stopSize();
+        stopVisibility();
+        clear();
+    };
+}
+
 function subscribeAmbientLightTilt(
     mode: "pointer" | "gyro",
     listener: (horizontal: number, vertical: number) => void,
@@ -339,17 +309,33 @@ function formatTintCssValue(
     return null;
 }
 
+function scrollContains(target: Node, element: HTMLElement): boolean {
+    if (target.contains(element)) return true;
+    // A scroll outside a shadow tree also moves the host and its contents.
+    let root = element.getRootNode();
+    while (root.nodeType === 11 && "host" in root) {
+        const host = (root as ShadowRoot).host;
+        if (target.contains(host)) return true;
+        root = host.getRootNode();
+    }
+    return false;
+}
+
 interface ViewportSubscriber {
     isAffectedByScrollTarget(target: Node): boolean;
+    readonly coalescing: boolean;
     prepareViewportFrame(viewportChanged: boolean): void;
     commitViewportFrame(): void;
     onDocumentVisibilityChange(): void;
 }
 
-const viewportSubscribers = new Set<ViewportSubscriber>();
-let sharedViewportListenersAttached = false;
+interface ViewportGroup {
+    subscribers: Set<ViewportSubscriber>;
+    disconnect: () => void;
+}
+const viewports = new WeakMap<Window, ViewportGroup>();
+let viewportCount = 0;
 let sharedViewportRafId: number | null = null;
-let unsubSharedViewportScroll: (() => void) | null = null;
 const viewportSourceRects = new Map<HTMLElement, DOMRect>();
 let queuedViewportSubscribers = new Set<ViewportSubscriber>();
 let spareViewportSubscribers = new Set<ViewportSubscriber>();
@@ -362,95 +348,105 @@ function scheduleViewportFrame(): void {
 }
 
 function flushViewportFrame(): void {
+    const start = performance.now();
     sharedViewportRafId = null;
     const subscribers = queuedViewportSubscribers;
     const movedViewport = viewportChanged;
     viewportChanged = false;
     queuedViewportSubscribers = spareViewportSubscribers;
     queuedViewportSubscribers.clear();
-    if (movedViewport) {
-        for (const subscriber of viewportSubscribers) subscribers.add(subscriber);
-    }
-
     preparingViewportSubscribers = subscribers;
     try {
-        for (const subscriber of subscribers) subscriber.prepareViewportFrame(movedViewport);
+        for (const subscriber of subscribers) {
+            try {
+                subscriber.prepareViewportFrame(movedViewport);
+            } catch (error) {
+                subscribers.delete(subscriber);
+                console.warn("[LiquidGlass] WebGL measurement failed:", error);
+            }
+        }
         preparingViewportSubscribers = null;
-        for (const subscriber of subscribers) subscriber.commitViewportFrame();
+        for (const subscriber of subscribers) {
+            try {
+                subscriber.commitViewportFrame();
+            } catch (error) {
+                console.warn("[LiquidGlass] WebGL fallback failed:", error);
+            }
+        }
     } finally {
         preparingViewportSubscribers = null;
         subscribers.clear();
         spareViewportSubscribers = subscribers;
         viewportSourceRects.clear();
+        recordRenderDuration(start, performance.now());
     }
 }
 
-function onSharedViewportScroll(event: Event): void {
-    const target = event.target;
-    if (
-        target !== null &&
-        (typeof document === "undefined" || target !== document) &&
-        (typeof window === "undefined" || target !== window) &&
-        typeof Node !== "undefined" &&
-        target instanceof Node
-    ) {
-        let relevant = false;
-        for (const sub of viewportSubscribers) {
-            if (sub.isAffectedByScrollTarget(target)) {
-                relevant = true;
-                break;
+function createViewportGroup(view: Window): ViewportGroup {
+    const subscribers = new Set<ViewportSubscriber>();
+    const doc = view.document;
+    const onViewportChange = (event: Event) => {
+        const target = event.target;
+        const local = event.type === "scroll" && target && target !== view && target !== doc &&
+            "nodeType" in target ? target as Node : null;
+        let moved = false;
+        let movedCluster = false;
+        for (const subscriber of subscribers) {
+            if (local && !subscriber.isAffectedByScrollTarget(local)) continue;
+            queuedViewportSubscribers.add(subscriber);
+            moved = true;
+            if (subscriber.coalescing) movedCluster = true;
+        }
+        if (!moved) return;
+        // A surface entering or leaving a cluster changes stationary peers too.
+        if (local && movedCluster) {
+            for (const subscriber of subscribers) {
+                if (subscriber.coalescing) queuedViewportSubscribers.add(subscriber);
             }
         }
-        if (!relevant) return;
+        viewportChanged = true;
+        scheduleViewportFrame();
+    };
+    const onVisibility = () => {
+        for (const subscriber of subscribers) subscriber.onDocumentVisibilityChange();
+    };
+    const unsubscribe = subscribeSharedWindowScroll(onViewportChange, view);
+    const disconnect = () => {
+        unsubscribe();
+        view.removeEventListener("resize", onViewportChange);
+        doc.removeEventListener("visibilitychange", onVisibility);
+    };
+    try {
+        view.addEventListener("resize", onViewportChange, { passive: true });
+        doc.addEventListener("visibilitychange", onVisibility, { passive: true });
+    } catch (error) {
+        disconnect();
+        throw error;
     }
-    viewportChanged = true;
-    scheduleViewportFrame();
+    return { subscribers, disconnect };
 }
 
-function onSharedViewportEvent(): void {
-    viewportChanged = true;
-    scheduleViewportFrame();
-}
-
-function onSharedDocumentVisibilityChange(): void {
-    for (const sub of viewportSubscribers) {
-        sub.onDocumentVisibilityChange();
+function registerViewportSubscriber(subscriber: ViewportSubscriber, view: Window): () => void {
+    let group = viewports.get(view);
+    if (!group) {
+        group = createViewportGroup(view);
+        viewports.set(view, group);
+        if (++viewportCount === 1) attachGlobalListeners("webgl");
     }
-}
-
-function registerViewportSubscriber(subscriber: ViewportSubscriber): () => void {
-    viewportSubscribers.add(subscriber);
-    if (!sharedViewportListenersAttached && typeof window !== "undefined") {
-        sharedViewportListenersAttached = true;
-        unsubSharedViewportScroll = subscribeSharedWindowScroll(onSharedViewportScroll);
-        window.addEventListener("resize", onSharedViewportEvent, { passive: true });
-        if (typeof document !== "undefined") {
-            document.addEventListener("visibilitychange", onSharedDocumentVisibilityChange, {
-                passive: true,
-            });
-        }
-    }
-    let active = true;
+    group.subscribers.add(subscriber);
     return () => {
-        if (!active) return;
-        active = false;
-        viewportSubscribers.delete(subscriber);
+        if (!group.subscribers.delete(subscriber)) return;
         queuedViewportSubscribers.delete(subscriber);
         preparingViewportSubscribers?.delete(subscriber);
-        if (viewportSubscribers.size === 0 && sharedViewportListenersAttached) {
-            sharedViewportListenersAttached = false;
+        if (group.subscribers.size) return;
+        group.disconnect();
+        viewports.delete(view);
+        if (--viewportCount === 0) {
+            detachGlobalListeners("webgl");
             viewportChanged = false;
             if (sharedViewportRafId !== null && typeof cancelAnimationFrame === "function") {
                 cancelAnimationFrame(sharedViewportRafId);
                 sharedViewportRafId = null;
-            }
-            unsubSharedViewportScroll?.();
-            unsubSharedViewportScroll = null;
-            if (typeof window !== "undefined") {
-                window.removeEventListener("resize", onSharedViewportEvent);
-            }
-            if (typeof document !== "undefined") {
-                document.removeEventListener("visibilitychange", onSharedDocumentVisibilityChange);
             }
         }
     };
@@ -464,7 +460,7 @@ function computeCornerRadiusPx(
     cachedRadiusStr?: string | null,
 ): { radius: number; rawRadiusStr: string } {
     const halfMin = Math.min(width, height) * 0.5;
-    if (config.pill) return { radius: halfMin, rawRadiusStr: "" };
+    if (config.pill && !config.variant) return { radius: halfMin, rawRadiusStr: "" };
 
     const rawRadius =
         cachedRadiusStr ??
@@ -475,7 +471,7 @@ function computeCornerRadiusPx(
     if (parsed !== null && Number.isFinite(parsed)) {
         return { radius: Math.min(Math.max(parsed, 0), halfMin), rawRadiusStr: rawRadius };
     }
-    const fallback = config.radius ?? Math.min(Math.round(height * 0.5), 24);
+    const fallback = config.pill ? halfMin : config.radius ?? Math.min(Math.round(height * 0.5), 24);
     return { radius: Math.min(Math.max(fallback, 0), halfMin), rawRadiusStr: rawRadius };
 }
 
@@ -499,6 +495,7 @@ function parseCoreFilterBlurPx(coreFilter?: string): number {
 
 function sameWebglFrame(frame: GlassFrameParams, previous: GlassFrameParams): boolean {
     if (
+        frame.variant !== previous.variant || frame.dark !== previous.dark ||
         frame.width !== previous.width || frame.height !== previous.height ||
         frame.radius !== previous.radius || frame.cornerStyle !== previous.cornerStyle ||
         frame.bezel !== previous.bezel || frame.thickness !== previous.thickness ||
@@ -553,6 +550,23 @@ const UNIFORM_ONLY_OPTION_KEYS = new Set([
     "saturation",
 ]);
 
+const MATERIAL_OPTICS_KEYS = new Set([
+    "highlight",
+    "scaleRatio",
+    "chromaticAberration",
+    "abbeNumber",
+    "maxRefractionPx",
+    "maxScaleMultiplier",
+    "thickness",
+    "ior",
+]);
+
+const LITE_OPTICS_KEYS = new Set([
+    ...MATERIAL_OPTICS_KEYS, "blur", "sharpness", "saturation", "pixelRatio", "bezel", "adaptiveRefraction",
+]);
+
+const MATERIAL_UNIFORM_KEYS = new Set([...UNIFORM_ONLY_OPTION_KEYS, ...MATERIAL_OPTICS_KEYS]);
+
 export function createLiquidGlass(
     element: HTMLElement,
     initialOptions: LiquidGlassOptions = {},
@@ -567,9 +581,17 @@ export function createLiquidGlassController(
     let options: LiquidGlassOptions = { ...initialOptions };
     let effectiveOptions: LiquidGlassOptions = resolvePresetOptions(options);
     let config = resolveGlassConfigFromEffective(effectiveOptions);
-    let webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
+    let webglCoreFilter = "";
+    let lite = false;
+    let instantDrag = false;
+    let motionReduced = false;
+    let renderMode: GlassEngineMode = "auto";
+    let liteScene: ReturnType<typeof createLiteScene>;
+    let coalescing = false;
     let activeEngine: GlassEngine = "css";
     let hasInitializedEngine = false;
+    // Engine selection and pool callbacks may synchronously start a newer transition.
+    let engineRevision = 0;
     let destroyed = false;
 
     let cachedRadiusStr: string | null = null;
@@ -577,6 +599,7 @@ export function createLiquidGlassController(
     let webglCanvas: HTMLCanvasElement | null = null;
     let webglRenderer: GlassWebglRenderer | null = null;
     let webglContextLost = false;
+    let viewportWindow: Window | null = null;
     let unregisterViewport: (() => void) | null = null;
     let localSceneCapture: SceneCaptureController | null = null;
     let unsubscribeCapture: (() => void) | null = null;
@@ -595,7 +618,7 @@ export function createLiquidGlassController(
     let notifyPeersOnRender = false;
     let lastSceneBackdropKey = "";
     let lastFastBackdropAttrKey = "";
-    let listenersAttached = false;
+    let mediaListenersAttached = false;
     let unsubscribeBattery: (() => void) | null = null;
     let isViewportVisible = true;
     let pendingVisibleRender = false;
@@ -639,7 +662,6 @@ export function createLiquidGlassController(
     let ambientLightMode: "pointer" | "gyro" | null = null;
     let pendingAmbientLightSync = false;
     let unsubWasmReady: (() => void) | null = null;
-    let unsubSvgDowngrade: (() => void) | null = null;
     let dragMotionSpeed = 0;
     let useDragResolution = false;
     let lastSpringDragX = 0;
@@ -676,21 +698,43 @@ export function createLiquidGlassController(
     } | null = null;
     let cachedDragSceneRect: DOMRect | null = null;
 
-    const hadSurfaceClass = element.classList.contains("lg-surface");
-    const initialDataAttrs = new Map<string, string | null>();
-    for (let index = 0; index < PRESERVED_DATA_ATTRS.length; index += 1) {
-        const attrName = PRESERVED_DATA_ATTRS[index]!;
-        initialDataAttrs.set(attrName, element.getAttribute(attrName));
-    }
-    if (options.injectStyles !== false) {
-        ensureGlassStyles(element, { nonce: options.styleNonce });
-    }
-    element.setAttribute("data-lg-surface", "");
-    element.classList.add("lg-surface");
-    registerControllerOwnedElement(element);
+    const runtimeProperty = (name: string) => {
+        const publicRadius = name === "radius" && !initialPaint.get("radius")?.value;
+        return ((lite || config.variant) && !publicRadius ? "--_lg-" : "--lg-") + name;
+    };
+    const paintKeys = ["filter", "tint", "bg", "rim-opacity", "radius"];
+    const initialPaint = new Map(paintKeys.map(name => {
+        const key = "--lg-" + name;
+        return [name, { value: element.style.getPropertyValue(key), priority: element.style.getPropertyPriority(key) }];
+    }));
+    const restoreProperty = (name: string) => {
+        const saved = initialPaint.get(name);
+        if (saved?.value) element.style.setProperty("--lg-" + name, saved.value, saved.priority);
+        else element.style.removeProperty("--lg-" + name);
+    };
+    const restorePaint = () => {
+        for (const name of paintKeys) {
+            restoreProperty(name);
+            element.style.removeProperty("--_lg-" + name);
+        }
+    };
 
-    const hasSceneInput = (): boolean =>
-        Boolean(externalSceneCanvas || sceneEl);
+    let liteBackground: HTMLElement | null = null;
+    let autoDrag = false;
+    const hasSceneInput = (): boolean => {
+        liteBackground = !externalSceneCanvas && !sceneEl && (autoDrag || shouldUseLiteGlass(effectiveOptions.engine)) && !checkIsChromium()
+            ? findLiteBackground(element) : null;
+        return Boolean(externalSceneCanvas || sceneEl || liteBackground);
+    };
+
+    const useSharedDragLens = (hasScene: boolean) => {
+        if (checkIsChromium()) return true;
+        if (!hasScene) return false;
+        if (liteBackground || (!externalSceneCanvas && sceneEl instanceof HTMLImageElement)) return true;
+        if (activeEngine === "webgl") return false;
+        const pool = getWebglPoolStats();
+        return pool.activeCount >= pool.maxActiveContexts;
+    };
 
     const setEngine = (engine: GlassEngine) => {
         const changed = !hasInitializedEngine || activeEngine !== engine;
@@ -700,19 +744,28 @@ export function createLiquidGlassController(
         return changed;
     };
 
-    let resolvedTheme: "light" | "dark" = resolveGlassTheme(effectiveOptions.theme, element);
+    let resolvedTheme: "light" | "dark" = "light";
     let lastThemeAttr = "";
     let lastThemeSig = "";
     let lastRefractionAxisAttr = "";
     let lastRefractionFadeCss: string | null = null;
     let lastPillAttr: boolean | null = null;
     let lastRadiusCss: string | null | undefined = undefined;
-    let lastCornerStyleAttr = "";
+    let lastCornerStyleAttr: string | undefined;
     let lastRimOpacityCss: string | null | undefined = undefined;
     let lastSvgBgCss: string | null | undefined = undefined;
     let lastSvgGeometrySig = "";
 
     const syncThemeAttribute = (force = false) => {
+        if (effectiveOptions.theme === "light" || effectiveOptions.theme === "dark") {
+            resolvedTheme = effectiveOptions.theme;
+            lastThemeSig = "";
+            if (lastThemeAttr !== resolvedTheme) {
+                lastThemeAttr = resolvedTheme;
+                element.setAttribute("data-lg-theme", resolvedTheme);
+            }
+            return;
+        }
         const doc = element.ownerDocument ?? (typeof document !== "undefined" ? document : null);
         const docEl = doc?.documentElement ?? null;
         const bodyEl = doc?.body ?? null;
@@ -734,8 +787,27 @@ export function createLiquidGlassController(
         }
     };
 
+    const syncRimOpacity = () => {
+        const nextRimOpacity = formatRimOpacityCss(effectiveOptions.highlight);
+        if (lastRimOpacityCss !== nextRimOpacity) {
+            lastRimOpacityCss = nextRimOpacity;
+            if (nextRimOpacity === null) {
+                element.style.removeProperty(runtimeProperty("rim-opacity"));
+            } else {
+                element.style.setProperty(runtimeProperty("rim-opacity"), nextRimOpacity);
+            }
+        }
+    };
+
     const syncPillAttribute = () => {
         syncThemeAttribute();
+        if (config.variant) {
+            if (element.dataset.lgVariant !== config.variant) element.dataset.lgVariant = config.variant;
+            config.dark = resolvedTheme === "dark";
+            if (!lite && effectiveOptions.coreFilter === undefined) webglCoreFilter = materialFallback(config, config.dark);
+        } else {
+            element.removeAttribute("data-lg-variant");
+        }
         const direction = config.refractionDirection ?? "all";
         if (lastRefractionAxisAttr !== direction) {
             lastRefractionAxisAttr = direction;
@@ -751,6 +823,11 @@ export function createLiquidGlassController(
                 element.style.setProperty("--lg-refraction-fade", nextRefractionFade);
             }
         }
+        syncShape();
+        syncRimOpacity();
+    };
+
+    const syncShape = () => {
         let radiusShapeChanged = false;
         if (lastPillAttr !== config.pill) {
             lastPillAttr = config.pill;
@@ -770,9 +847,9 @@ export function createLiquidGlassController(
             lastRadiusCss = nextRadiusCss;
             radiusShapeChanged = true;
             if (nextRadiusCss === null) {
-                element.style.removeProperty("--lg-radius");
+                element.style.removeProperty(runtimeProperty("radius"));
             } else {
-                element.style.setProperty("--lg-radius", nextRadiusCss);
+                element.style.setProperty(runtimeProperty("radius"), nextRadiusCss);
             }
         }
         const nextCornerStyle = config.cornerStyle === "squircle" ? "squircle" : "";
@@ -783,15 +860,6 @@ export function createLiquidGlassController(
                 element.setAttribute("data-lg-corner-style", nextCornerStyle);
             } else {
                 element.removeAttribute("data-lg-corner-style");
-            }
-        }
-        const nextRimOpacity = formatRimOpacityCss(effectiveOptions.highlight);
-        if (lastRimOpacityCss !== nextRimOpacity) {
-            lastRimOpacityCss = nextRimOpacity;
-            if (nextRimOpacity === null) {
-                element.style.removeProperty("--lg-rim-opacity");
-            } else {
-                element.style.setProperty("--lg-rim-opacity", nextRimOpacity);
             }
         }
         if (radiusShapeChanged) {
@@ -865,7 +933,7 @@ export function createLiquidGlassController(
     };
 
     const readCoalescenceBounds = () => {
-        if (destroyed || !element.isConnected) return null;
+        if (destroyed || !isViewportVisible || !element.isConnected) return null;
         const rect = element.getBoundingClientRect();
         const rawOffsetWidth = element.offsetWidth;
         const rawOffsetHeight = element.offsetHeight;
@@ -888,11 +956,11 @@ export function createLiquidGlassController(
         const bezel = resolveRefractionBezel(Math.min(width, height), config.bezel, config.adaptiveRefraction === true);
         const unstretchedLeft = (rect.left + rect.right) * 0.5 - width * 0.5;
         const unstretchedTop = (rect.top + rect.bottom) * 0.5 - height * 0.5;
-        return { left: unstretchedLeft, top: unstretchedTop, width, height, radius, bezel };
+        return { left: unstretchedLeft, top: unstretchedTop, width, height, radius, bezel, rect };
     };
 
     const syncCoalescenceState = (motionImpulse = 0, notifyPeers = true) => {
-        if (effectiveOptions.coalesce === false) return;
+        if (!coalescing) return;
         const bounds = readCoalescenceBounds();
         if (!bounds) {
             clearCoalescenceGeometry(element);
@@ -912,7 +980,7 @@ export function createLiquidGlassController(
     };
 
     const applyCoalescenceVisuals = () => {
-        if (effectiveOptions.coalesce === false) {
+        if (!coalescing) {
             if (lastCoalescingState) {
                 lastCoalescingState = false;
                 lastBleedPx = -1;
@@ -973,8 +1041,14 @@ export function createLiquidGlassController(
     };
 
     const syncEffectiveLightTilt = () => {
-        lightTiltHorizontal = Math.max(-1, Math.min(1, baseLightTiltHorizontal + springTiltHorizontal));
-        lightTiltVertical = Math.max(-1, Math.min(1, baseLightTiltVertical + springTiltVertical));
+        if (lite) {
+            clearLightTiltCssVars();
+            return;
+        }
+        lightTiltHorizontal = config.variant ? baseLightTiltHorizontal
+            : Math.max(-1, Math.min(1, baseLightTiltHorizontal + springTiltHorizontal));
+        lightTiltVertical = config.variant ? baseLightTiltVertical
+            : Math.max(-1, Math.min(1, baseLightTiltVertical + springTiltVertical));
         if (Math.abs(lightTiltHorizontal) > 0.002 || Math.abs(lightTiltVertical) > 0.002) {
             const xQuant = Math.round(lightTiltHorizontal * 1000);
             const yQuant = Math.round(lightTiltVertical * 1000);
@@ -1032,14 +1106,14 @@ export function createLiquidGlassController(
         const nextFilter = hasScene ? "" : webglCoreFilter;
         if (lastWebglCoreFilter !== nextFilter) {
             lastWebglCoreFilter = nextFilter;
-            if (nextFilter) element.style.setProperty("--lg-filter", nextFilter);
-            else element.style.removeProperty("--lg-filter");
+            if (nextFilter) element.style.setProperty(runtimeProperty("filter"), nextFilter);
+            else element.style.removeProperty(runtimeProperty("filter"));
         }
     };
 
     const drawWebglFrame = ({ bounds, activeSceneCanvas, sceneRect }: PreparedWebglSnapshot) => {
         if (destroyed || activeEngine !== "webgl" || !webglRenderer || webglContextLost) return;
-        if (!isViewportVisible || (typeof document !== "undefined" && document.hidden)) {
+        if (!isViewportVisible || element.ownerDocument.hidden) {
             pendingVisibleRender = true;
             return;
         }
@@ -1096,7 +1170,7 @@ export function createLiquidGlassController(
             effectiveOptions.pixelRatio > 0
                 ? effectiveOptions.pixelRatio
                 : undefined;
-        const rawDeviceDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+        const rawDeviceDpr = readDevicePixelRatio(element.ownerDocument);
         const sharpnessPixelRatio =
             effectiveSharpness > 0 ? resolveSharpnessPixelRatio(effectiveSharpness, rawDeviceDpr) : undefined;
         const baseDpr =
@@ -1116,13 +1190,19 @@ export function createLiquidGlassController(
                 : (explicitPixelRatio ?? sharpnessPixelRatio);
 
         syncWebglBackdrop(hasSceneTex);
+        if (config.variant && !hasSceneTex) {
+            lastRenderedFrame = null;
+            return;
+        }
 
         const frame = frameSlots[nextFrameSlot]!;
+        frame.variant = config.variant;
+        frame.dark = isDarkTheme;
         frame.width = width;
         frame.height = height;
         frame.radius = radius;
         frame.cornerStyle = config.cornerStyle;
-        frame.bezel = bezel;
+        frame.bezel = config.variant ? config.bezel : bezel;
         frame.thickness = config.thickness;
         frame.scaleRatio = config.scaleRatio;
         frame.adaptiveRefraction = config.adaptiveRefraction;
@@ -1147,11 +1227,11 @@ export function createLiquidGlassController(
             const smoothRamp = ramp * ramp * (3 - 2 * ramp);
             return 1.05 + (1.32 - 1.05) * smoothRamp;
         })();
-        frame.saturation = config.saturation ?? autoDarkSaturation;
+        frame.saturation = config.saturation ?? (config.variant ? undefined : autoDarkSaturation);
         frame.surface = config.surface;
         frame.tintColor = tintColor;
-        frame.tintOpacity = tintOpacity;
-        frame.highlight = highlight;
+        frame.tintOpacity = config.variant && rawTintOpacity === undefined && !effectiveOptions.tintColor ? 0 : tintOpacity;
+        frame.highlight = config.variant ? baseHighlight : highlight;
         frame.darkRimScale = isSwitchGlider ? 0 : (isDarkTheme ? 0.60 : 1);
         frame.pixelRatio = effectivePixelRatio;
         frame.chromaticAberration = config.chromaticAberration;
@@ -1168,10 +1248,9 @@ export function createLiquidGlassController(
         frame.coalescePeers = coalescenceSnapshot.peers;
         frame.bleedPx = coalescenceSnapshot.requiredBleedPx;
 
-        const devicePixelRatio = typeof window !== "undefined" ? window.devicePixelRatio : 1;
         if (
             lastRenderedFrame &&
-            devicePixelRatio === lastDevicePixelRatio &&
+            rawDeviceDpr === lastDevicePixelRatio &&
             sameWebglFrame(frame, lastRenderedFrame)
         ) {
             lastRenderedFrame.coalescePeers = frame.coalescePeers;
@@ -1180,12 +1259,12 @@ export function createLiquidGlassController(
         webglRenderer.render(frame);
         lastRenderedFrame = frame;
         nextFrameSlot ^= 1;
-        lastDevicePixelRatio = devicePixelRatio;
+        lastDevicePixelRatio = rawDeviceDpr;
     };
 
     const scheduleWebglRender = () => {
         if (destroyed || activeEngine !== "webgl" || webglContextLost) return;
-        if (!isViewportVisible || (typeof document !== "undefined" && document.hidden)) {
+        if (!isViewportVisible || element.ownerDocument.hidden) {
             pendingVisibleRender = true;
             return;
         }
@@ -1218,9 +1297,17 @@ export function createLiquidGlassController(
         isViewportVisible = nextVisible;
         updateWebglSlotVisibility(webglPoolEntry, nextVisible);
         if (activeEngine !== "webgl") return;
-        const effectiveActive = nextVisible && !(typeof document !== "undefined" && document.hidden);
+        const effectiveActive = nextVisible && !element.ownerDocument.hidden;
         localSceneCapture?.setActive?.(effectiveActive);
-        if (!nextVisible) clearCoalescenceGeometry(element);
+        if (!nextVisible) {
+            cachedDragBaseBounds = null;
+            cachedDragSceneRect = null;
+            clearCoalescenceGeometry(element);
+        } else {
+            // Intersection can return while the tab is still hidden.
+            pendingVisibleRender = true;
+            notifyPeersOnRender = true;
+        }
         if (!effectiveActive) {
             if (queuedViewportSubscribers.delete(viewportSubscriber)) pendingVisibleRender = true;
             return;
@@ -1231,13 +1318,12 @@ export function createLiquidGlassController(
             pendingVisibleRender = true;
         }
         pendingVisibleRender = false;
-        notifyPeersOnRender = true;
         scheduleWebglRender();
     };
 
     const onDocumentVisibilityChange = () => {
         if (destroyed || activeEngine !== "webgl") return;
-        const isTabVisible = typeof document === "undefined" || !document.hidden;
+        const isTabVisible = !element.ownerDocument.hidden;
         localSceneCapture?.setActive?.(isViewportVisible && isTabVisible);
         if (!isTabVisible) {
             if (queuedViewportSubscribers.delete(viewportSubscriber)) pendingVisibleRender = true;
@@ -1267,7 +1353,7 @@ export function createLiquidGlassController(
             !webglRenderer ||
             webglContextLost ||
             !isViewportVisible ||
-            (typeof document !== "undefined" && document.hidden)
+            element.ownerDocument.hidden
         ) {
             return;
         }
@@ -1284,7 +1370,7 @@ export function createLiquidGlassController(
         const hasSceneTex =
             !!activeSceneCanvas && activeSceneCanvas.width > 0 && activeSceneCanvas.height > 0;
         const sceneRect = hasSceneTex
-            ? computeSceneRect(bounds, sceneRectSlots[nextFrameSlot]!)
+            ? computeSceneRect(config.variant && bounds.rect.width && bounds.rect.height ? bounds.rect : bounds, sceneRectSlots[nextFrameSlot]!)
             : undefined;
         preparedSnapshotSlot.bounds.left = left;
         preparedSnapshotSlot.bounds.top = top;
@@ -1312,18 +1398,27 @@ export function createLiquidGlassController(
     };
 
     const isAffectedByScrollTarget = (target: Node): boolean => {
-        if (target === element) return true;
-        if (typeof Element === "undefined" || !(target instanceof Element)) return true;
-        if (target.contains(element)) return true;
+        if (target.nodeType !== 1 || scrollContains(target, element)) return true;
         const source = sceneEl ?? options.sceneElement;
-        return Boolean(source && (target === source || target.contains(source)));
+        return Boolean(source && scrollContains(target, source));
     };
 
     const viewportSubscriber: ViewportSubscriber = {
+        get coalescing() { return coalescing; },
         isAffectedByScrollTarget,
         prepareViewportFrame,
         commitViewportFrame,
         onDocumentVisibilityChange,
+    };
+
+    const syncViewportWindow = () => {
+        const view = element.ownerDocument.defaultView ?? window;
+        if (view === viewportWindow) return;
+        // Subscribe before releasing the previous group in case setup fails.
+        const release = registerViewportSubscriber(viewportSubscriber, view);
+        unregisterViewport?.();
+        unregisterViewport = release;
+        viewportWindow = view;
     };
 
     const onWebglContextLost = (event: Event) => {
@@ -1332,6 +1427,10 @@ export function createLiquidGlassController(
         webglContextLost = true;
         webglRenderer?.dispose();
         webglRenderer = null;
+        if (autoDrag && (externalSceneCanvas || sceneEl)) {
+            selectEngine(true);
+            return;
+        }
         lastRenderedFrame = null;
         lastSceneWidth = 0;
         lastSceneHeight = 0;
@@ -1357,6 +1456,7 @@ export function createLiquidGlassController(
         pendingAmbientLightSync = false;
         unregisterViewport?.();
         unregisterViewport = null;
+        viewportWindow = null;
         if (!preserveVisibilityObserver) {
             unobserveVisibility?.();
             unobserveVisibility = null;
@@ -1388,28 +1488,97 @@ export function createLiquidGlassController(
         element.removeAttribute("data-lg-webgl-scene");
     };
 
-    const mountCss = (preservePoolStandby = false) => {
-        unsubSvgDowngrade?.();
-        unsubSvgDowngrade = null;
-        teardownWebgl(preservePoolStandby);
-        if (!preservePoolStandby) {
-            releaseWebglSlot(webglPoolEntry, true);
+    let liteOpticsChanged = false;
+    const liteConfig = () => {
+        if (liteOpticsChanged) {
+            config = resolveGlassConfigFromEffective(effectiveOptions);
+            if (config.variant) config.dark = resolvedTheme === "dark";
+            liteOpticsChanged = false;
         }
+        if (options.chromaticAberration === undefined && !config.chromaticAberration) {
+            config.chromaticAberration = 0.25;
+        }
+        return config;
+    };
+
+    const teardownLite = () => {
+        liteScene?.destroy();
+        liteScene = undefined;
+        releaseLiteSurface(element);
+    };
+
+    const leaveWebgl = (commit: () => void) => {
+        const revision = ++engineRevision;
+        teardownWebgl();
+        let failure: { error: unknown } | undefined;
+        try {
+            releaseWebglSlot(webglPoolEntry, true);
+        } catch (error) {
+            // The old renderer is already gone. Finish our transition even
+            // when a peer throws from its promotion callback.
+            failure = { error };
+        }
+        if (!destroyed && revision === engineRevision) commit();
+        if (failure) throw failure.error;
+    };
+
+    const mountLite = () => {
+        if (unobserveVisibility || (activeEngine !== "lite" && hasInitializedEngine)) {
+            leaveWebgl(commitLite);
+        } else {
+            commitLite();
+        }
+    };
+
+    const commitLite = () => {
+        if (activeEngine !== "lite") unregisterManagedElement(element);
+        element.classList.add("lg-on");
+        const tint = formatTintCssValue(effectiveOptions.tintColor, effectiveOptions.tintOpacity);
+        if (tint) element.style.setProperty("--_lg-tint", tint);
+        else element.style.removeProperty("--_lg-tint");
+        if (!checkIsChromium()) {
+            if (!liteScene || liteScene.ownerDocument !== element.ownerDocument || liteScene.canvas !== externalSceneCanvas ||
+                liteScene.source !== sceneEl || liteScene.background !== liteBackground) {
+                liteScene?.destroy();
+                liteScene = createLiteScene(element, externalSceneCanvas, sceneEl, liteBackground);
+                if (!liteScene) {
+                    releaseLiteSurface(element);
+                    mountCss();
+                    return;
+                }
+            } else liteScene.invalidate();
+        }
+        const changed = setEngine("lite");
+        syncElementResizeObserver();
+        updateLiteSurface(element, liteConfig);
+        if (changed) options.onEngineChange?.("lite");
+    };
+
+    const mountCss = (preservePoolStandby = false) => {
+        if (!lite || hasInitializedEngine || unobserveVisibility) {
+            if (!preservePoolStandby) return leaveWebgl(commitCss);
+            teardownWebgl(true);
+        }
+        commitCss();
+    };
+
+    const commitCss = () => {
         unregisterManagedElement(element);
         if (lastRadiusCss) {
-            element.style.setProperty("--lg-radius", lastRadiusCss);
+            element.style.setProperty(runtimeProperty("radius"), lastRadiusCss);
         }
         element.classList.add("lg-on");
-        element.style.removeProperty("--lg-bg");
-        const cssFilter = effectiveOptions.coreFilter !== undefined
+        element.style.removeProperty(runtimeProperty("bg"));
+        const cssFilter = lite ? "none" : effectiveOptions.coreFilter !== undefined
             ? formatGlassCoreFilter(effectiveOptions.coreFilter, config.saturation)
+            : config.variant ? materialFallback(config, resolvedTheme === "dark")
             : formatCssFallbackFilter(config.saturation, effectiveOptions.blur === undefined ? undefined : config.blur);
-        element.style.setProperty("--lg-filter", cssFilter);
+        element.style.setProperty(runtimeProperty("filter"), cssFilter);
         const cssTint = formatTintCssValue(effectiveOptions.tintColor, effectiveOptions.tintOpacity);
         if (cssTint !== null) {
-            element.style.setProperty("--lg-tint", cssTint);
+            element.style.setProperty(runtimeProperty("tint"), cssTint);
         } else {
-            element.style.removeProperty("--lg-tint");
+            element.style.removeProperty(runtimeProperty("tint"));
         }
         const changed = setEngine("css");
         syncElementResizeObserver();
@@ -1418,16 +1587,21 @@ export function createLiquidGlassController(
         if (changed) options.onEngineChange?.("css");
     };
 
+    const fallbackFromWebgl = (standby: boolean) => {
+        if (autoDrag && (externalSceneCanvas || sceneEl)) selectEngine(true);
+        else mountCss(standby);
+    };
+
     const webglPoolEntry: WebglPoolEntry = {
         token: Symbol("lg-webgl-slot"),
         isVisible: true,
         lastUsedOrder: 0,
         evictToCss: () => {
-            mountCss(true);
+            fallbackFromWebgl(true);
         },
         restoreWebgl: () => {
             if (destroyed) return;
-            const targetEngine = resolveGlassEngine(effectiveOptions.engine ?? "auto", hasSceneInput());
+            const targetEngine = resolveGlassEngine(renderMode, hasSceneInput());
             if (targetEngine === "webgl") {
                 mountWebgl();
             }
@@ -1435,18 +1609,28 @@ export function createLiquidGlassController(
     };
 
     const mountWebgl = () => {
-        unsubSvgDowngrade?.();
-        unsubSvgDowngrade = null;
         unregisterManagedElement(element);
         if (lastRadiusCss) {
-            element.style.setProperty("--lg-radius", lastRadiusCss);
+            element.style.setProperty(runtimeProperty("radius"), lastRadiusCss);
         }
         if (!unobserveVisibility) {
             unobserveVisibility = observeElementVisibility(element, handleVisibilityChange);
         }
         webglPoolEntry.isVisible = isViewportVisible;
-        if (!acquireWebglSlot(webglPoolEntry)) {
-            mountCss(true);
+        // A nested transition owns any slot it reacquired during eviction.
+        const revision = ++engineRevision;
+        let acquired: boolean;
+        try {
+            acquired = acquireWebglSlot(webglPoolEntry);
+        } catch (error) {
+            // SVG or Lite has already been detached. A live controller must
+            // retain a usable surface while its caller decides whether to retry.
+            if (!destroyed && hasInitializedEngine && revision === engineRevision) mountCss();
+            throw error;
+        }
+        if (destroyed || revision !== engineRevision) return;
+        if (!acquired) {
+            fallbackFromWebgl(true);
             return;
         }
         if (webglContextLost) {
@@ -1466,8 +1650,7 @@ export function createLiquidGlassController(
         if (!webglRenderer) {
             webglRenderer = GlassWebglRenderer.create(webglCanvas);
             if (!webglRenderer) {
-                releaseWebglSlot(webglPoolEntry, true);
-                mountCss();
+                fallbackFromWebgl(false);
                 return;
             }
             sceneUploadPending = true;
@@ -1501,11 +1684,12 @@ export function createLiquidGlassController(
                 lastCaptureQualityKey = nextQualityKey;
                 localSceneCapture = acquireSharedSceneCapture(targetSource, resolveCaptureQuality);
                 localSceneCapture.setActive?.(
-                    isViewportVisible && !(typeof document !== "undefined" && document.hidden),
+                    isViewportVisible && !element.ownerDocument.hidden,
                 );
                 unsubscribeCapture = localSceneCapture.subscribe((canvas, source) => {
+                    // During context loss the old lease can outlive a source change.
+                    if (source !== sceneEl) return;
                     capturedSceneCanvas = canvas;
-                    sceneEl = source;
                     lastSceneBackdropKey = getSceneBackdropKey();
                     sceneUploadPending = true;
                     scheduleWebglRender();
@@ -1522,12 +1706,10 @@ export function createLiquidGlassController(
             capturedSceneCanvas = null;
         }
 
-        if (!unregisterViewport) {
-            unregisterViewport = registerViewportSubscriber(viewportSubscriber);
-        }
+        syncViewportWindow();
 
-        element.style.removeProperty("--lg-tint");
-        element.style.removeProperty("--lg-bg");
+        element.style.removeProperty(runtimeProperty("tint"));
+        element.style.removeProperty(runtimeProperty("bg"));
         element.classList.add("lg-on");
         const changed = setEngine("webgl");
         syncElementResizeObserver();
@@ -1537,11 +1719,14 @@ export function createLiquidGlassController(
     };
 
     const mountSvg = () => {
-        const wasSvg = activeEngine === "wasm-svg";
+        // A pending acquisition can already have detached the old SVG.
+        if (activeEngine === "wasm-svg" && !unobserveVisibility) commitSvg(true);
+        else leaveWebgl(commitSvg);
+    };
+
+    const commitSvg = (wasSvg = false) => {
         if (!wasSvg) {
-            teardownWebgl();
-            releaseWebglSlot(webglPoolEntry, true);
-            element.style.removeProperty("--lg-tint");
+            element.style.removeProperty(runtimeProperty("tint"));
             lastSvgBgCss = undefined;
             lastSvgGeometrySig = "";
         }
@@ -1549,19 +1734,15 @@ export function createLiquidGlassController(
         if (lastSvgBgCss !== svgTint) {
             lastSvgBgCss = svgTint;
             if (svgTint !== null) {
-                element.style.setProperty("--lg-bg", svgTint);
+                element.style.setProperty(runtimeProperty("bg"), svgTint);
             } else {
-                element.style.removeProperty("--lg-bg");
+                element.style.removeProperty(runtimeProperty("bg"));
             }
         }
         const changed = setEngine("wasm-svg");
         syncElementResizeObserver();
-        unsubSvgDowngrade ??= onSvgEngineDowngrade(() => {
-            if (destroyed || activeEngine !== "wasm-svg") return;
-            mountCss();
-        });
         registerManagedElement(element, config);
-        const nextSvgGeometrySig = `${config.pill ? 1 : 0}|${config.radius}|${config.bezel}|${config.adaptiveRefraction ? 1 : 0}|${effectiveOptions.coalesce === false ? 0 : 1}`;
+        const nextSvgGeometrySig = `${config.pill ? 1 : 0}|${config.radius}|${config.bezel}|${config.adaptiveRefraction ? 1 : 0}|${coalescing ? 1 : 0}`;
         if (!wasSvg || nextSvgGeometrySig !== lastSvgGeometrySig) {
             lastSvgGeometrySig = nextSvgGeometrySig;
             syncCoalescenceState(0, true);
@@ -1756,6 +1937,14 @@ export function createLiquidGlassController(
     const onInteractivePointerDown = (event: PointerEvent) => {
         if (event.pointerType === "mouse" && event.button !== 0) return;
         if (isPointerDragging || activeDragPointerId !== null) return;
+        if (activeEngine === "lite") syncLiteDensity(element.ownerDocument);
+        if (!instantDrag && config.variant) {
+            const rect = element.getBoundingClientRect();
+            if (rect.width && rect.height) {
+                element.style.setProperty("--_lg-spot-x", `${100 * (event.clientX - rect.left) / rect.width}%`);
+                element.style.setProperty("--_lg-spot-y", `${100 * (event.clientY - rect.top) / rect.height}%`);
+            }
+        }
         isPointerPressed = true;
         hasDraggedBeyondThreshold = false;
         preventClickUntil = 0;
@@ -1766,7 +1955,7 @@ export function createLiquidGlassController(
             activeDragMode = dragMode;
             activeDragPointerId = event.pointerId;
             activeFreeDragBounds = dragMode === "free" ? resolveFreeDragBounds() : null;
-            if (effectiveOptions.coalesce !== false || activeEngine === "webgl") {
+            if (coalescing || activeEngine === "webgl") {
                 const initialBounds = readCoalescenceBounds();
                 if (initialBounds) {
                     cachedDragBaseBounds = {
@@ -1815,22 +2004,24 @@ export function createLiquidGlassController(
         const dragMode = activeDragMode;
         const rawDeltaX = event.clientX - dragStartClientX;
         const rawDeltaY = event.clientY - dragStartClientY;
-        const dragDistance = Math.hypot(rawDeltaX, rawDeltaY);
-        if (!hasDraggedBeyondThreshold && dragDistance > 4) {
+        const distanceSq = rawDeltaX * rawDeltaX + rawDeltaY * rawDeltaY;
+        if (!hasDraggedBeyondThreshold && distanceSq > 16) {
             hasDraggedBeyondThreshold = true;
             element.setAttribute("data-lg-dragging", "1");
         }
 
-        const now = event.timeStamp || (typeof performance !== "undefined" ? performance.now() : Date.now());
-        const elapsedSec = Math.max(0.002, Math.min(0.12, (now - lastDragTimestamp) * 0.001));
-        const instVelX = Math.max(-1600, Math.min(1600, (event.clientX - lastDragClientX) / elapsedSec));
-        const instVelY = Math.max(-1600, Math.min(1600, (event.clientY - lastDragClientY) / elapsedSec));
-        const alpha = 1 - Math.exp(-elapsedSec / 0.032);
-        dragVelocityX = dragVelocityX + (instVelX - dragVelocityX) * alpha;
-        dragVelocityY = dragVelocityY + (instVelY - dragVelocityY) * alpha;
-        lastDragClientX = event.clientX;
-        lastDragClientY = event.clientY;
-        lastDragTimestamp = now;
+        if (!motionReduced) {
+            const now = event.timeStamp || getDragTimestamp();
+            const elapsedSec = Math.max(0.002, Math.min(0.12, (now - lastDragTimestamp) * 0.001));
+            const instVelX = Math.max(-1600, Math.min(1600, (event.clientX - lastDragClientX) / elapsedSec));
+            const instVelY = Math.max(-1600, Math.min(1600, (event.clientY - lastDragClientY) / elapsedSec));
+            const alpha = 1 - Math.exp(-elapsedSec / 0.032);
+            dragVelocityX += (instVelX - dragVelocityX) * alpha;
+            dragVelocityY += (instVelY - dragVelocityY) * alpha;
+            lastDragClientX = event.clientX;
+            lastDragClientY = event.clientY;
+            lastDragTimestamp = now;
+        }
 
         if (dragMode === "free") {
             const bounds = activeFreeDragBounds ?? (activeFreeDragBounds = resolveFreeDragBounds());
@@ -1839,21 +2030,21 @@ export function createLiquidGlassController(
             freeDragRestX = targetX;
             freeDragRestY = targetY;
             springController.setDrag(targetX, targetY, false);
-            springController.setTilt(Math.tanh(dragVelocityX / 600), -Math.tanh(dragVelocityY / 600));
+            if (!lite && !config.variant) springController.setTilt(Math.tanh(dragVelocityX / 600), -Math.tanh(dragVelocityY / 600));
             effectiveOptions.onDragChange?.(targetX, targetY, true);
             return;
         }
 
         let targetX = 0;
         let targetY = 0;
-        if (dragDistance > 0.001) {
-            const clampedDistance = MAX_BUTTON_DRAG_PX * (dragDistance / (dragDistance + 72));
-            targetX = (rawDeltaX / dragDistance) * clampedDistance;
-            targetY = (rawDeltaY / dragDistance) * clampedDistance;
+        if (distanceSq > 0.000001) {
+            const factor = MAX_BUTTON_DRAG_PX / (Math.sqrt(distanceSq) + 72);
+            targetX = rawDeltaX * factor;
+            targetY = rawDeltaY * factor;
         }
 
         springController.setDrag(targetX, targetY, false);
-        springController.setTilt(Math.tanh(rawDeltaX / 36), -Math.tanh(rawDeltaY / 36));
+        if (!lite && !config.variant) springController.setTilt(Math.tanh(rawDeltaX / 36), -Math.tanh(rawDeltaY / 36));
         effectiveOptions.onDragChange?.(targetX, targetY, true);
     };
 
@@ -1878,12 +2069,13 @@ export function createLiquidGlassController(
         }
 
         const releaseTime = event?.timeStamp || performance.now();
-        const idleDecay = isCancel ? 0 : Math.exp(-Math.max(0, releaseTime - lastDragTimestamp) / 55);
+        const skipMomentum = isCancel || motionReduced;
+        const idleDecay = skipMomentum ? 0 : Math.exp(-Math.max(0, releaseTime - lastDragTimestamp) / 55);
 
         if (finishedMode === "free" && !resetOffset) {
             const bounds = activeFreeDragBounds ?? resolveFreeDragBounds();
             activeFreeDragBounds = null;
-            if (isCancel) {
+            if (skipMomentum) {
                 freeDragRestX = clampToRange(freeDragRestX, bounds.minX, bounds.maxX);
                 freeDragRestY = clampToRange(freeDragRestY, bounds.minY, bounds.maxY);
                 springController?.setDrag(freeDragRestX, freeDragRestY, false);
@@ -1912,7 +2104,7 @@ export function createLiquidGlassController(
             freeDragRestX = 0;
             freeDragRestY = 0;
             springController?.setDrag(0, 0, false);
-            if (!isCancel) {
+            if (!skipMomentum && !lite) {
                 springController?.impulseDrag(-dragVelocityX * 0.025 * idleDecay, -dragVelocityY * 0.025 * idleDecay);
             }
         }
@@ -1926,7 +2118,7 @@ export function createLiquidGlassController(
             preventClickUntil = getDragTimestamp() + 80;
             hasDraggedBeyondThreshold = false;
         }
-        effectiveOptions.onDragChange?.(freeDragRestX, freeDragRestY, false);
+
     };
 
     const onInteractivePointerUp = (event: PointerEvent) => {
@@ -1941,6 +2133,7 @@ export function createLiquidGlassController(
             springController?.setTilt(0, 0);
         }
         springController?.release(true);
+        if (wasDragging) effectiveOptions.onDragChange?.(freeDragRestX, freeDragRestY, false);
     };
 
     const onInteractivePointerCancel = (event: Event) => {
@@ -1964,9 +2157,11 @@ export function createLiquidGlassController(
             return;
         }
         isPointerPressed = false;
+        const wasDragging = isPointerDragging;
         finishDragInteraction(event, true);
         springController?.setTilt(0, 0);
         springController?.release(false);
+        if (wasDragging) effectiveOptions.onDragChange?.(freeDragRestX, freeDragRestY, false);
     };
 
     const onInteractiveClickCapture = (event: MouseEvent) => {
@@ -1989,6 +2184,10 @@ export function createLiquidGlassController(
 
     const onInteractiveKeyDown = (event: KeyboardEvent) => {
         if ((event.key === " " || event.key === "Enter") && !event.repeat) {
+            if (config.variant) {
+                element.style.removeProperty("--_lg-spot-x");
+                element.style.removeProperty("--_lg-spot-y");
+            }
             isKeyPressed = true;
             springController?.press();
         }
@@ -2001,7 +2200,22 @@ export function createLiquidGlassController(
         }
     };
 
+    let stopDragLayer: (() => void) | undefined;
+    let directLayer = false;
+    const syncDragLayer = (enabled: boolean) => {
+        if (!enabled || directLayer !== instantDrag) {
+            stopDragLayer?.();
+            stopDragLayer = undefined;
+        }
+        if (!enabled) return;
+        directLayer = instantDrag;
+        stopDragLayer ??= prepareDragLayer(element, directLayer);
+    };
+
     const detachInteractive = () => {
+        syncDragLayer(false);
+        element.style.removeProperty("--_lg-spot-x");
+        element.style.removeProperty("--_lg-spot-y");
         if (interactiveListenersAttached) {
             interactiveListenersAttached = false;
             element.removeEventListener("pointerdown", onInteractivePointerDown);
@@ -2111,7 +2325,7 @@ export function createLiquidGlassController(
                 lastDragYCss = settledY;
                 element.style.setProperty("--lg-drag-y", settledY);
             }
-            element.setAttribute("data-lg-offset", "1");
+            if (element.dataset.lgOffset !== "1") element.setAttribute("data-lg-offset", "1");
         }
         if (lastPressGlowCss) {
             lastPressGlowCss = "";
@@ -2119,16 +2333,10 @@ export function createLiquidGlassController(
         }
     }
 
-    const syncInteractive = () => {
-        const dragMode = resolveDragMode();
-        if (isPointerDragging && activeDragMode !== dragMode) {
-            finishDragInteraction(null, true, true);
-            if (destroyed) return;
-            springController?.setTilt(0, 0);
-            springController?.release(false);
-        }
+    const syncInteractive = (dragMode: ReturnType<typeof resolveDragMode>) => {
+        if (lite && dragMode === null && springController) detachInteractive();
         if (!isInteractiveElement() && dragMode === null) {
-            detachInteractive();
+            if (isInteractiveActive || !lite) detachInteractive();
             return;
         }
         if (lastConfiguredDragMode === "free" && dragMode !== "free") {
@@ -2137,6 +2345,7 @@ export function createLiquidGlassController(
             springController?.setDrag(0, 0, true);
         }
         lastConfiguredDragMode = dragMode;
+        syncDragLayer(dragMode === "free" && !!config.variant && checkIsChromium() && renderMode !== "css");
 
         if (dragMode !== null) {
             element.setAttribute("data-lg-draggable", dragMode);
@@ -2145,42 +2354,10 @@ export function createLiquidGlassController(
         }
         isInteractiveActive = true;
         element.classList.add("lg-interactive");
+        if (lite && dragMode === null && !springController) return;
         if (!springController) {
             springController = createInteractiveSpring(
                 (frame) => {
-                    const scaleXQuant = Math.round(frame.scaleX * 10000);
-                    if (scaleXQuant !== lastScaleXQuant) {
-                        lastScaleXQuant = scaleXQuant;
-                        const nextScaleXCss = frame.scaleX.toFixed(4);
-                        lastSpringScaleXCss = nextScaleXCss;
-                        element.style.setProperty("--lg-spring-scale-x", nextScaleXCss);
-                    }
-                    const scaleYQuant = Math.round(frame.scaleY * 10000);
-                    if (scaleYQuant !== lastScaleYQuant) {
-                        lastScaleYQuant = scaleYQuant;
-                        const nextScaleYCss = frame.scaleY.toFixed(4);
-                        lastSpringScaleYCss = nextScaleYCss;
-                        element.style.setProperty("--lg-spring-scale-y", nextScaleYCss);
-                    }
-                    const [m11, m12, m21, m22] = frame.stretchMatrix;
-                    const m11Quant = Math.round(m11 * 10000);
-                    const m12Quant = Math.round(m12 * 10000);
-                    const m21Quant = Math.round(m21 * 10000);
-                    const m22Quant = Math.round(m22 * 10000);
-                    if (
-                        m11Quant !== lastM11Quant ||
-                        m12Quant !== lastM12Quant ||
-                        m21Quant !== lastM21Quant ||
-                        m22Quant !== lastM22Quant
-                    ) {
-                        lastM11Quant = m11Quant;
-                        lastM12Quant = m12Quant;
-                        lastM21Quant = m21Quant;
-                        lastM22Quant = m22Quant;
-                        const nextStretchMatrixCss = `matrix(${m11.toFixed(4)}, ${m12.toFixed(4)}, ${m21.toFixed(4)}, ${m22.toFixed(4)}, 0, 0)`;
-                        lastStretchMatrixCss = nextStretchMatrixCss;
-                        element.style.setProperty("--lg-stretch-matrix", nextStretchMatrixCss);
-                    }
                     const dragXQuant = Math.round(frame.dragX * 100);
                     if (dragXQuant !== lastDragXQuant) {
                         lastDragXQuant = dragXQuant;
@@ -2196,11 +2373,52 @@ export function createLiquidGlassController(
                         element.style.setProperty("--lg-drag-y", nextDragYCss);
                     }
                     const glowQuant = Math.round(frame.glow * 1000);
-                    if (glowQuant !== lastGlowQuant) {
+                    if (glowQuant !== lastGlowQuant && (!lite || glowQuant || lastPressGlowCss)) {
                         lastGlowQuant = glowQuant;
                         const nextPressGlowCss = frame.glow.toFixed(3);
                         lastPressGlowCss = nextPressGlowCss;
                         element.style.setProperty("--lg-press-glow", nextPressGlowCss);
+                    }
+                    if (lite) {
+                        liteScene?.schedule();
+                        lastSpringDragX = frame.dragX;
+                        lastSpringDragY = frame.dragY;
+                        return;
+                    }
+                    if (!config.variant) {
+                        const scaleXQuant = Math.round(frame.scaleX * 10000);
+                        if (scaleXQuant !== lastScaleXQuant) {
+                            lastScaleXQuant = scaleXQuant;
+                            const nextScaleXCss = frame.scaleX.toFixed(4);
+                            lastSpringScaleXCss = nextScaleXCss;
+                            element.style.setProperty("--lg-spring-scale-x", nextScaleXCss);
+                        }
+                        const scaleYQuant = Math.round(frame.scaleY * 10000);
+                        if (scaleYQuant !== lastScaleYQuant) {
+                            lastScaleYQuant = scaleYQuant;
+                            const nextScaleYCss = frame.scaleY.toFixed(4);
+                            lastSpringScaleYCss = nextScaleYCss;
+                            element.style.setProperty("--lg-spring-scale-y", nextScaleYCss);
+                        }
+                        const [m11, m12, m21, m22] = frame.stretchMatrix;
+                        const m11Quant = Math.round(m11 * 10000);
+                        const m12Quant = Math.round(m12 * 10000);
+                        const m21Quant = Math.round(m21 * 10000);
+                        const m22Quant = Math.round(m22 * 10000);
+                        if (
+                            m11Quant !== lastM11Quant ||
+                            m12Quant !== lastM12Quant ||
+                            m21Quant !== lastM21Quant ||
+                            m22Quant !== lastM22Quant
+                        ) {
+                            lastM11Quant = m11Quant;
+                            lastM12Quant = m12Quant;
+                            lastM21Quant = m21Quant;
+                            lastM22Quant = m22Quant;
+                            const nextStretchMatrixCss = `matrix(${m11.toFixed(4)}, ${m12.toFixed(4)}, ${m21.toFixed(4)}, ${m22.toFixed(4)}, 0, 0)`;
+                            lastStretchMatrixCss = nextStretchMatrixCss;
+                            element.style.setProperty("--lg-stretch-matrix", nextStretchMatrixCss);
+                        }
                     }
                     const prevGlow = pressGlow;
                     const prevTiltH = lightTiltHorizontal;
@@ -2228,7 +2446,7 @@ export function createLiquidGlassController(
                                   bezel: cachedDragBaseBounds.bezel,
                               }
                             : null;
-                        if (!movedBounds && (effectiveOptions.coalesce !== false || activeEngine === "webgl")) {
+                        if (!movedBounds && (coalescing || activeEngine === "webgl")) {
                             const measured = readCoalescenceBounds();
                             if (measured) {
                                 cachedDragBaseBounds = {
@@ -2242,7 +2460,7 @@ export function createLiquidGlassController(
                                 movedBounds = measured;
                             }
                         }
-                        if (movedBounds && effectiveOptions.coalesce !== false) {
+                        if (movedBounds && coalescing) {
                             syncCoalescenceGeometry(
                                 element,
                                 movedBounds.left,
@@ -2264,7 +2482,7 @@ export function createLiquidGlassController(
                             Math.abs(lightTiltHorizontal - prevTiltH) > 0.004 ||
                             Math.abs(lightTiltVertical - prevTiltV) > 0.004)
                     ) {
-                        if (dragMoved && cachedDragBaseBounds && webglRenderer && !webglContextLost && isViewportVisible) {
+                        if (!config.variant && dragMoved && cachedDragBaseBounds && webglRenderer && !webglContextLost && isViewportVisible) {
                             const movedBounds = {
                                 left: cachedDragBaseBounds.baseLeft + frame.dragX,
                                 top: cachedDragBaseBounds.baseTop + frame.dragY,
@@ -2318,6 +2536,14 @@ export function createLiquidGlassController(
                     }
                 },
                 () => {
+                    if (lite) {
+                        if (lastPressGlowCss || (Math.abs(freeDragRestX) < 0.01 && Math.abs(freeDragRestY) < 0.01)) {
+                            clearSpringCssVars(true);
+                        } else if (element.dataset.lgOffset !== "1") {
+                            element.setAttribute("data-lg-offset", "1");
+                        }
+                        return;
+                    }
                     const prevGlow = pressGlow;
                     const prevTiltH = lightTiltHorizontal;
                     const prevTiltV = lightTiltVertical;
@@ -2352,10 +2578,12 @@ export function createLiquidGlassController(
         }
 
         springController.setFreeDragMode?.(dragMode === "free");
-        const { reducedMotionQuery } = getMediaQueries();
-        const prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
-        if (prefersReducedMotion) useDragResolution = false;
-        springController.setReducedMotion(prefersReducedMotion);
+        motionReduced = instantDrag || Boolean(media.reducedMotionQuery?.matches);
+        if (motionReduced) {
+            useDragResolution = false;
+            dragVelocityX = dragVelocityY = 0;
+        }
+        springController.setReducedMotion(motionReduced);
 
         if (!interactiveListenersAttached) {
             interactiveListenersAttached = true;
@@ -2373,7 +2601,7 @@ export function createLiquidGlassController(
 
     const syncAmbientLightTiltSubscription = () => {
         const nextMode =
-            effectiveOptions.lightTilt === "pointer" || effectiveOptions.lightTilt === "gyro"
+            !lite && !config.variant && (effectiveOptions.lightTilt === "pointer" || effectiveOptions.lightTilt === "gyro")
                 ? effectiveOptions.lightTilt
                 : null;
         if (nextMode === ambientLightMode) return;
@@ -2386,7 +2614,7 @@ export function createLiquidGlassController(
                 if (horizontal === baseLightTiltHorizontal && vertical === baseLightTiltVertical) return;
                 baseLightTiltHorizontal = horizontal;
                 baseLightTiltVertical = vertical;
-                if (activeEngine === "webgl" && (!isViewportVisible || (typeof document !== "undefined" && document.hidden))) {
+                if (activeEngine === "webgl" && (!isViewportVisible || element.ownerDocument.hidden)) {
                     pendingAmbientLightSync = true;
                     return;
                 }
@@ -2398,28 +2626,82 @@ export function createLiquidGlassController(
         }
     };
 
-    const applyEngine = () => {
+    const applyEngine = () => selectEngine(false);
+    const selectEngine = (preferScene: boolean) => {
         if (destroyed) return;
+        const revision = ++engineRevision;
         activeFreeDragBounds = null;
         cachedDragBaseBounds = null;
         cachedDragSceneRect = null;
-        effectiveOptions = resolvePresetOptions(options);
-        config = resolveGlassConfigFromEffective(effectiveOptions);
-        webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
+        const oldVariant = config.variant;
+        if (hasInitializedEngine) config = resolveGlassConfigFromEffective(effectiveOptions);
+        const requestedEngine = effectiveOptions.engine ?? "auto";
+        instantDrag = shouldUseLiteGlass(requestedEngine);
+        const candidate = !instantDrag && requestedEngine === "auto" && !!config.variant &&
+            effectiveOptions.draggable === "free";
+        if (candidate && !config.pill) syncShape();
+        autoDrag = candidate && resolveDragMode() === "free";
+        const hasScene = hasSceneInput();
+        const fastDrag = autoDrag && ((preferScene && hasScene) || useSharedDragLens(hasScene));
+        renderMode = fastDrag ? "lite" : requestedEngine;
+        const nextLite = instantDrag || fastDrag;
+        const targetEngine = resolveGlassEngine(renderMode, hasScene);
+        if (activeEngine === "lite" && targetEngine !== "lite") teardownLite();
+        const nextCoalescing = !nextLite && effectiveOptions.coalesce !== false;
+        liteOpticsChanged = false;
+        if (!!oldVariant !== !!config.variant || (hasInitializedEngine && lite !== nextLite)) {
+            if (activeEngine === "wasm-svg") unregisterManagedElement(element);
+            restorePaint();
+            cachedRadiusStr = null;
+            element.style.removeProperty("--_lg-spot-x");
+            element.style.removeProperty("--_lg-spot-y");
+            lastRadiusCss = lastRimOpacityCss = lastSvgBgCss = undefined;
+            lastWebglCoreFilter = "";
+        }
+        if (nextLite && !lite && springController) {
+            pressGlow = springTiltHorizontal = springTiltVertical = dragMotionSpeed = 0;
+            lastSpringDragX = freeDragRestX;
+            lastSpringDragY = freeDragRestY;
+            clearSpringCssVars(true);
+        }
+        lite = nextLite;
+        syncMediaListeners(true);
+        element.toggleAttribute("data-lg-lite", lite);
+        if (coalescing !== nextCoalescing || (!hasInitializedEngine && !lite)) {
+            coalescing = nextCoalescing;
+            syncCoalescenceRegistration();
+        }
+        if (!lite) webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
         syncPillAttribute();
-        syncInteractive();
-        if (destroyed) return;
+        const dragMode = resolveDragMode();
+        let dragFailure: { error: unknown } | undefined;
+        if (isPointerDragging && activeDragMode !== dragMode) {
+            isPointerPressed = false;
+            finishDragInteraction(null, true, true);
+            springController?.setTilt(0, 0);
+            springController?.release(false);
+            try {
+                effectiveOptions.onDragChange?.(freeDragRestX, freeDragRestY, false);
+            } catch (error) {
+                // Finish the requested transition before reporting the callback failure.
+                dragFailure = { error };
+            }
+            if (destroyed || revision !== engineRevision) {
+                if (dragFailure) throw dragFailure.error;
+                return;
+            }
+        }
+        syncInteractive(dragMode);
+        if (destroyed || revision !== engineRevision) return;
         syncEffectiveLightTilt();
         syncAmbientLightTiltSubscription();
-        const requestedEngine = effectiveOptions.engine ?? "auto";
-        if (requestedEngine === "css") {
+        if (lite || requestedEngine === "css") {
             unsubscribeBattery?.();
             unsubscribeBattery = null;
         } else {
             unsubscribeBattery ??= subscribeBatteryChanges(applyEngine);
         }
-        const targetEngine = resolveGlassEngine(requestedEngine, hasSceneInput());
-        if (targetEngine !== "wasm-svg" && (requestedEngine === "auto" || requestedEngine === "wasm-svg") && !isWasmReady()) {
+        if (!lite && targetEngine !== "wasm-svg" && (requestedEngine === "auto" || requestedEngine === "wasm-svg") && !isWasmReady()) {
             unsubWasmReady ??= onWasmReady(() => {
                 unsubWasmReady = null;
                 if (canUseSvgGlass()) applyEngine();
@@ -2429,18 +2711,21 @@ export function createLiquidGlassController(
             unsubWasmReady = null;
         }
 
-        if (targetEngine === "wasm-svg") {
+        if (targetEngine === "lite") {
+            mountLite();
+        } else if (targetEngine === "wasm-svg") {
             mountSvg();
         } else if (targetEngine === "webgl") {
             mountWebgl();
         } else {
             mountCss();
         }
+        if (dragFailure) throw dragFailure.error;
     };
 
     const syncElementResizeObserver = () => {
         const needsResizeObserver =
-            effectiveOptions.coalesce !== false || (activeEngine === "webgl" && !webglContextLost);
+            coalescing || (activeEngine === "webgl" && !webglContextLost);
         if (!needsResizeObserver) {
             unobserveSharedElementResize?.();
             unobserveSharedElementResize = null;
@@ -2452,10 +2737,11 @@ export function createLiquidGlassController(
             cachedDragBaseBounds = null;
             cachedDragSceneRect = null;
             if (activeEngine === "webgl" && !webglContextLost) {
+                notifyPeersOnRender = true;
                 scheduleWebglRender();
                 return;
             }
-            if (effectiveOptions.coalesce !== false) {
+            if (coalescing) {
                 syncCoalescenceState(0, true);
                 applyCoalescenceVisuals();
             }
@@ -2463,7 +2749,7 @@ export function createLiquidGlassController(
     };
 
     const syncCoalescenceRegistration = () => {
-        if (effectiveOptions.coalesce === false) {
+        if (!coalescing) {
             unregisterCoalescence?.();
             unregisterCoalescence = null;
             lastCoalescingState = false;
@@ -2497,6 +2783,11 @@ export function createLiquidGlassController(
         const prevTheme = resolvedTheme;
         syncThemeAttribute(true);
         if (resolvedTheme !== prevTheme) {
+            if (config.variant) {
+                applyEngine();
+                if (activeEngine === "webgl") localSceneCapture?.scheduleCapture();
+                return;
+            }
             if (activeEngine === "webgl") {
                 localSceneCapture?.scheduleCapture();
                 scheduleWebglRender();
@@ -2526,29 +2817,44 @@ export function createLiquidGlassController(
         }
     };
 
-    const unregisterRuntimeClassSync = registerGlassRuntimeClassSync(element, syncRuntimeClasses);
-
-    if (typeof window !== "undefined" && !listenersAttached) {
-        listenersAttached = true;
-        const {
-            reducedMotionQuery,
-            mobileOrTouchQuery,
-            reducedTransparencyQuery,
-            highContrastQuery,
-            forcedColorsQuery,
-            darkColorSchemeQuery,
-        } = getMediaQueries();
-        reducedMotionQuery?.addEventListener?.("change", applyEngine);
-        mobileOrTouchQuery?.addEventListener?.("change", applyEngine);
-        reducedTransparencyQuery?.addEventListener?.("change", applyEngine);
-        highContrastQuery?.addEventListener?.("change", applyEngine);
-        forcedColorsQuery?.addEventListener?.("change", applyEngine);
-        darkColorSchemeQuery?.addEventListener?.("change", onColorSchemeChange);
+    const media = getMediaQueries();
+    const syncMediaListeners = (enabled: boolean) => {
+        if (mediaListenersAttached === enabled) return;
+        mediaListenersAttached = enabled;
+        const method = enabled ? "addEventListener" : "removeEventListener";
+        media.reducedMotionQuery?.[method]?.("change", applyEngine);
+        media.mobileOrTouchQuery?.[method]?.("change", applyEngine);
+        media.reducedTransparencyQuery?.[method]?.("change", applyEngine);
+        media.highContrastQuery?.[method]?.("change", applyEngine);
+        media.forcedColorsQuery?.[method]?.("change", applyEngine);
+    };
+    if (options.injectStyles !== false) {
+        ensureGlassStyles(element, { nonce: options.styleNonce });
     }
-
-    syncCoalescenceRegistration();
-
-    applyEngine();
+    registerControllerOwnedElement(element);
+    const hadSurfaceClass = element.classList.contains("lg-surface");
+    const initialDataAttrs = new Map<string, string | null>();
+    for (const attrName of PRESERVED_DATA_ATTRS) {
+        initialDataAttrs.set(attrName, element.getAttribute(attrName));
+    }
+    const unregisterRuntimeClassSync = registerGlassRuntimeClassSync(element, syncRuntimeClasses);
+    const unsubscribePressure = subscribeRenderPressure(() => {
+        if (instantDrag !== shouldUseLiteGlass(effectiveOptions.engine) || (lite && activeEngine !== resolveGlassEngine(renderMode, hasSceneInput()))) applyEngine();
+    });
+    try {
+        element.setAttribute("data-lg-surface", "");
+        element.classList.add("lg-surface");
+        media.darkColorSchemeQuery?.addEventListener?.("change", onColorSchemeChange);
+        applyEngine();
+    } catch (error) {
+        // No instance will reach the caller to release partially acquired resources.
+        try {
+            destroy();
+        } catch (cleanupError) {
+            console.error("[LiquidGlass] Controller rollback failed", cleanupError);
+        }
+        throw error;
+    }
 
     return {
         element,
@@ -2559,36 +2865,50 @@ export function createLiquidGlassController(
             if (destroyed) return;
             const changedKeys = Object.keys(newOptions);
             if (changedKeys.length === 0) return;
-            let uniformOnlyPatch = hasInitializedEngine && activeEngine === "webgl";
-            if (uniformOnlyPatch) {
-                for (let index = 0; index < changedKeys.length; index += 1) {
-                    if (!UNIFORM_ONLY_OPTION_KEYS.has(changedKeys[index]!)) {
-                        uniformOnlyPatch = false;
-                        break;
+            if (activeEngine === "lite" && changedKeys.every(key => LITE_OPTICS_KEYS.has(key)) && shouldUseLiteGlass(renderMode)) {
+                Object.assign(options, newOptions);
+                if (effectiveOptions !== options) {
+                    if (changedKeys.some(key => options[key as keyof LiquidGlassOptions] === undefined)) {
+                        effectiveOptions = resolvePresetOptions(options);
+                    } else {
+                        Object.assign(effectiveOptions, newOptions);
                     }
                 }
+                if ("highlight" in newOptions) syncRimOpacity();
+                if (changedKeys.every(key => key === "highlight" || key === "pixelRatio")) return;
+                liteOpticsChanged = true;
+                updateLiteSurface(element, liteConfig);
+                return;
             }
-            if (uniformOnlyPatch) {
-                options = { ...options, ...newOptions };
-                effectiveOptions = resolvePresetOptions(options);
+            const prevPixelRatio = effectiveOptions.pixelRatio;
+            options = { ...options, ...newOptions };
+            effectiveOptions = resolvePresetOptions(options);
+            const fastKeys = !hasInitializedEngine || shouldUseLiteGlass(effectiveOptions.engine) ? null
+                : activeEngine === "webgl" ? (config.variant ? MATERIAL_UNIFORM_KEYS : UNIFORM_ONLY_OPTION_KEYS)
+                : activeEngine === "wasm-svg" && config.variant ? MATERIAL_OPTICS_KEYS : null;
+            if (
+                fastKeys && changedKeys.every(key => fastKeys.has(key)) &&
+                (activeEngine !== "wasm-svg" || canUseSvgGlass())
+            ) {
                 config = resolveGlassConfigFromEffective(effectiveOptions);
-                webglCoreFilter = formatGlassCoreFilter(config.coreFilter, config.saturation);
-                if ("highlight" in newOptions) {
-                    const nextRimOpacity = formatRimOpacityCss(effectiveOptions.highlight);
-                    if (lastRimOpacityCss !== nextRimOpacity) {
-                        lastRimOpacityCss = nextRimOpacity;
-                        if (nextRimOpacity === null) {
-                            element.style.removeProperty("--lg-rim-opacity");
-                        } else {
-                            element.style.setProperty("--lg-rim-opacity", nextRimOpacity);
-                        }
-                    }
+                const previousTheme = resolvedTheme;
+                if (config.variant) {
+                    if (effectiveOptions.theme !== "dark" && effectiveOptions.theme !== "light") syncThemeAttribute();
+                    config.dark = resolvedTheme === "dark";
                 }
+                if (activeEngine === "wasm-svg") {
+                    updateManagedOptics(element, config);
+                    if ("highlight" in newOptions) syncRimOpacity();
+                    return;
+                }
+                if ("saturation" in newOptions || previousTheme !== resolvedTheme) {
+                    webglCoreFilter = config.variant && effectiveOptions.coreFilter === undefined
+                        ? materialFallback(config, !!config.dark)
+                        : formatGlassCoreFilter(config.coreFilter, config.saturation);
+                }
+                if ("highlight" in newOptions) syncRimOpacity();
                 if ("lightTilt" in newOptions) {
-                    if (
-                        effectiveOptions.lightTilt !== "pointer" &&
-                        effectiveOptions.lightTilt !== "gyro"
-                    ) {
+                    if (effectiveOptions.lightTilt !== "pointer" && effectiveOptions.lightTilt !== "gyro") {
                         const staticTilt = extractStaticLightTilt(effectiveOptions.lightTilt);
                         baseLightTiltHorizontal = staticTilt.horizontal;
                         baseLightTiltVertical = staticTilt.vertical;
@@ -2599,12 +2919,9 @@ export function createLiquidGlassController(
                 scheduleWebglRender();
                 return;
             }
-            const prevPixelRatio = effectiveOptions.pixelRatio;
             const prevRadius = config.radius;
             const prevPill = config.pill;
             const prevCornerStyle = config.cornerStyle;
-            options = { ...options, ...newOptions };
-            effectiveOptions = resolvePresetOptions(options);
             if ("lightTilt" in newOptions || "preset" in newOptions) {
                 if (
                     effectiveOptions.lightTilt !== "pointer" &&
@@ -2617,7 +2934,6 @@ export function createLiquidGlassController(
                 syncEffectiveLightTilt();
                 syncAmbientLightTiltSubscription();
             }
-            syncCoalescenceRegistration();
             if ("sceneCanvas" in newOptions) {
                 const nextCanvas = newOptions.sceneCanvas ?? null;
                 if (nextCanvas !== externalSceneCanvas || nextCanvas !== null) {
@@ -2661,6 +2977,7 @@ export function createLiquidGlassController(
         },
         setDragOffset(offsetX: number, offsetY: number, animate = true) {
             if (destroyed) return;
+            if (activeEngine === "lite") syncLiteDensity(element.ownerDocument);
             const dragMode = resolveDragMode();
             const safeX = Number.isFinite(offsetX) ? offsetX : 0;
             const safeY = Number.isFinite(offsetY) ? offsetY : 0;
@@ -2682,7 +2999,7 @@ export function createLiquidGlassController(
             freeDragRestY = clampedY;
             if (springController) {
                 springController.setDrag(clampedX, clampedY, !animate);
-                if (!animate) {
+                if (!instantDrag && !animate) {
                     lastSpringDragX = clampedX;
                     lastSpringDragY = clampedY;
                     clearSpringCssVars(true);
@@ -2695,6 +3012,7 @@ export function createLiquidGlassController(
                 lastSpringDragX = clampedX;
                 lastSpringDragY = clampedY;
                 clearSpringCssVars(true);
+                liteScene?.schedule();
                 syncCoalescenceState(0, true);
                 if (activeEngine === "webgl") {
                     scheduleWebglRender();
@@ -2703,6 +3021,8 @@ export function createLiquidGlassController(
             effectiveOptions.onDragChange?.(clampedX, clampedY, false);
         },
         refreshMotion(sceneChanged = false) {
+            if (sceneChanged) liteScene?.refresh();
+            else liteScene?.schedule();
             if (destroyed || activeEngine !== "webgl") return;
             sceneUploadPending ||= sceneChanged;
             notifyPeersOnRender = true;
@@ -2716,9 +3036,18 @@ export function createLiquidGlassController(
             cachedRadiusStr = null;
             const existingState = elementStateMap.get(element);
             syncThemeAttribute(true);
+            if (instantDrag !== shouldUseLiteGlass(effectiveOptions.engine) ||
+                (config.variant && config.dark !== (resolvedTheme === "dark"))) {
+                applyEngine();
+                localSceneCapture?.scheduleCapture();
+                return;
+            }
             if (existingState) existingState.cachedRadiusStr = null;
-            const targetEngine = resolveGlassEngine(effectiveOptions.engine ?? "auto", hasSceneInput());
-            if (targetEngine !== activeEngine) {
+            const hasScene = hasSceneInput();
+            const targetEngine = resolveGlassEngine(renderMode, hasScene);
+            if (targetEngine !== activeEngine ||
+                (liteScene && (liteScene.background !== liteBackground || liteScene.ownerDocument !== element.ownerDocument)) ||
+                (autoDrag && activeEngine === "lite" && !useSharedDragLens(hasScene))) {
                 if (targetEngine === "webgl" && activeEngine === "css" && isWebglSlotOnStandby(webglPoolEntry)) {
                     syncCoalescenceState(0, true);
                     applyCoalescenceVisuals();
@@ -2727,7 +3056,11 @@ export function createLiquidGlassController(
                 applyEngine();
                 return;
             }
-            if (activeEngine === "webgl") {
+            if (activeEngine === "lite") {
+                updateLiteSurface(element, liteConfig, true);
+                liteScene?.refresh();
+            } else if (activeEngine === "webgl") {
+                syncViewportWindow();
                 if (localSceneCapture) {
                     const nextBackdropKey = getSceneBackdropKey();
                     if (nextBackdropKey !== lastSceneBackdropKey) {
@@ -2757,6 +3090,7 @@ export function createLiquidGlassController(
                 sceneEl = nextSceneEl;
                 options.sceneElement = nextSceneEl;
             }
+            effectiveOptions = resolvePresetOptions(options);
             if (canvas) {
                 unsubscribeCapture?.();
                 unsubscribeCapture = null;
@@ -2764,8 +3098,10 @@ export function createLiquidGlassController(
                 localSceneCapture = null;
                 capturedSceneCanvas = null;
             }
-            const targetEngine = resolveGlassEngine(effectiveOptions.engine ?? "auto", hasSceneInput());
-            if (targetEngine !== activeEngine) {
+            const hasScene = hasSceneInput();
+            const targetEngine = resolveGlassEngine(renderMode, hasScene);
+            if (targetEngine !== activeEngine || instantDrag !== shouldUseLiteGlass(effectiveOptions.engine) ||
+                (autoDrag && useSharedDragLens(hasScene) !== lite)) {
                 applyEngine();
                 return;
             }
@@ -2776,70 +3112,55 @@ export function createLiquidGlassController(
                     observeExternalScene(canvas, sceneEl);
                     scheduleWebglRender();
                 }
-            } else {
+            } else if (!lite || activeEngine === "lite") {
                 applyEngine();
             }
         },
-        destroy() {
-            if (destroyed) return;
-            destroyed = true;
-            unregisterRuntimeClassSync();
-            unsubWasmReady?.();
-            unsubWasmReady = null;
-            unsubSvgDowngrade?.();
-            unsubSvgDowngrade = null;
-            unsubscribeBattery?.();
-            unsubscribeBattery = null;
-            unsubAmbientLightTilt?.();
-            unsubAmbientLightTilt = null;
-            ambientLightMode = null;
-            unregisterControllerOwnedElement(element);
-            if (listenersAttached) {
-                const {
-                    reducedMotionQuery,
-                    mobileOrTouchQuery,
-                    reducedTransparencyQuery,
-                    highContrastQuery,
-                    forcedColorsQuery,
-                    darkColorSchemeQuery,
-                } = getMediaQueries();
-                reducedMotionQuery?.removeEventListener?.("change", applyEngine);
-                mobileOrTouchQuery?.removeEventListener?.("change", applyEngine);
-                reducedTransparencyQuery?.removeEventListener?.("change", applyEngine);
-                highContrastQuery?.removeEventListener?.("change", applyEngine);
-                forcedColorsQuery?.removeEventListener?.("change", applyEngine);
-                darkColorSchemeQuery?.removeEventListener?.("change", onColorSchemeChange);
-            }
-            detachInteractive();
-            clearLightTiltCssVars();
-            unobserveSharedElementResize?.();
-            unobserveSharedElementResize = null;
-            unregisterCoalescence?.();
-            unregisterCoalescence = null;
-            teardownWebgl();
-            releaseWebglSlot(webglPoolEntry, true);
-            unregisterManagedElement(element);
-            element.classList.remove("lg-on", "lg-hollow", "lg-interactive");
-            if (!hadSurfaceClass) element.classList.remove("lg-surface");
-            for (const [attrName, originalValue] of initialDataAttrs.entries()) {
-                if (originalValue !== null) {
-                    element.setAttribute(attrName, originalValue);
-                } else {
-                    element.removeAttribute(attrName);
-                }
-            }
-            element.removeAttribute("data-lg-webgl-scene");
-            element.removeAttribute("data-lg-coalescing");
-            element.style.removeProperty("--lg-filter");
-            element.style.removeProperty("--lg-tint");
-            element.style.removeProperty("--lg-bg");
-            element.style.removeProperty("--lg-radius");
-            element.style.removeProperty("--lg-rim-opacity");
-            element.style.removeProperty("--lg-refraction-fade");
-            element.style.removeProperty("--lg-bleed");
-            element.style.removeProperty("--lg-interference");
-        },
+        destroy,
     };
+
+    function destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        teardownLite();
+        unregisterRuntimeClassSync();
+        unsubscribePressure();
+        unsubWasmReady?.();
+        unsubWasmReady = null;
+        unsubscribeBattery?.();
+        unsubscribeBattery = null;
+        unsubAmbientLightTilt?.();
+        unsubAmbientLightTilt = null;
+        ambientLightMode = null;
+        syncMediaListeners(false);
+        media.darkColorSchemeQuery?.removeEventListener?.("change", onColorSchemeChange);
+        detachInteractive();
+        clearLightTiltCssVars();
+        unobserveSharedElementResize?.();
+        unobserveSharedElementResize = null;
+        unregisterCoalescence?.();
+        unregisterCoalescence = null;
+        teardownWebgl();
+        unregisterManagedElement(element);
+        unregisterControllerOwnedElement(element);
+        element.classList.remove("lg-on", "lg-hollow", "lg-interactive");
+        if (!hadSurfaceClass) element.classList.remove("lg-surface");
+        for (const [attrName, originalValue] of initialDataAttrs.entries()) {
+            if (originalValue !== null) {
+                element.setAttribute(attrName, originalValue);
+            } else {
+                element.removeAttribute(attrName);
+            }
+        }
+        element.removeAttribute("data-lg-webgl-scene");
+        element.removeAttribute("data-lg-coalescing");
+        restorePaint();
+        element.style.removeProperty("--lg-refraction-fade");
+        element.style.removeProperty("--lg-bleed");
+        element.style.removeProperty("--lg-interference");
+        // Promotion may run another controller's onEngineChange synchronously.
+        releaseWebglSlot(webglPoolEntry, true);
+    }
 }
 
 export { isWasmReady };

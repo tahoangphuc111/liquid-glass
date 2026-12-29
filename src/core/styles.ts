@@ -1,4 +1,6 @@
+import { materialFallback, materialFallbackShadow } from "./material.js";
 import rawLiquidGlassStyles from "../styles.css?raw";
+import liteStyles from "../lite.css?raw";
 import {
     formatCssFallbackFilter,
     formatGlassCoreFilter,
@@ -6,6 +8,7 @@ import {
     resolveGlassTheme,
     resolvePresetOptions,
 } from "./config.js";
+import { shouldUseLiteGlass } from "./renderBudget.js";
 import { parseCssColorToRgb } from "./cssColor.js";
 import type {
     EnsureGlassStylesOptions,
@@ -17,7 +20,7 @@ import type {
 
 export const STYLE_ELEMENT_ATTRIBUTE = "data-lg-styles";
 export const STYLE_ELEMENT_VALUE = "core";
-export const LIQUID_GLASS_STYLES: string = rawLiquidGlassStyles;
+export const LIQUID_GLASS_STYLES = rawLiquidGlassStyles + liteStyles;
 
 const STYLE_ELEMENT_SELECTOR = `style[${STYLE_ELEMENT_ATTRIBUTE}="${STYLE_ELEMENT_VALUE}"]`;
 
@@ -25,7 +28,6 @@ let autoInjectStylesEnabled = true;
 let configuredStyleNonce: string | undefined;
 
 const injectedStylesByRoot = new WeakMap<Document | ShadowRoot, HTMLStyleElement>();
-const externalStylesDetectedByDoc = new WeakMap<Document, string>();
 
 export function configureGlassStyles(options: GlassStyleOptions): void {
     if (typeof options.autoInject === "boolean") {
@@ -80,41 +82,17 @@ export function resolveGlassStyleRoot(
 }
 
 function hasExternalGlassStylesheet(doc: Document): boolean {
-    const sheetCount = doc.styleSheets?.length ?? 0;
-    const adoptedCount =
-        "adoptedStyleSheets" in doc && Array.isArray(doc.adoptedStyleSheets)
-            ? doc.adoptedStyleSheets.length
-            : 0;
-    if (sheetCount === 0 && adoptedCount === 0) {
-        externalStylesDetectedByDoc.delete(doc);
-        return false;
-    }
-    const sheetSignature = `${sheetCount}:${adoptedCount}`;
-    if (externalStylesDetectedByDoc.get(doc) === sheetSignature) {
-        return true;
-    }
-    const rootElement = doc.documentElement;
-    if (!rootElement) {
-        externalStylesDetectedByDoc.delete(doc);
-        return false;
-    }
+    const root = doc.documentElement;
+    if (!root || (!doc.styleSheets?.length && !doc.adoptedStyleSheets?.length)) return false;
     const view = doc.defaultView ?? (typeof window !== "undefined" ? window : null);
-    if (!view || typeof view.getComputedStyle !== "function") {
-        externalStylesDetectedByDoc.delete(doc);
-        return false;
-    }
+    if (!view || typeof view.getComputedStyle !== "function") return false;
+    // CSSOM edits, disabled sheets and media changes can all preserve sheet
+    // identity and count. Ask the cascade directly, without walking every sheet.
     try {
-        const marker = view.getComputedStyle(rootElement).getPropertyValue("--lg-styles-loaded").trim();
-        if (marker === "1") {
-            externalStylesDetectedByDoc.set(doc, sheetSignature);
-            return true;
-        }
+        return view.getComputedStyle(root).getPropertyValue("--lg-styles-loaded").trim() === "1";
     } catch {
-        externalStylesDetectedByDoc.delete(doc);
         return false;
     }
-    externalStylesDetectedByDoc.delete(doc);
-    return false;
 }
 
 function resolveStyleNonce(doc: Document, explicitNonce?: string): string | undefined {
@@ -155,12 +133,7 @@ function findFirstStylesheetChild(container: ParentNode): ChildNode | null {
     return null;
 }
 
-function insertStyleAtCascadeStart(root: Document | ShadowRoot, styleElement: HTMLStyleElement): void {
-    const container: ParentNode | null = isShadowRootNode(root)
-        ? root
-        : root.head ?? root.documentElement;
-    if (!container) return;
-
+function insertStyleAtCascadeStart(container: ParentNode, styleElement: HTMLStyleElement): void {
     const firstSheet = findFirstStylesheetChild(container);
     if (firstSheet) {
         container.insertBefore(styleElement, firstSheet);
@@ -189,10 +162,16 @@ export function ensureGlassStyles(
 
     const cached = injectedStylesByRoot.get(root);
     if (cached) {
-        if (cached.isConnected) {
+        if (
+            cached.getRootNode() === root &&
+            cached.getAttribute(STYLE_ELEMENT_ATTRIBUTE) === STYLE_ELEMENT_VALUE
+        ) {
             const explicitNonce = options?.nonce?.trim();
             if (explicitNonce && cached.getAttribute("nonce") !== explicitNonce) {
                 cached.setAttribute("nonce", explicitNonce);
+            }
+            if (isDocumentNode(root) && cached.parentNode === root.documentElement && root.head) {
+                insertStyleAtCascadeStart(root.head, cached);
             }
             return cached;
         }
@@ -209,6 +188,8 @@ export function ensureGlassStyles(
         return null;
     }
 
+    const container = isDocumentNode(root) ? root.head ?? root.documentElement : root;
+    if (!container) return null;
     const styleElement = ownerDoc.createElement("style");
     styleElement.setAttribute(STYLE_ELEMENT_ATTRIBUTE, STYLE_ELEMENT_VALUE);
     const nonce = resolveStyleNonce(ownerDoc, options?.nonce);
@@ -216,7 +197,12 @@ export function ensureGlassStyles(
         styleElement.setAttribute("nonce", nonce);
     }
     styleElement.textContent = LIQUID_GLASS_STYLES;
-    insertStyleAtCascadeStart(root, styleElement);
+    if (container === ownerDoc.documentElement) {
+        // Until a head exists, stay ahead of any styles in the body.
+        container.prepend(styleElement);
+    } else {
+        insertStyleAtCascadeStart(container, styleElement);
+    }
     injectedStylesByRoot.set(root, styleElement);
     return styleElement;
 }
@@ -225,27 +211,13 @@ export function removeGlassStyles(target?: Node | Document | ShadowRoot | null):
     const root = resolveGlassStyleRoot(target);
     if (!root) return false;
 
-    if (isDocumentNode(root)) {
-        externalStylesDetectedByDoc.delete(root);
-    }
-
-    let removed = false;
-    const cached = injectedStylesByRoot.get(root);
-    if (cached) {
-        injectedStylesByRoot.delete(root);
-        if (cached.parentNode) {
-            cached.remove();
-            removed = true;
-        }
-    }
-
+    // A cached node may now belong to another root or have lost its marker.
+    injectedStylesByRoot.delete(root);
     const existingNodes = root.querySelectorAll<HTMLStyleElement>(STYLE_ELEMENT_SELECTOR);
     for (let index = 0; index < existingNodes.length; index += 1) {
         existingNodes[index]!.remove();
-        removed = true;
     }
-
-    return removed;
+    return existingNodes.length > 0;
 }
 
 export function resetGlassStylesForTesting(): void {
@@ -312,33 +284,42 @@ export function buildGlassCssStyle(options: LiquidGlassOptions = {}): GlassCssPr
     const config = resolveGlassConfigFromEffective(effective);
     const resolvedTheme = resolveGlassTheme(effective.theme);
     const isDark = resolvedTheme === "dark";
+    const lite = shouldUseLiteGlass(effective.engine);
+    const clear = config.variant === "clear";
 
     const radiusCss = config.pill ? "9999px" : `${config.radius}px`;
-    const filterCss =
+    const filterCss = lite ? "none" :
         effective.coreFilter !== undefined
             ? formatGlassCoreFilter(effective.coreFilter, config.saturation)
-            : formatCssFallbackFilter(
+            : config.variant ? materialFallback(config, isDark) : formatCssFallbackFilter(
                   config.saturation,
                   effective.blur === undefined ? undefined : config.blur,
               );
 
     const customTint = formatStaticTintColor(effective.tintColor, effective.tintOpacity);
+    const liteTint = isDark ? (clear ? "rgba(20, 21, 27, 0.55)" : "rgba(30, 31, 37, 0.74)")
+        : clear ? "rgba(255, 255, 255, 0.48)" : "rgba(250, 251, 255, 0.72)";
     const backgroundColor =
-        customTint ?? (isDark ? "rgba(28, 28, 30, 0.42)" : "rgba(255, 255, 255, 0.09)");
+        customTint ?? (lite ? liteTint : config.variant ? "transparent" : isDark ? "rgba(28, 28, 30, 0.42)" : "rgba(255, 255, 255, 0.09)");
 
-    const rawHighlight =
+    const rawHighlight = config.highlight ?? (
         typeof effective.highlight === "number" && Number.isFinite(effective.highlight)
             ? Math.max(0, Math.min(1.5, effective.highlight))
-            : 0.44;
+            : 0.44);
     const rimOpacity = String(Number(rawHighlight.toFixed(3)));
-    const lightAngle = resolveStaticLightAngle(effective.lightTilt);
+    const lightAngle = lite || config.variant ? undefined : resolveStaticLightAngle(effective.lightTilt);
     const gradientAngle = lightAngle ?? "180deg";
 
-    const backgroundImage = isDark
+    const line = `rgb(255 255 255 / ${rawHighlight * (config.variant === "clear" ? 0.58 : isDark ? 0.53 : 0.96)})`;
+    const backgroundImage = lite
+        ? `linear-gradient(180deg, var(--lg-rim-top-color, ${line}), rgb(255 255 255 / .09) 1.5px, transparent 48%, rgb(0 0 0 / .04) calc(100% - 1.5px), var(--lg-rim-bottom-color, ${line}))`
+        : config.variant
+        ? `linear-gradient(to bottom, var(--lg-rim-top-color, ${line}), transparent 1.5px), linear-gradient(to top, var(--lg-rim-bottom-color, ${line}), transparent 1.5px)`
+        : isDark
         ? `linear-gradient(${gradientAngle}, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.015) 34%, rgba(0, 0, 0, 0.08) 78%, rgba(255, 255, 255, 0.045) 100%)`
         : `linear-gradient(${gradientAngle}, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.025) 28%, rgba(0, 0, 0, 0.025) 76%, rgba(255, 255, 255, 0.07) 100%)`;
 
-    const boxShadow = isDark
+    const boxShadow = lite ? "0 1px 3px rgb(0 0 0 / .08)" : config.variant ? materialFallbackShadow(config.variant === "clear", isDark, rawHighlight) : isDark
         ? "inset 0 0 0 0.5px rgba(255, 255, 255, 0.10), inset 0 1.5px 6px -2px rgba(255, 255, 255, 0.16), inset 0 -2.5px 7px -3px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 24px -8px rgba(0, 0, 0, 0.46), 0 24px 48px -14px rgba(0, 0, 0, 0.56)"
         : "inset 0 0 0 0.25px rgba(0, 0, 0, 0.36), inset 0 1.5px 6px -2px rgba(255, 255, 255, 0.36), inset 0 -2.5px 7px -3px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.07), 0 8px 20px -6px rgba(0, 0, 0, 0.12), 0 20px 40px -14px rgba(0, 0, 0, 0.17)";
 

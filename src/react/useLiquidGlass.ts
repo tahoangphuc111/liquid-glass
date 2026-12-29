@@ -15,6 +15,7 @@ import {
     serializeDragBoundsKey,
     useLiquidGlassContext,
 } from "./context.js";
+import { useCommittedRef } from "./useCommittedRef.js";
 
 export interface UseLiquidGlassResult {
     engine: GlassEngine;
@@ -33,36 +34,29 @@ export function useLiquidGlass(
     const [engine, setEngine] = useState<GlassEngine>("css");
 
     const { sceneElement, sceneCanvas } = resolveContextSceneTargets(options, context);
-    const onEngineChangeRef = useRef(options.onEngineChange);
-    onEngineChangeRef.current = options.onEngineChange;
-    const defaultOnEngineChangeRef = useRef(context?.defaults?.onEngineChange);
-    defaultOnEngineChangeRef.current = context?.defaults?.onEngineChange;
-    const onDragChangeRef = useRef(options.onDragChange);
-    onDragChangeRef.current = options.onDragChange;
-    const defaultOnDragChangeRef = useRef(context?.defaults?.onDragChange);
-    defaultOnDragChangeRef.current = context?.defaults?.onDragChange;
+    const callbacks = useCommittedRef({
+        onEngineChange: options.onEngineChange ?? context?.defaults.onEngineChange,
+        onDragChange: options.onDragChange ?? context?.defaults.onDragChange,
+    });
 
     const handleDragChange = useCallback(
         (offsetX: number, offsetY: number, isDragging: boolean) => {
-            const dragCallback = onDragChangeRef.current ?? defaultOnDragChangeRef.current;
-            dragCallback?.(offsetX, offsetY, isDragging);
+            callbacks.current.onDragChange?.(offsetX, offsetY, isDragging);
         },
         [],
     );
     const handleEngineChange = useCallback((nextEngine: GlassEngine) => {
         setEngine(nextEngine);
-        const engineCallback = onEngineChangeRef.current ?? defaultOnEngineChangeRef.current;
-        engineCallback?.(nextEngine);
+        callbacks.current.onEngineChange?.(nextEngine);
     }, []);
 
-    const latestMergedOptionsRef = useRef<LiquidGlassOptions>({});
-    latestMergedOptionsRef.current = {
+    const latestMergedOptionsRef = useCommittedRef<LiquidGlassOptions>({
         ...mergeGlassOptions(context?.defaults, options),
         sceneCanvas,
         sceneElement,
         onDragChange: handleDragChange,
         onEngineChange: handleEngineChange,
-    };
+    });
 
     const syncTargetElement = useCallback(() => {
         const element = targetRef.current;

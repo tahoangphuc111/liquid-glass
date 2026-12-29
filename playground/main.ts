@@ -1,13 +1,18 @@
 import "../src/styles.css";
+import "../src/lite.css";
 import "./playground.css";
 import { parseCssColorToRgb } from "../src/core/cssColor.js";
+import { prepareDragLayer } from "../src/core/controller.js";
 import {
     DEFAULT_ABBE_NUMBER,
     DEFAULT_CHROMATIC_ABERRATION,
     GLASS_PRESETS,
+    checkIsChromium,
+    computeMergedOptionPatch,
     createGlassSwitch,
     createLiquidGlass,
     getLiquidGlassStats,
+    shouldUseLiteGlass,
     type GlassEngineMode,
     type GlassPreset,
     type GlassRefractionDirection,
@@ -38,13 +43,23 @@ function drawSceneCanvas(canvas: HTMLCanvasElement): void {
     }
 
     ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
-    ctx.font = "700 32px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.font = "700 32px system-ui, sans-serif";
     ctx.fillText("REFRACTION GRID 12345", 32, 120);
 }
 
 const sceneEl = document.getElementById("scene")!;
 const sceneArt = document.getElementById("scene-art") as HTMLCanvasElement;
-drawSceneCanvas(sceneArt);
+const params = new URLSearchParams(window.location.search);
+const queryEngine = params.get("engine");
+let sceneDrawn = false;
+
+function syncSceneCost(lite: boolean) {
+    document.documentElement.toggleAttribute("data-lite", lite);
+    if (!sceneDrawn) {
+        drawSceneCanvas(sceneArt);
+        sceneDrawn = true;
+    }
+}
 
 const dockEl = document.getElementById("glass-dock")!;
 const panelEl = document.getElementById("glass-panel")!;
@@ -54,6 +69,29 @@ const sliderEl = document.getElementById("glass-slider") as HTMLInputElement;
 const switchEl = document.getElementById("glass-switch")!;
 const engineBadge = document.getElementById("engine-badge")!;
 const statsOutput = document.getElementById("stats-output")!;
+
+const rimColors = document.getElementById("rim-colors")!;
+const rimControls = ["top", "bottom"].map(edge => {
+    const enabled = document.getElementById(`rim-${edge}-enabled`) as HTMLInputElement;
+    const color = document.getElementById(`rim-${edge}`) as HTMLInputElement;
+    const apply = () => {
+        const property = `--lg-rim-${edge}-color`;
+        for (const surface of [dockEl, panelEl, pillEl, circleEl]) {
+            if (enabled.checked) surface.style.setProperty(property, color.value);
+            else surface.style.removeProperty(property);
+        }
+    };
+    enabled.addEventListener("change", apply);
+    color.addEventListener("input", () => {
+        enabled.checked = true;
+        apply();
+    });
+    return () => {
+        enabled.checked = false;
+        color.value = color.defaultValue;
+        apply();
+    };
+});
 
 const controlsPanel = document.getElementById("controls-panel")!;
 const ctrlEngine = document.getElementById("ctrl-engine") as HTMLSelectElement;
@@ -101,8 +139,16 @@ function hexToRgba(hex: string, alpha: number): string {
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+let statsPending = false;
+function scheduleStats(): void {
+    if (statsPending) return;
+    statsPending = true;
+    requestAnimationFrame(refreshStats);
+}
+
 function readOptions(): LiquidGlassOptions {
     return {
+        preset: (ctrlPreset.value || undefined) as GlassPreset | undefined,
         sceneElement: sceneEl,
         engine: ctrlEngine.value as GlassEngineMode,
         theme: ctrlTheme.value as GlassTheme,
@@ -126,37 +172,32 @@ function readOptions(): LiquidGlassOptions {
         coalesce: ctrlCoalesce.checked,
         chromaticAberration: ctrlChroma.valueAsNumber,
         abbeNumber: Number(ctrlAbbe.value),
-        onEngineChange() {
-            requestAnimationFrame(refreshStats);
-        },
+        onEngineChange: scheduleStats,
     };
 }
 
+let chromaEdited = false;
+applyPresetValues("regular");
+
+if (queryEngine && Array.from(ctrlEngine.options).some(option => option.value === queryEngine)) {
+    ctrlEngine.value = queryEngine;
+}
+if (shouldUseLiteGlass(ctrlEngine.value as GlassEngineMode)) ctrlChroma.value = "0.25";
+let lastOptions = readOptions();
+syncSceneCost(shouldUseLiteGlass(lastOptions.engine));
 const dockGlass = createLiquidGlass(dockEl, {
-    ...readOptions(),
-    pill: true,
+    ...lastOptions, pill: true, interactive: true, draggable: false,
 });
+const panelGlass = createLiquidGlass(panelEl, { ...lastOptions, interactive: true, draggable: false });
+const pillGlass = createLiquidGlass(pillEl, { ...lastOptions, pill: true });
+const circleGlass = createLiquidGlass(circleEl, { ...lastOptions, pill: true });
 
-const panelGlass = createLiquidGlass(panelEl, readOptions());
+function toSliderOptions({ engine, theme, sharpness, chromaticAberration, abbeNumber, saturation }: LiquidGlassOptions) {
+    return { engine, theme, sharpness, chromaticAberration, abbeNumber, saturation };
+}
 
-const pillGlass = createLiquidGlass(pillEl, {
-    ...readOptions(),
-    pill: true,
-});
-
-const circleGlass = createLiquidGlass(circleEl, {
-    ...readOptions(),
-    pill: true,
-});
-
-const sliderGlass = sliderEl.glassEffect({
-    sceneElement: sceneEl,
-    engine: ctrlEngine.value as GlassEngineMode,
-    theme: ctrlTheme.value as GlassTheme,
-    sharpness: ctrlSharpness.valueAsNumber < 0 ? undefined : ctrlSharpness.valueAsNumber,
-    chromaticAberration: ctrlChroma.valueAsNumber,
-    abbeNumber: Number(ctrlAbbe.value),
-});
+let lastSliderOptions = toSliderOptions(lastOptions);
+const sliderGlass = sliderEl.glassEffect({ ...lastSliderOptions, sceneElement: sceneEl });
 
 function toSwitchGlassOptions(options: LiquidGlassOptions): LiquidGlassSwitchOptions {
     return {
@@ -187,17 +228,25 @@ function applySwitchStyleVars(): void {
 
 applySwitchStyleVars();
 
+let lastSwitchOptions = toSwitchGlassOptions(lastOptions);
 const switchGlass = createGlassSwitch(switchEl, {
-    ...toSwitchGlassOptions(readOptions()),
+    ...lastSwitchOptions,
     defaultValue: "home",
 });
 
 function refreshStats() {
+    statsPending = false;
     const stats = getLiquidGlassStats();
+    const lite = panelEl.hasAttribute("data-lg-lite");
+    syncSceneCost(lite);
     engineBadge.textContent = panelGlass.engine;
+    for (const input of [ctrlCoalesce, ctrlHollow, ctrlSquircle]) {
+        input.disabled = lite;
+    }
+    ctrlLightTilt.disabled = lite || ctrlPreset.value === "clear" || ctrlPreset.value === "regular";
     statsOutput.textContent =
         `engine: ${panelGlass.engine}\n` +
-        `tier: ${stats.qualityTier}\n` +
+        `tier: ${lite ? "Lite" : stats.qualityTier}\n` +
         `filters: ${stats.liveFilters} (${stats.filterNodeCount} dom)\n` +
         `wasm: ${stats.wasmReady}`;
 }
@@ -205,6 +254,13 @@ function refreshStats() {
 function applyPresetValues(presetKey: GlassPreset): void {
     const preset = GLASS_PRESETS[presetKey];
     if (!preset) return;
+    chromaEdited = false;
+    if (presetKey === "regular" || presetKey === "clear") {
+        ctrlLightTilt.value = "off";
+        ctrlSquircle.checked = false;
+        ctrlHollow.checked = false;
+        ctrlAdaptive.checked = false;
+    }
     if (preset.surface) ctrlSurface.value = preset.surface;
     if (preset.thickness !== undefined) ctrlThickness.value = String(preset.thickness);
     if (preset.bezel !== undefined) ctrlBezel.value = String(preset.bezel);
@@ -217,7 +273,7 @@ function applyPresetValues(presetKey: GlassPreset): void {
     ctrlAbbe.value = String(preset.abbeNumber ?? DEFAULT_ABBE_NUMBER);
     ctrlChroma.value =
         preset.chromaticAberration === undefined || preset.chromaticAberration === false
-            ? "0"
+            ? shouldUseLiteGlass(ctrlEngine.value as GlassEngineMode) ? "0.25" : "0"
             : preset.chromaticAberration === true
               ? String(DEFAULT_CHROMATIC_ABERRATION)
               : String(preset.chromaticAberration);
@@ -240,7 +296,6 @@ function applyPresetValues(presetKey: GlassPreset): void {
 }
 
 let pendingControlSyncRaf: number | null = null;
-let lastAppliedControlSnapshot = "";
 
 function updateControlReadouts(): void {
     document.getElementById("val-thickness")!.textContent = ctrlThickness.value;
@@ -266,67 +321,46 @@ function updateControlReadouts(): void {
 function flushGlassControlUpdates(): void {
     pendingControlSyncRaf = null;
     const opts = readOptions();
-    const controlSnapshot = JSON.stringify({
-        engine: opts.engine,
-        theme: opts.theme,
-        surface: opts.surface,
-        thickness: opts.thickness,
-        bezel: opts.bezel,
-        scaleRatio: opts.scaleRatio,
-        adaptiveRefraction: opts.adaptiveRefraction,
-        ior: opts.ior,
-        blur: opts.blur,
-        sharpness: opts.sharpness,
-        saturation: opts.saturation,
-        radius: opts.radius,
-        highlight: opts.highlight,
-        lightTilt: ctrlLightTilt.value,
-        tintColor: opts.tintColor,
-        tintOpacity: opts.tintOpacity,
-        pill: opts.pill,
-        cornerStyle: opts.cornerStyle,
-        hollow: opts.hollow,
-        coalesce: opts.coalesce,
-        chromaticAberration: opts.chromaticAberration,
-        abbeNumber: opts.abbeNumber,
-        switchRefraction: ctrlSwitchRefraction.value,
-        switchFade: ctrlSwitchFade.value,
-        gliderStrength: ctrlGliderStrength.value,
-        switchColor: ctrlSwitchColor.value,
-        switchTrackColor: ctrlSwitchTrackColor.value,
-        switchTrackOpacity: ctrlSwitchTrackOpacity.value,
-        switchGliderColor: ctrlSwitchGliderColor.value,
-        switchGliderOpacity: ctrlSwitchGliderOpacity.value,
-    });
-    if (controlSnapshot === lastAppliedControlSnapshot) return;
-    lastAppliedControlSnapshot = controlSnapshot;
-
+    const patch = computeMergedOptionPatch(lastOptions, opts);
+    lastOptions = opts;
+    if (Object.keys(patch).length) {
+        panelGlass.update(patch);
+        const { pill: _pill, ...fixedShape } = patch;
+        if (Object.keys(fixedShape).length) {
+            dockGlass.update(fixedShape);
+            pillGlass.update(fixedShape);
+            circleGlass.update(fixedShape);
+        }
+        const sliderOptions = toSliderOptions(opts);
+        const sliderPatch = computeMergedOptionPatch(lastSliderOptions, sliderOptions);
+        if (Object.keys(sliderPatch).length) sliderGlass.update(sliderPatch);
+        lastSliderOptions = sliderOptions;
+    }
+    const switchOptions = toSwitchGlassOptions(opts);
+    const switchPatch = computeMergedOptionPatch(lastSwitchOptions, switchOptions);
+    if (Object.keys(switchPatch).length) switchGlass.update(switchPatch);
+    lastSwitchOptions = switchOptions;
     applySwitchStyleVars();
-
-    panelGlass.update(opts);
-    dockGlass.update({ ...opts, pill: true });
-    pillGlass.update({ ...opts, pill: true });
-    circleGlass.update({ ...opts, pill: true });
-    sliderGlass.update({
-        engine: opts.engine,
-        theme: opts.theme,
-        sceneElement: sceneEl,
-        sharpness: opts.sharpness,
-        chromaticAberration: opts.chromaticAberration,
-        abbeNumber: opts.abbeNumber,
-        saturation: opts.saturation,
-    });
-    switchGlass.update(toSwitchGlassOptions(opts));
-    requestAnimationFrame(refreshStats);
+    scheduleStats();
 }
 
 function syncControls(event?: Event) {
+    if (event?.target === ctrlChroma) chromaEdited = true;
+    if (event?.target === ctrlEngine && !chromaEdited && ctrlChroma.valueAsNumber === 0 &&
+        shouldUseLiteGlass(ctrlEngine.value as GlassEngineMode)) ctrlChroma.value = "0.25";
     if (event?.target === ctrlPreset && ctrlPreset.value) {
         applyPresetValues(ctrlPreset.value as GlassPreset);
-    } else if (event && event.target !== ctrlPreset && event.target !== ctrlEngine) {
+    } else if (event && event.target !== ctrlPreset && event.target !== ctrlEngine &&
+        !["regular", "clear"].includes(ctrlPreset.value)) {
         ctrlPreset.value = "";
     }
 
+    const hasFixedRim = ctrlPreset.value === "regular" || ctrlPreset.value === "clear";
+    if (hasFixedRim && (ctrlSurface.value !== "convex_squircle" || ctrlSquircle.checked || ctrlHollow.checked)) {
+        ctrlPreset.value = "";
+    }
+    ctrlLightTilt.disabled = shouldUseLiteGlass(ctrlEngine.value as GlassEngineMode) || (hasFixedRim && !!ctrlPreset.value);
+    rimColors.hidden = !ctrlLightTilt.disabled;
     updateControlReadouts();
 
     if (event?.type === "input") {
@@ -412,20 +446,11 @@ function applySwitchThemeDefaults(isDark: boolean): void {
 resetControlsBtn.addEventListener("click", () => {
     ctrlEngine.value = "auto";
     ctrlTheme.value = "auto";
-    ctrlPreset.value = "";
+    ctrlPreset.value = "regular";
+    for (const resetRim of rimControls) resetRim();
     ctrlSurface.value = "convex_squircle";
     ctrlLightTilt.value = "off";
-    ctrlThickness.value = "52";
-    ctrlBezel.value = "16";
-    ctrlScaleRatio.value = "2.35";
-    ctrlIor.value = "2.15";
-    ctrlBlur.value = "2";
-    ctrlSharpness.value = "-0.05";
     ctrlRadius.value = "22";
-    ctrlHighlight.value = "0.7";
-    ctrlSaturation.value = "-0.05";
-    ctrlChroma.value = "0";
-    ctrlAbbe.value = String(DEFAULT_ABBE_NUMBER);
     ctrlTintEnabled.checked = false;
     ctrlTintColor.value = "#ffffff";
     ctrlTintOpacity.value = "0.12";
@@ -437,6 +462,7 @@ resetControlsBtn.addEventListener("click", () => {
     ctrlSwitchRefraction.value = "horizontal";
     ctrlSwitchFade.value = "0.35";
     ctrlGliderStrength.value = "2.1";
+    applyPresetValues("regular");
     applySwitchThemeDefaults(document.documentElement.classList.contains("dark"));
     syncControls();
 });
@@ -460,121 +486,83 @@ toggleThemeBtn.addEventListener("click", () => {
     switchGlass.refresh();
 });
 
-let dragging = false;
-let activePointerId: number | null = null;
-let startX = 0;
-let startY = 0;
-let originLeft = 0;
-let originTop = 0;
-
-function stopDragging() {
-    dragging = false;
-    activePointerId = null;
-}
-
-panelEl.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 && event.pointerType === "mouse") return;
-    dragging = true;
-    activePointerId = event.pointerId;
-    panelEl.setPointerCapture(event.pointerId);
-    const rect = panelEl.getBoundingClientRect();
-    startX = event.clientX;
-    startY = event.clientY;
-    originLeft = rect.left;
-    originTop = rect.top;
-});
-
-let panelDragRefreshRaf: number | null = null;
-panelEl.addEventListener("pointermove", (event) => {
-    if (!dragging || event.pointerId !== activePointerId) return;
-    panelEl.style.left = `${Math.round(originLeft + (event.clientX - startX))}px`;
-    panelEl.style.top = `${Math.round(originTop + (event.clientY - startY))}px`;
-    if (panelGlass.engine === "webgl") {
-        if (panelGlass.refreshMotion) {
-            panelGlass.refreshMotion();
-        } else {
-            panelGlass.refresh();
-        }
-    } else if (ctrlCoalesce.checked && panelDragRefreshRaf === null) {
-        panelDragRefreshRaf = requestAnimationFrame(() => {
-            panelDragRefreshRaf = null;
-            panelGlass.refresh();
-        });
+function attachDrag(target: HTMLElement, glass: typeof panelGlass, bounded: boolean) {
+    if (checkIsChromium()) {
+        const cleanup = prepareDragLayer(target, true);
+        import.meta.hot?.dispose(cleanup);
     }
-});
+    let pointer: number | null = null;
+    let startX = 0, startY = 0, left = 0, top = 0;
+    let x = 0, y = 0, maxX = 0, maxY = 0;
+    let pending = 0;
 
-panelEl.addEventListener("pointerup", stopDragging);
-panelEl.addEventListener("pointercancel", stopDragging);
-panelEl.addEventListener("lostpointercapture", stopDragging);
-
-const makeCapsuleDraggable = (targetEl: HTMLElement) => {
-    let capsuleDragging = false;
-    let capsulePointerId: number | null = null;
-    let capsuleStartX = 0;
-    let capsuleStartY = 0;
-    let origLeft = 0;
-    let origTop = 0;
-    let cachedCapsuleWidth = 0;
-    let cachedCapsuleHeight = 0;
-    let capsuleDragRefreshRaf: number | null = null;
-    targetEl.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0 && event.pointerType === "mouse") return;
-        if (capsuleDragging) return;
-        const rect = targetEl.getBoundingClientRect();
-        capsuleDragging = true;
-        capsulePointerId = event.pointerId;
-        capsuleStartX = event.clientX;
-        capsuleStartY = event.clientY;
-        origLeft = rect.left;
-        origTop = rect.top;
-        cachedCapsuleWidth = targetEl.offsetWidth || rect.width;
-        cachedCapsuleHeight = targetEl.offsetHeight || rect.height;
-        targetEl.style.right = "auto";
-        targetEl.style.marginInline = "0";
-        targetEl.style.left = `${origLeft}px`;
-        targetEl.style.top = `${origTop}px`;
-        targetEl.setPointerCapture(event.pointerId);
-    });
-    targetEl.addEventListener("pointermove", (event) => {
-        if (!capsuleDragging || event.pointerId !== capsulePointerId) return;
-        targetEl.style.left = `${Math.max(8, Math.min(window.innerWidth - cachedCapsuleWidth - 8, origLeft + event.clientX - capsuleStartX))}px`;
-        targetEl.style.top = `${Math.max(8, Math.min(window.innerHeight - cachedCapsuleHeight - 8, origTop + event.clientY - capsuleStartY))}px`;
-        if (dockGlass.engine === "webgl") {
-            if (dockGlass.refreshMotion) {
-                dockGlass.refreshMotion();
-            } else {
-                dockGlass.refresh();
-            }
-        } else if (ctrlCoalesce.checked && capsuleDragRefreshRaf === null) {
-            capsuleDragRefreshRaf = requestAnimationFrame(() => {
-                capsuleDragRefreshRaf = null;
-                dockGlass.refresh();
+    function refresh() {
+        if (glass.engine === "webgl" || glass.engine === "lite") {
+            glass.refreshMotion?.();
+        } else if (ctrlCoalesce.checked && !target.hasAttribute("data-lg-lite") && !pending) {
+            pending = requestAnimationFrame(() => {
+                pending = 0;
+                glass.refresh();
             });
         }
-    });
-    const finish = (event: PointerEvent) => {
-        if (event.pointerId !== capsulePointerId) return;
-        capsuleDragging = false;
-        capsulePointerId = null;
-    };
-    targetEl.addEventListener("pointerup", finish);
-    targetEl.addEventListener("pointercancel", finish);
-    targetEl.addEventListener("lostpointercapture", finish);
-};
-makeCapsuleDraggable(dockEl);
+    }
 
-const params = new URLSearchParams(window.location.search);
+    target.addEventListener("pointerdown", event => {
+        if (pointer !== null || (event.pointerType === "mouse" && event.button !== 0)) return;
+        pointer = event.pointerId;
+        startX = event.clientX;
+        startY = event.clientY;
+        left = target.offsetLeft;
+        top = target.offsetTop;
+        if (bounded) {
+            maxX = window.innerWidth - target.offsetWidth - 8;
+            maxY = window.innerHeight - target.offsetHeight - 8;
+        }
+        target.setPointerCapture(pointer);
+    });
+
+    target.addEventListener("pointermove", event => {
+        if (event.pointerId !== pointer) return;
+        const dx = event.clientX - startX;
+        const dy = event.clientY - startY;
+        const nextX = bounded ? Math.max(8, Math.min(maxX, left + dx)) - left : Math.round(left + dx) - left;
+        const nextY = bounded ? Math.max(8, Math.min(maxY, top + dy)) - top : Math.round(top + dy) - top;
+        if (nextX === x && nextY === y) return;
+        x = nextX;
+        y = nextY;
+        target.style.translate = x + "px " + y + "px";
+        refresh();
+    });
+
+    function finish(event: PointerEvent) {
+        if (event.pointerId !== pointer) return;
+        pointer = null;
+        if (!x && !y) return;
+        if (bounded) {
+            target.style.right = "auto";
+            target.style.marginInline = "0";
+        }
+        target.style.left = left + x + "px";
+        target.style.top = top + y + "px";
+        target.style.removeProperty("translate");
+        x = y = 0;
+        refresh();
+    }
+
+    target.addEventListener("pointerup", finish);
+    target.addEventListener("pointercancel", finish);
+    target.addEventListener("lostpointercapture", finish);
+}
+
+attachDrag(panelEl, panelGlass, false);
+attachDrag(dockEl, dockGlass, true);
+
+ctrlLightTilt.disabled = true;
+updateControlReadouts();
+
 const queryTheme = params.get("theme");
 if (queryTheme === "dark") {
     document.getElementById("toggle-theme")?.click();
-}
-const queryEngine = params.get("engine");
-if (queryEngine === "wasm-svg" || queryEngine === "webgl" || queryEngine === "css" || queryEngine === "auto") {
-    const engineSelect = document.getElementById("ctrl-engine") as HTMLSelectElement | null;
-    if (engineSelect) {
-        engineSelect.value = queryEngine;
-        engineSelect.dispatchEvent(new Event("change"));
-    }
 }
 
 refreshStats();

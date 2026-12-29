@@ -18,7 +18,8 @@ import {
     resolveSceneCaptureSharpness,
     serializeLightTiltKey,
 } from "../core/config.js";
-import { canUseSvgGlass, canUseWebglRefraction, getMediaQueries, subscribeBatteryChanges } from "../core/observer.js";
+import { subscribeRenderPressure } from "../core/telemetry.js";
+import { canUseSvgGlass, canUseWebglRefraction, getMediaQueries, shouldUseLiteGlass, subscribeBatteryChanges } from "../core/observer.js";
 import { acquireSharedSceneCapture } from "../core/sceneCapture.js";
 import type {
     GlassLightTiltMode,
@@ -274,7 +275,7 @@ export const LiquidGlassProvider = defineComponent({
         );
 
         const shouldCaptureNow = () => {
-            if (props.captureScene === "never") return false;
+            if (props.captureScene === "never" || shouldUseLiteGlass(defaultsRef.value.engine)) return false;
             if (props.captureScene === "always") return true;
             return canUseWebglRefraction() && (forcedCapture.value || !canUseSvgGlass());
         };
@@ -317,6 +318,7 @@ export const LiquidGlassProvider = defineComponent({
                 () => props.sceneRef?.value,
                 () => props.sceneElement,
                 () => props.captureScene,
+                () => defaultsRef.value.engine,
                 forcedCapture,
             ],
             syncCapture,
@@ -334,6 +336,7 @@ export const LiquidGlassProvider = defineComponent({
             () => controller?.scheduleCapture(),
         );
 
+        let unsubscribePressure: (() => void) | null = null;
         let unsubWasm: (() => void) | null = null;
         let unsubscribeBattery: (() => void) | null = null;
         let isMounted = false;
@@ -350,6 +353,7 @@ export const LiquidGlassProvider = defineComponent({
 
         onMounted(() => {
             isMounted = true;
+            unsubscribePressure = subscribeRenderPressure(syncCapture);
             syncCapture();
             const {
                 reducedMotionQuery,
@@ -371,6 +375,7 @@ export const LiquidGlassProvider = defineComponent({
 
         onBeforeUnmount(() => {
             isMounted = false;
+            unsubscribePressure?.();
             unsubWasm?.();
             unsubWasm = null;
             unsubscribeBattery?.();

@@ -5,6 +5,7 @@ import type {
     GlassEngineMode,
     GlassLightTiltMode,
     GlassPreset,
+    LegacyPreset,
     GlassSurface,
     GlassTheme,
     LiquidGlassOptions,
@@ -246,16 +247,27 @@ export const MAX_CHROMATIC_IOR_SPREAD = 1.65;
 
 const REFERENCE_DISPERSION_IOR_DELTA = DEFAULT_GLASS_CONFIG.ior - 1;
 
-export const GLASS_PRESETS: Record<GlassPreset, Partial<LiquidGlassOptions>> = {
-    apple_liquid: {
+const presets: Record<Exclude<GlassPreset, LegacyPreset>, Partial<LiquidGlassOptions>> = {
+    regular: {
         surface: "convex_squircle",
         thickness: 48,
-        bezel: 14,
+        bezel: 20,
         scaleRatio: 2.35,
-        blur: 2,
+        blur: 12,
         ior: 2.15,
-        highlight: 0.9,
-        chromaticAberration: false,
+        highlight: 0.5,
+        chromaticAberration: 0.25,
+        abbeNumber: 58.5,
+    },
+    clear: {
+        surface: "convex_squircle",
+        thickness: 48,
+        bezel: 20,
+        scaleRatio: 2.35,
+        blur: 0.75,
+        ior: 2.15,
+        highlight: 0.95,
+        chromaticAberration: 0.35,
         abbeNumber: 58.5,
     },
     frosted: {
@@ -362,6 +374,10 @@ export const GLASS_PRESETS: Record<GlassPreset, Partial<LiquidGlassOptions>> = {
     },
 };
 
+Object.defineProperty(presets, "apple_liquid", { value: presets.regular });
+Object.defineProperty(presets, "apple_clear", { value: presets.clear });
+export const GLASS_PRESETS = presets as Record<GlassPreset, Partial<LiquidGlassOptions>>;
+
 export function resolvePresetOptions<T extends LiquidGlassOptions>(options: T): T {
     if (!options.preset) return options;
     const presetDefaults = GLASS_PRESETS[options.preset];
@@ -377,12 +393,30 @@ const VALID_GLASS_SURFACES = new Set<GlassSurface>([
     "concave",
 ]);
 
-const VALID_ENGINE_MODES = new Set<GlassEngineMode>(["auto", "wasm-svg", "webgl", "css"]);
+const VALID_ENGINE_MODES = new Set<GlassEngineMode>(["auto", "wasm-svg", "webgl", "css", "lite"]);
+
+const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function parseOptionalFiniteNumber(raw: string | null): number | undefined {
-    if (raw === null || raw.trim() === "") return undefined;
-    const parsed = Number.parseFloat(raw);
+    if (raw === null || !DECIMAL_NUMBER.test(raw.trim())) return undefined;
+    const parsed = Number(raw);
     return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseOptionalPixels(raw: string | null): number | undefined {
+    return parseOptionalFiniteNumber(raw?.trim().replace(/px$/i, "") ?? null);
+}
+
+function parseLightTilt(raw: string | null): GlassLightTiltMode | undefined {
+    const value = raw?.trim();
+    if (value === "pointer" || value === "gyro") return value;
+    if (!value) return undefined;
+    const parts = value.split(",", 3);
+    if (parts.length !== 2) return undefined;
+    const horizontal = parseOptionalFiniteNumber(parts[0]);
+    const vertical = parseOptionalFiniteNumber(parts[1]);
+    if (horizontal !== undefined && vertical !== undefined) return { horizontal, vertical };
+    return undefined;
 }
 
 function parseOptionalBoolean(raw: string | null): boolean | undefined {
@@ -433,7 +467,7 @@ export function parseElementGlassAttributes(
                     break;
                 }
                 case "data-lg-blur":
-                    assign("blur", parseOptionalFiniteNumber(rawValue));
+                    assign("blur", parseOptionalPixels(rawValue));
                     break;
                 case "data-lg-sharpness":
                     assign("sharpness", parseOptionalFiniteNumber(rawValue));
@@ -442,10 +476,10 @@ export function parseElementGlassAttributes(
                     assign("saturation", parseOptionalFiniteNumber(rawValue));
                     break;
                 case "data-lg-thickness":
-                    assign("thickness", parseOptionalFiniteNumber(rawValue));
+                    assign("thickness", parseOptionalPixels(rawValue));
                     break;
                 case "data-lg-bezel":
-                    assign("bezel", parseOptionalFiniteNumber(rawValue));
+                    assign("bezel", parseOptionalPixels(rawValue));
                     break;
                 case "data-lg-adaptive-refraction":
                     assign("adaptiveRefraction", parseOptionalBoolean(rawValue));
@@ -461,13 +495,13 @@ export function parseElementGlassAttributes(
                     assign("refractionEdgeFade", parseOptionalFiniteNumber(rawValue));
                     break;
                 case "data-lg-max-refraction-px":
-                    assign("maxRefractionPx", parseOptionalFiniteNumber(rawValue));
+                    assign("maxRefractionPx", parseOptionalPixels(rawValue));
                     break;
                 case "data-lg-ior":
                     assign("ior", parseOptionalFiniteNumber(rawValue));
                     break;
                 case "data-lg-radius":
-                    assign("radius", parseOptionalFiniteNumber(rawValue));
+                    assign("radius", parseOptionalPixels(rawValue));
                     break;
                 case "data-lg-scale-ratio":
                     assign("scaleRatio", parseOptionalFiniteNumber(rawValue));
@@ -556,20 +590,9 @@ export function parseElementGlassAttributes(
                     if (nonceRaw) assign("styleNonce", nonceRaw);
                     break;
                 }
-                case "data-lg-light-tilt": {
-                    const lightTiltRaw = rawValue.trim();
-                    if (lightTiltRaw === "pointer" || lightTiltRaw === "gyro") {
-                        assign("lightTilt", lightTiltRaw);
-                    } else if (lightTiltRaw && lightTiltRaw.includes(",")) {
-                        const [rawHorizontal, rawVertical] = lightTiltRaw.split(",", 2);
-                        const horizontal = parseOptionalFiniteNumber(rawHorizontal ?? null);
-                        const vertical = parseOptionalFiniteNumber(rawVertical ?? null);
-                        if (horizontal !== undefined && vertical !== undefined) {
-                            assign("lightTilt", { horizontal, vertical });
-                        }
-                    }
+                case "data-lg-light-tilt":
+                    assign("lightTilt", parseLightTilt(rawValue));
                     break;
-                }
             }
         }
         return overrides as Partial<LiquidGlassOptions> | null;
@@ -596,20 +619,20 @@ export function parseElementGlassAttributes(
         assign("engine", engineRaw);
     }
 
-    assign("blur", parseOptionalFiniteNumber(element.getAttribute("data-lg-blur")));
+    assign("blur", parseOptionalPixels(element.getAttribute("data-lg-blur")));
     assign("sharpness", parseOptionalFiniteNumber(element.getAttribute("data-lg-sharpness")));
     assign("saturation", parseOptionalFiniteNumber(element.getAttribute("data-lg-saturation")));
-    assign("thickness", parseOptionalFiniteNumber(element.getAttribute("data-lg-thickness")));
-    assign("bezel", parseOptionalFiniteNumber(element.getAttribute("data-lg-bezel")));
+    assign("thickness", parseOptionalPixels(element.getAttribute("data-lg-thickness")));
+    assign("bezel", parseOptionalPixels(element.getAttribute("data-lg-bezel")));
     assign("adaptiveRefraction", parseOptionalBoolean(element.getAttribute("data-lg-adaptive-refraction")));
     const direction = element.getAttribute("data-lg-refraction-direction")?.trim();
     if (direction === "all" || direction === "horizontal" || direction === "vertical") {
         assign("refractionDirection", direction);
     }
     assign("refractionEdgeFade", parseOptionalFiniteNumber(element.getAttribute("data-lg-refraction-edge-fade")));
-    assign("maxRefractionPx", parseOptionalFiniteNumber(element.getAttribute("data-lg-max-refraction-px")));
+    assign("maxRefractionPx", parseOptionalPixels(element.getAttribute("data-lg-max-refraction-px")));
     assign("ior", parseOptionalFiniteNumber(element.getAttribute("data-lg-ior")));
-    assign("radius", parseOptionalFiniteNumber(element.getAttribute("data-lg-radius")));
+    assign("radius", parseOptionalPixels(element.getAttribute("data-lg-radius")));
     assign("scaleRatio", parseOptionalFiniteNumber(element.getAttribute("data-lg-scale-ratio")));
     assign("tintOpacity", parseOptionalFiniteNumber(element.getAttribute("data-lg-tint-opacity")));
     assign("highlight", parseOptionalFiniteNumber(element.getAttribute("data-lg-highlight")));
@@ -674,17 +697,7 @@ export function parseElementGlassAttributes(
         assign("styleNonce", styleNonceRaw);
     }
 
-    const lightTiltRaw = element.getAttribute("data-lg-light-tilt")?.trim();
-    if (lightTiltRaw === "pointer" || lightTiltRaw === "gyro") {
-        assign("lightTilt", lightTiltRaw);
-    } else if (lightTiltRaw && lightTiltRaw.includes(",")) {
-        const [rawHorizontal, rawVertical] = lightTiltRaw.split(",", 2);
-        const horizontal = parseOptionalFiniteNumber(rawHorizontal ?? null);
-        const vertical = parseOptionalFiniteNumber(rawVertical ?? null);
-        if (horizontal !== undefined && vertical !== undefined) {
-            assign("lightTilt", { horizontal, vertical });
-        }
-    }
+    assign("lightTilt", parseLightTilt(element.getAttribute("data-lg-light-tilt")));
 
     return overrides as Partial<LiquidGlassOptions> | null;
 }
@@ -971,6 +984,12 @@ export function resolveGlassConfigFromEffective(effectiveOptions: LiquidGlassOpt
     );
     const chromaAmount = resolveEffectiveChromaticAberration(chromaticAberration, abbeNumber, ior);
 
+    const preset = effectiveOptions.preset && GLASS_PRESETS[effectiveOptions.preset];
+    const variant = surface === "convex_squircle" && cornerStyle === "circular" &&
+        refractionDirection === "all" && !hollow
+        ? preset === presets.clear ? "clear"
+            : preset === presets.regular ? "regular" : undefined
+        : undefined;
     const idParts = [
         "lg",
         surface,
@@ -986,6 +1005,7 @@ export function resolveGlassConfigFromEffective(effectiveOptions: LiquidGlassOpt
         pill ? 1 : 0,
         chromaAmount > 0 ? `ca${chromaAmount.toFixed(3)}` : "ca0",
     ];
+    if (variant) idParts.push(variant);
     if (saturation !== undefined) idParts.push(`sat${saturation}`);
     if (effectiveSharpness > 0) idParts.push(`sh${effectiveSharpness.toFixed(2)}`);
     if (cornerStyle === "squircle") {
@@ -995,6 +1015,11 @@ export function resolveGlassConfigFromEffective(effectiveOptions: LiquidGlassOpt
 
     return {
         ...DEFAULT_GLASS_CONFIG,
+        ...(variant ? {
+            variant,
+            dark: effectiveOptions.theme === "dark",
+            highlight: Number.isFinite(effectiveOptions.highlight) ? Math.max(0, Math.min(1, effectiveOptions.highlight!)) : undefined,
+        } : {}),
         id,
         surface,
         thickness,

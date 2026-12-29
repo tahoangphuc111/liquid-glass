@@ -1,5 +1,10 @@
+import { notifySubscribers, shareElementObserver } from "./subscriptions.js";
+import { resetResizeForTesting } from "./resize.js";
+export { observeSharedElementResize } from "./resize.js";
+export { shouldUseLiteGlass } from "./renderBudget.js";
 import type { GlassEngine, GlassEngineMode } from "./types.js";
 import { disconnectLoafTelemetry, initLoafTelemetry, isGlassDowngraded } from "./telemetry.js";
+import { shouldUseLiteGlass } from "./renderBudget.js";
 import { initWasmSimdModule, isWasmReady } from "./wasm.js";
 
 interface NavigatorExtended extends Navigator {
@@ -84,23 +89,22 @@ function attachBatteryListener(): void {
     const request = Symbol();
     batteryRequest = request;
 
-    nav
-        .getBattery()
+    let pending;
+    try {
+        pending = nav.getBattery();
+    } catch {
+        batteryRequest = null;
+        return;
+    }
+    pending
         .then((battery) => {
             if (batteryRequest !== request) return;
             activeBatteryManager = battery;
             const updateBattery = () => {
+                if (batteryRequest !== request) return;
                 const wasLow = isBatteryLow;
                 isBatteryLow = battery.level <= 0.2 && !battery.charging;
-                if (wasLow !== isBatteryLow) {
-                    for (const listener of Array.from(batterySubscribers)) {
-                        if (!batterySubscribers.has(listener)) continue;
-                        try {
-                            listener();
-                        } catch {
-                        }
-                    }
-                }
+                if (wasLow !== isBatteryLow) notifySubscribers(batterySubscribers, undefined);
             };
             activeBatteryListener = updateBattery;
             battery.addEventListener("levelchange", updateBattery);
@@ -108,12 +112,15 @@ function attachBatteryListener(): void {
             updateBattery();
         })
         .catch(() => {
-            if (batteryRequest === request) batteryRequest = null;
+            if (batteryRequest === request) detachBatteryListener();
         });
 }
 
 function detachUnusedBatteryListener(): void {
-    if (listenersAttached || batterySubscribers.size > 0) return;
+    if (!listenersAttached && !batterySubscribers.size) detachBatteryListener();
+}
+
+function detachBatteryListener(): void {
     if (activeBatteryManager && activeBatteryListener) {
         activeBatteryManager.removeEventListener?.("levelchange", activeBatteryListener);
         activeBatteryManager.removeEventListener?.("chargingchange", activeBatteryListener);
@@ -125,18 +132,17 @@ function detachUnusedBatteryListener(): void {
 }
 
 export function subscribeBatteryChanges(listener: () => void): () => void {
-    batterySubscribers.add(listener);
+    const subscription = () => listener();
+    batterySubscribers.add(subscription);
     attachBatteryListener();
     return () => {
-        batterySubscribers.delete(listener);
+        batterySubscribers.delete(subscription);
         detachUnusedBatteryListener();
     };
 }
 
 export function isConstrainedDevice(): boolean {
-    if (typeof document !== "undefined" && document.documentElement.classList.contains("low-end-device")) {
-        return true;
-    }
+    if (isGlassDowngraded || shouldUseLiteGlass()) return true;
     const {
         reducedTransparencyQuery: rt,
         highContrastQuery: hc,
@@ -163,7 +169,12 @@ export function resolveGlassEngine(
     mode: GlassEngineMode = "auto",
     hasSceneSource = false,
 ): GlassEngine {
-    if (mode === "css") return "css";
+    if (mode === "css" || isGlassDowngraded) return "css";
+    if (shouldUseLiteGlass(mode)) {
+        const media = getMediaQueries();
+        if (media.reducedTransparencyQuery?.matches || media.highContrastQuery?.matches || media.forcedColorsQuery?.matches) return "css";
+        return checkIsChromium() || hasSceneSource ? "lite" : "css";
+    }
     if (mode === "wasm-svg") {
         return canUseSvgGlass() ? "wasm-svg" : hasSceneSource && canUseWebglRefraction() ? "webgl" : "css";
     }
@@ -179,6 +190,7 @@ export function resolveGlassEngine(
 export let isDocumentIdle = false;
 let lastActivityTick = 0;
 let listenersAttached = false;
+const listenerOwners = new Set<"svg" | "webgl">();
 let onDprResize: (() => void) | null = null;
 
 export function setDprResizeCallback(callback: (() => void) | null): void {
@@ -214,8 +226,10 @@ function onResize(): void {
     onDprResize?.();
 }
 
-export function attachGlobalListeners(): void {
-    if (typeof window === "undefined" || listenersAttached) return;
+export function attachGlobalListeners(owner: "svg" | "webgl" = "svg"): void {
+    if (typeof window === "undefined" || listenerOwners.has(owner)) return;
+    listenerOwners.add(owner);
+    if (listenersAttached) return;
     listenersAttached = true;
 
     window.addEventListener("focus", notifyUserActivity, { passive: true });
@@ -228,7 +242,9 @@ export function attachGlobalListeners(): void {
     }
 }
 
-export function detachGlobalListeners(): void {
+export function detachGlobalListeners(owner: "svg" | "webgl" = "svg"): void {
+    listenerOwners.delete(owner);
+    if (listenerOwners.size) return;
     if (typeof window === "undefined" || !listenersAttached) return;
     listenersAttached = false;
 
@@ -243,10 +259,11 @@ export function detachGlobalListeners(): void {
 
     detachUnusedBatteryListener();
 
-    disconnectLoafTelemetry();
+    disconnectLoafTelemetry(true);
 }
 
 export function resetObserverForTesting(): void {
+    listenerOwners.clear();
     detachGlobalListeners();
     cachedIsChromium = null;
     reducedMotionQuery = null;
@@ -262,113 +279,52 @@ export function resetObserverForTesting(): void {
         document.documentElement.classList.remove("lg-idle");
     }
     lastActivityTick = 0;
-    sharedResizeObserver?.disconnect();
-    sharedResizeObserver = null;
-    sharedResizeObserverCtor = null;
-    for (const element of observedResizeElements) {
-        resizeHandlers.delete(element);
-    }
-    observedResizeElements.clear();
+    visibility.reset();
+    resetResizeForTesting();
 }
 
-const resizeHandlers = new WeakMap<Element, Set<() => void>>();
-const observedResizeElements = new Set<Element>();
-let sharedResizeObserver: ResizeObserver | null = null;
-let sharedResizeObserverCtor: typeof ResizeObserver | null = null;
+interface ScrollGroup {
+    listeners: Set<(event: Event) => void>;
+    dispatch: (event: Event) => void;
+}
 
-export function observeSharedElementResize(
-    targetElement: Element,
-    onResize: () => void,
+const scrollGroups = new WeakMap<Window, ScrollGroup>();
+
+export function subscribeSharedWindowScroll(
+    listener: (event: Event) => void,
+    view: Window | null = typeof window === "undefined" ? null : window,
 ): () => void {
-    if (typeof ResizeObserver !== "function") {
-        return () => {};
+    if (!view) return () => {};
+    let group = scrollGroups.get(view);
+    if (!group) {
+        const listeners = new Set<(event: Event) => void>();
+        const dispatch = (event: Event) => notifySubscribers(listeners, event);
+        view.addEventListener("scroll", dispatch, { capture: true, passive: true });
+        group = { listeners, dispatch };
+        scrollGroups.set(view, group);
     }
-    if (!sharedResizeObserver || sharedResizeObserverCtor !== ResizeObserver) {
-        sharedResizeObserver?.disconnect();
-        sharedResizeObserverCtor = ResizeObserver;
-        sharedResizeObserver = new ResizeObserver((entries) => {
-            for (let index = 0; index < entries.length; index++) {
-                const callbacks = resizeHandlers.get(entries[index]!.target);
-                if (!callbacks || callbacks.size === 0) continue;
-                if (callbacks.size === 1) {
-                    for (const cb of callbacks) {
-                        try {
-                            cb();
-                        } catch {
-                        }
-                    }
-                } else {
-                    for (const cb of Array.from(callbacks)) {
-                        if (!callbacks.has(cb)) continue;
-                        try {
-                            cb();
-                        } catch {
-                        }
-                    }
-                }
-            }
-        });
-        for (const existingElement of observedResizeElements) {
-            sharedResizeObserver.observe(existingElement, { box: "border-box" });
-        }
-    }
-    let callbacks = resizeHandlers.get(targetElement);
-    if (!callbacks) {
-        callbacks = new Set();
-        resizeHandlers.set(targetElement, callbacks);
-        observedResizeElements.add(targetElement);
-        sharedResizeObserver.observe(targetElement, { box: "border-box" });
-    }
-    callbacks.add(onResize);
-
-    let active = true;
+    const subscription = (event: Event) => listener(event);
+    group.listeners.add(subscription);
     return () => {
-        if (!active) return;
-        active = false;
-        const set = resizeHandlers.get(targetElement);
-        if (set) {
-            set.delete(onResize);
-            if (set.size === 0) {
-                resizeHandlers.delete(targetElement);
-                observedResizeElements.delete(targetElement);
-                sharedResizeObserver?.unobserve(targetElement);
-                if (observedResizeElements.size === 0) {
-                    sharedResizeObserver?.disconnect();
-                    sharedResizeObserver = null;
-                    sharedResizeObserverCtor = null;
-                }
-            }
-        }
+        if (!group.listeners.delete(subscription) || group.listeners.size) return;
+        scrollGroups.delete(view);
+        view.removeEventListener("scroll", group.dispatch, true);
     };
 }
 
-const sharedWindowScrollListeners = new Set<(event: Event) => void>();
-let sharedWindowScrollAttached = false;
+const visibility = shareElementObserver(
+    (Ctor: typeof IntersectionObserver, callback: (entries: IntersectionObserverEntry[]) => void) =>
+        new Ctor(callback, { rootMargin: "120px" }),
+    (observer, target) => observer.observe(target),
+    (entry) => entry.isIntersecting,
+);
 
-function handleSharedWindowScroll(event: Event): void {
-    if (sharedWindowScrollListeners.size === 1) {
-        for (const listener of sharedWindowScrollListeners) listener(event);
-        return;
-    }
-    for (const listener of Array.from(sharedWindowScrollListeners)) {
-        if (sharedWindowScrollListeners.has(listener)) listener(event);
-    }
-}
-
-export function subscribeSharedWindowScroll(listener: (event: Event) => void): () => void {
-    sharedWindowScrollListeners.add(listener);
-    if (!sharedWindowScrollAttached && typeof window !== "undefined") {
-        sharedWindowScrollAttached = true;
-        window.addEventListener("scroll", handleSharedWindowScroll, { capture: true, passive: true });
-    }
-    let active = true;
-    return () => {
-        if (!active) return;
-        active = false;
-        sharedWindowScrollListeners.delete(listener);
-        if (sharedWindowScrollListeners.size === 0 && sharedWindowScrollAttached && typeof window !== "undefined") {
-            sharedWindowScrollAttached = false;
-            window.removeEventListener("scroll", handleSharedWindowScroll, true);
-        }
-    };
+export function observeElementVisibility(
+    targetElement: Element,
+    onVisibilityChange: (isVisible: boolean) => void,
+): () => void {
+    if (typeof IntersectionObserver !== "function") return () => {};
+    // A shared target gets no new initial intersection. Defer the replay
+    // until the new controller has finished attaching its listeners.
+    return visibility.subscribe(IntersectionObserver, targetElement, onVisibilityChange, "defer");
 }
